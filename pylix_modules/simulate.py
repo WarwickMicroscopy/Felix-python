@@ -26,7 +26,6 @@ from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
 from matplotlib.patheffects import withStroke
 from matplotlib.ticker import PercentFormatter
 from pylix_modules import pylix as px
-from pylix_modules import pylix_dicts as fu
 try:
     from threadpoolctl import threadpool_limits
 except ImportError:  # it works without, but more slowly

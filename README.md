@@ -17,6 +17,7 @@ Needs numpy, scipy, matplotlib, scikit-image and PyCifRW; threadpoolctl makes it
 
 ## Important
 Between 13 April 2026 (f00d999) and this version the atomic numbers of Ne, Ca, Zn, Zr, Sn, Nd,
-Yb, Hg, Th and Fm were wrong (e.g. Ca = 2, Sn = 5), and absorption fell off much too quickly
-with scattering angle. Refinements made with those versions should be repeated: the figure of
-merit does not show the problem.
+Yb, Hg, Th and Fm were wrong (e.g. Ca = 2, Sn = 5). In addition, in all versions before this one
+that use the Bird & King absorption model with s = g/2, absorption falls off much too quickly with
+scattering angle. Refinements made with those versions should be repeated: the figure of merit
+does not show the problem.
