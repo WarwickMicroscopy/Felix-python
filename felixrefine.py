@@ -19,6 +19,7 @@ Started August 2024, converted from MPI Fortran version
 
 Dependencies:
     PyCifRW, https://pypi.org/project/PyCifRW/
+    threadpoolctl (optional, it makes the calculation faster)
 
 """
 # %% modules and subroutines
@@ -33,298 +34,308 @@ from pylix_modules import simulate as sim  # simulation control and output
 from pylix_modules import pylix_dicts as fu  # dictionaries
 from pylix_modules import pylix_class as pc  # classes
 
-# ---------------------------------------------------------------------------
-# IMPORTANT: everything below this line must remain inside the
-# if __name__ == '__main__': guard.
-#
-# On Windows (and in Spyder), ProcessPoolExecutor uses the 'spawn' start
-# method.  Each worker process re-imports this file as a module, so any
-# top-level executable code would run again inside every worker, causing
-# infinite process spawning.  The guard prevents that.
-# ---------------------------------------------------------------------------
-if __name__ == '__main__':
 
-    # initialise class objects
+def first_values(items):
+    """cif numbers are (value, uncertainty), we only use the value"""
+    return np.array([item[0] for item in items], dtype=float)
+
+
+def read_crystal(path):
+    """
+    Reads felix.cif into xtal (unit cell, symmetry) and basis (atoms).
+    """
+    cif, xtal, basis = pc.Cif(), pc.Crystal(), pc.Basis()
+    cif.update_from_dict(px.read_cif(os.path.join(path, 'felix.cif')))
+
+    for formula in (cif.chemical_formula_structural, cif.chemical_formula_sum,
+                    cif.chemical_formula_iupac):
+        if formula is not None:
+            xtal.chemical_formula = formula
+            break
+    print(f"Material: {xtal.chemical_formula}")
+
+    # space group: the number is used if the symbol is not in our list
+    symbol = next((s for s in (cif.space_group_symbol,
+                               cif.space_group_name_h_m_alt,
+                               cif.symmetry_space_group_name_h_m)
+                   if s is not None), None)
+    xtal.space_group = symbol.replace(' ', '') if symbol else "Unknown"
+    if xtal.space_group in fu.space_groups:
+        xtal.space_group_number = fu.space_groups[xtal.space_group]
+    elif cif.space_group_it_number is not None:
+        number = np.ravel(cif.space_group_it_number)[0]
+        xtal.space_group_number = int(number)
+    else:
+        raise ValueError(f"Space group {xtal.space_group} not recognised, "
+                         "please add _space_group_IT_number to the .cif")
+    xtal.lattice_type = xtal.space_group[0]
+
+    # cell, angles in radians
+    xtal.cell_a, xtal.cell_b, xtal.cell_c = (
+        x[0] for x in (cif.cell_length_a, cif.cell_length_b, cif.cell_length_c))
+    angles = [x[0] for x in (cif.cell_angle_alpha, cif.cell_angle_beta,
+                             cif.cell_angle_gamma)]
+    xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma = np.radians(angles)
+    # trigonal with rhombohedral axes, rather than hexagonal
+    xtal.rhombohedral = (142 < xtal.space_group_number < 168
+                         and abs(angles[2] - 120) > 0.01)
+
+    # symmetry operations
+    symops = cif.space_group_symop_operation_xyz \
+        or cif.symmetry_equiv_pos_as_xyz
+    if not symops:
+        raise ValueError("Symmetry operations not found in .cif")
+    xtal.symmetry_matrix, xtal.symmetry_vector = px.symop_convert(symops)
+
+    # basis: labels as given, symbols without any charge and in the right case
+    n = basis.n_atoms = len(cif.atom_site_label)
+    basis.atom_label = [s.rstrip() for s in cif.atom_site_label]
+    basis.atom_name = [''.join(filter(str.isalpha, s)).capitalize()
+                       for s in cif.atom_site_type_symbol]
+    basis.atomic_number = np.array([fu.atomic_number_map[s]
+                                    for s in basis.atom_name])
+    basis.wyckoff = cif.atom_site_wyckoff_symbol
+    basis.atom_position = np.column_stack(
+        [first_values(x) for x in (cif.atom_site_fract_x, cif.atom_site_fract_y,
+                                   cif.atom_site_fract_z)])
+    basis.occupancy = np.ones(n) if cif.atom_site_occupancy is None \
+        else first_values(cif.atom_site_occupancy)
+    basis.n_electrons = np.zeros(n)
+
+    # kappa and pv.  Zero (or none) means use the default: kappa = 1, and pv
+    # for a neutral atom
+    basis.kappa, basis.pv, basis.pc = np.ones(n), np.zeros(n), np.zeros(n)
+    if cif.atom_site_kappa is not None:
+        kappa = first_values(cif.atom_site_kappa)
+        basis.kappa = np.where(kappa < 0.5, 1.0, kappa)
+    if cif.atom_site_pv is not None:
+        basis.pv = first_values(cif.atom_site_pv)
+    return cif, xtal, basis
+
+
+def displacement_parameters(cif, xtal, basis, rc):
+    """
+    Thermal displacement parameters.  We use the tensor U_ij for all atoms,
+    basis.u_aniso.  (Needs the reference frames.)
+    """
+    n = basis.n_atoms
+    if cif.atom_site_b_iso_or_equiv is not None:
+        basis.B_iso = first_values(cif.atom_site_b_iso_or_equiv)
+    elif cif.atom_site_u_iso_or_equiv is not None:
+        basis.B_iso = first_values(cif.atom_site_u_iso_or_equiv) * 8 * np.pi**2
+    else:
+        basis.B_iso = np.full(n, float(rc.debye_waller_constant or 0))
+        if cif.atom_site_aniso_label is None:
+            print("  ***No B or U in felix.cif, using debye_waller_constant "
+                  f"= {rc.debye_waller_constant}***")
+    basis.u_iso = basis.B_iso / (8 * np.pi**2)
+    basis.u_aniso = np.array([px.isotropic_u(xtal, u) for u in basis.u_iso])
+
+    # anisotropic displacement parameters, matched using the atom labels
+    aniso = [s.rstrip() for s in cif.atom_site_aniso_label or []]
+    for i, label in enumerate(basis.atom_label):
+        if label not in aniso:
+            continue
+        print(f"  Using anisotropic atomic displacement parameters for {label}")
+        j = aniso.index(label)
+        for a in range(3):
+            for b in range(a, 3):
+                u = getattr(cif, f"atom_site_aniso_u_{a+1}{b+1}")[j][0]
+                basis.u_aniso[i, a, b] = basis.u_aniso[i, b, a] = u
+
+
+def find_shared_sites(xtal, basis):
+    """
+    Atoms within 0.05 Angstroms of each other (partial occupancy) share a
+    site and get the same number in basis.mult_occ.
+    """
+    diff = basis.atom_position[:, None] - basis.atom_position[None]
+    diff = (diff - np.round(diff)) @ xtal.t_mat_c2o.T
+    close = np.linalg.norm(diff, axis=2) < 0.05
+    basis.mult_occ = np.argmax(close, axis=1)  # index of the first one
+    basis.site_share = np.copy(basis.occupancy)
+    basis.site_occupancy = close @ basis.occupancy
+
+
+def set_up_variables(xtal, basis, rc):
+    """
+    Makes the list of variables to refine:
+    rc.refined_variable         values
+    rc.refined_variable_type    what kind of variable, as follows
+        10 A1 = Ug amplitude *** NOT YET IMPLEMENTED ***
+        11 A2 = Ug phase *** NOT YET IMPLEMENTED ***
+        20 B = atom coordinate
+        21 C = occupancy
+        22 D = isotropic atomic displacement parameters (ADPs)
+        23-28 E = anisotropic ADPs, U11 U22 U33 U12 U13 U23
+        30,31,32 F = lattice parameters
+        33,34,35 G = unit cell angles
+        40 H = convergence angle
+        41 I = accelerating voltage, kV
+        50 K = Kappa
+        51 J = valence electrons
+    rc.refined_variable_scale   initial step
+    rc.atom_refine_flag         the index of the atom in the .cif, -1 if none
+    rc.atom_refine_vec          how it changes, for coordinates and ADPs
+    """
+    modes = {'B': "Atomic Coordinates", 'C': "Occupancies",
+             'D': "Isotropic atomic displacement parameters",
+             'E': "Anisotropic atomic displacement parameters",
+             'J': "valence electron population", 'K': "Kappa",
+             'F': "Lattice Parameters", 'G': "Lattice Angles",
+             'H': "Convergence Angle", 'I': "Accelerating Voltage"}
+    mode = rc.refine_mode
+    if 'A' in mode:
+        raise ValueError("Structure factor refinement not yet implemented")
+    unknown = set(mode) - set(modes) - set('OX')
+    if unknown:
+        raise ValueError(f"Refine mode {unknown} in felix.inp not recognised")
+    for key, text in modes.items():
+        if key in mode:
+            print(f"Refining {text}, {key}")
+    if ('J' in mode or 'K' in mode) and rc.scatter_factor_method < 4:
+        raise ValueError("scatter_factor_method must be 4 or 5 for kappa refinement")
+    sites = list(dict.fromkeys(int(i) for i in np.ravel(rc.atomic_sites)))
+    if set(mode) & set('BCDEJK'):
+        for i in sites:
+            if not 0 <= i < basis.n_atoms:
+                raise ValueError(f"atomic_site {i} selected for refinement but does not exist")
+            print(f"  Refining basis atom {i}, {basis.atom_label[i]}")
+
+    variables = []
+
+    def add(value, typ, atom=-1, vec=None):
+        variables.append((value, typ, atom, vec))
+
+    def one_for_each_site(what):
+        """leaves out atoms that share a site with another one in the list"""
+        done = set()
+        for i in sites:
+            if basis.mult_occ[i] in done:
+                print(f"  Shared site: not refining {what} of atom {i}")
+            else:
+                done.add(basis.mult_occ[i])
+                yield i
+
+    if 'B' in mode:
+        for i in one_for_each_site("coordinates"):
+            moves = px.allowed_moves(xtal, basis.atom_position[i])
+            if len(moves) == 0:
+                raise ValueError(f"Atom {i}, {basis.atom_label[i]}, has no free coordinates")
+            for v in moves:
+                add(basis.atom_position[i] @ v, 20, i, v)
+    if 'C' in mode:
+        for i in (sites if 'X' in mode else one_for_each_site("occupancy")):
+            add(basis.occupancy[i], 21, i)
+    if 'D' in mode:
+        for i in sites:
+            add(basis.B_iso[i], 22, i)
+    if 'E' in mode:
+        for i in sites:
+            for k, matrix in px.allowed_u(xtal, basis.atom_position[i]):
+                a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[k]
+                add(basis.u_aniso[i, a, b], 23 + k, i, matrix)
+    number = xtal.space_group_number
+    if 'F' in mode:
+        add(xtal.cell_a, 30)
+        if number < 75:  # triclinic, monoclinic, orthorhombic
+            add(xtal.cell_b, 31)
+        if number < 195 and not xtal.rhombohedral:
+            add(xtal.cell_c, 32)
+    if 'G' in mode:
+        angles = [xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma]
+        if xtal.rhombohedral:
+            add(angles[0], 33)
+        elif number < 3:
+            for k in range(3):
+                add(angles[k], 33 + k)
+        elif number < 16:  # the one that isn't 90 degrees
+            k = int(np.argmax(np.abs(np.array(angles) - np.pi/2)))
+            add(angles[k], 33 + k)
+        else:
+            raise ValueError("The unit cell angles are fixed by symmetry")
+    if 'H' in mode:
+        add(rc.convergence_angle, 40)
+    if 'I' in mode:
+        add(rc.accelerating_voltage_kv, 41)
+    if 'J' in mode:
+        for i in sites:
+            add(basis.pv[i], 51, i)
+    if 'K' in mode:
+        for i in sites:
+            add(basis.kappa[i], 50, i)
+
+    rc.n_variables = len(variables)
+    if rc.n_variables == 0 and 'O' not in mode:
+        raise ValueError("No refinement variables! Check refine_mode in felix.inp")
+    if 'X' in mode and rc.n_variables < 2:
+        raise ValueError(" ## Too few variables to correlate! ##")
+    print(f"Number of independent variables = {rc.n_variables}")
+    rc.refined_variable = np.array([v[0] for v in variables], dtype=float)
+    rc.refined_variable_type = np.array([v[1] for v in variables], dtype=int)
+    rc.atom_refine_flag = [v[2] for v in variables]
+    rc.atom_refine_vec = [v[3] for v in variables]
+    rc.refined_variable_scale = np.array([fu.delta[v[1]] for v in variables])
+    rc.refined_variable_sigma = np.zeros(rc.n_variables)
+    for i in range(rc.n_variables):
+        sim.print_current_var(xtal, basis, rc, i)
+
+
+def read_inputs(path):
+    """
+    Reads felix.cif, felix.hkl and felix.inp from a folder and prepares
+    everything for a simulation.
+    Returns xtal, basis, cell, hkl, bloch, cbed, rc
+    """
     rc = pc.RunControl()  # felix.inp and derived variables for run control
-    cif = pc.Cif()  # cif variables
     hkl = pc.Hkl()  # hkl file variables
-    xtal = pc.Crystal()  # crystal variables extracted from cif
-    basis = pc.Basis()  # basis variables extracted from cif
     cell = pc.Cell()  # filled cell variables, from px.unique_atom_positions
     bloch = pc.Bloch()  # variables in Bloch wave calculation
     cbed = pc.Cbed()  # images
 
-    rc.path = os.getcwd()
-    start = time.time()
-    latest_commit_id = px.get_git()
+    rc.path = path
+    # crystal variables and basis variables extracted from cif
+    cif, xtal, basis = read_crystal(path)
+    px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
+    rc.update_from_dict(px.read_inp_file(os.path.join(path, 'felix.inp')))
     rc.iter_count = 0  # initialise iteration count
-    # a small number
-    eps = 1e-10
-
-    # outputs
-    print("-----------------------------------------------------------------")
-    print(f"felixrefine:  version {latest_commit_id[:8]}")
-    print("felixrefine:  https://github.com/WarwickMicroscopy/Felix-python")
-    print("-----------------------------------------------------------------")
-
-    # %% read felix.cif
-    # cif_dict is a dictionary of value-key pairs.  values are given as tuples
-    # with the second number the uncertainty in the first. Nothing is currently
-    # done with these uncertainties...
-    cif_dict = px.read_cif('felix.cif')
-    cif.update_from_dict(cif_dict)
-    # ====== extract cif data into working variables
-    if cif.chemical_formula_structural is not None:
-        xtal.chemical_formula = cif.chemical_formula_structural
-    elif cif.chemical_formula_sum is not None:
-        xtal.chemical_formula = cif.chemical_formula_sum
-    elif cif.chemical_formula_iupac is not None:
-        xtal.chemical_formula = cif.chemical_formula_iupac
-    print(f"Material: {xtal.chemical_formula}")
-
-    # space group number and lattice type
-    if "space_group_symbol" in cif_dict:
-        xtal.space_group = cif.space_group_symbol.replace(' ', '')
-    elif "space_group_name_h_m_alt" in cif_dict:
-        xtal.space_group = cif.space_group_name_h_m_alt.replace(' ', '')
-    elif "symmetry_space_group_name_h_m" in cif_dict:
-        xtal.space_group = cif.symmetry_space_group_name_h_m.replace(' ', '')
-    elif "space_group_it_number" in cif_dict:
-        xtal.space_group_number = int(cif.space_group_it_number[0])
-        reverse_space_groups = {rc: k for k, rc in fu.space_groups.items()}
-        xtal.space_group = reverse_space_groups.get(xtal.space_group_number,
-                                                    "Unknown")
-    else:
-        error_flag = True
-        raise ValueError("No space group found in .cif")
-    xtal.lattice_type = xtal.space_group[0]
-    xtal.space_group_number = fu.space_groups[xtal.space_group]
-
-    # cell
-    xtal.cell_a = cif.cell_length_a[0]
-    xtal.cell_b = cif.cell_length_b[0]
-    xtal.cell_c = cif.cell_length_c[0]
-    xtal.cell_alpha = cif.cell_angle_alpha[0]*np.pi/180.0  # angles in radians
-    xtal.cell_beta = cif.cell_angle_beta[0]*np.pi/180.0
-    xtal.cell_gamma = cif.cell_angle_gamma[0]*np.pi/180.0
-
-    # symmetry operations
-    if "space_group_symop_operation_xyz" in cif_dict:
-        xtal.symmetry_matrix, xtal.symmetry_vector = px.symop_convert(
-            cif.space_group_symop_operation_xyz)
-    elif "symmetry_equiv_pos_as_xyz" in cif_dict:
-        xtal.symmetry_matrix, xtal.symmetry_vector = px.symop_convert(
-            cif.symmetry_equiv_pos_as_xyz)
-    else:
-        error_flag = True
-        raise ValueError("Symmetry operations not found in .cif")
-
-    # extract the basis from the raw cif values
-    basis.n_atoms = len(cif.atom_site_label)
-    # take basis atom labels as given, removing any trailing blanks
-    basis.atom_label = [s.rstrip() for s in cif.atom_site_label]
-    # atom symbols, stripping any charge etc.
-    basis.atom_name = [''.join(filter(str.isalpha, name))
-                       for name in cif.atom_site_type_symbol]
-    basis.atomic_number = np.array([fu.atomic_number_map[s]
-                                    for s in basis.atom_name])
-
-    # take care of any odd symbols, get the case right
-    for i in range(basis.n_atoms):
-        name = basis.atom_name[i]
-        if len(name) == 1:
-            name = name.upper()
-        elif len(name) > 1:
-            name = name[0].upper() + name[1:].lower()
-        basis.atom_name[i] = name
-    # take basis Wyckoff letters as given (maybe check they are only letters?)
-    basis.wyckoff = cif.atom_site_wyckoff_symbol
-
-    basis.atom_position = \
-        np.column_stack((np.array([tup[0] for tup in cif.atom_site_fract_x]),
-                         np.array([tup[0] for tup in cif.atom_site_fract_y]),
-                         np.array([tup[0] for tup in cif.atom_site_fract_z])))
-    # redefine the basis to allow coordinate refinement and check for occupancy
-    px.preferred_basis(basis, xtal.space_group_number)
-
-    # occupancy, assume it's unity if not specified
-    if cif.atom_site_occupancy is not None:
-        basis.occupancy = np.array([tup[0] for tup in cif.atom_site_occupancy])
-    else:
-        basis.occupancy = np.ones([basis.n_atoms])
-
-    # kappa and pv
-    if "atom_site_pv" in cif_dict or "atom_site_kappa" in cif_dict:
-        # initialise pv, pc, kappa and electron density
-        basis.pv = np.zeros(basis.n_atoms, dtype=float)
-        basis.pc = np.zeros(basis.n_atoms, dtype=float)
-        # initial kappa is 1.0 for a neutral atom
-        basis.kappa = np.ones(basis.n_atoms, dtype=float)
-        for i in range(basis.n_atoms):
-            basis.kappa[i] = cif.atom_site_kappa[i][0]
-            basis.pv[i] = cif.atom_site_pv[i][0]
-            if basis.kappa[i] < 0.5:  # zero kappa means calclulate it
-                basis.kappa[i] = 1
-
-    # Thermal displacement parameters, we work with u_aniso
-    # ADP tensor Uij with isotropic components on the diagonal
-    basis.u_aniso = np.zeros((basis.n_atoms, 3, 3))
-    idx = np.arange(3)
-    if "atom_site_b_iso_or_equiv" in cif_dict:
-        basis.B_iso = np.array([tup[0]
-                                for tup in cif.atom_site_b_iso_or_equiv])
-        basis.u_iso = basis.B_iso/(8 * np.pi**2)
-        basis.u_aniso[:, idx, idx] = basis.u_iso[:, None]
-    elif "atom_site_u_iso_or_equiv" in cif_dict:
-        basis.u_iso = np.array([tup[0]
-                                for tup in cif.atom_site_u_iso_or_equiv])
-        basis.B_iso = basis.u_iso * 8 * np.pi**2  # *** TO BE DELETED? ***
-        basis.u_aniso[:, idx, idx] = basis.u_iso[:, None]
-
-    # check for anisotropic displacement parameters
-    # and if they exist match them with the correct basis atom
-    if "atom_site_aniso_label" in cif_dict:
-        # remove any trailing blanks
-        cif.atom_site_aniso_label = [s.rstrip()
-                                     for s in cif.atom_site_aniso_label]
-        # link to the basis labels
-        for i in range(basis.n_atoms):
-            for j in range(len(cif.atom_site_aniso_label)):
-                if cif.atom_site_aniso_label[j] == basis.atom_label[i]:
-                    print(f"  Using anisotropic atomic displacement parameters for {basis.atom_label[i]}")
-                    # the data is in 2-tuples (second value is the error)
-                    basis.u_aniso[i, 0, 0] = cif.atom_site_aniso_u_11[j][0]
-                    basis.u_aniso[i, 1, 1] = cif.atom_site_aniso_u_22[j][0]
-                    basis.u_aniso[i, 2, 2] = cif.atom_site_aniso_u_33[j][0]
-                    basis.u_aniso[i, 0, 1] = cif.atom_site_aniso_u_12[j][0]
-                    basis.u_aniso[i, 1, 0] = cif.atom_site_aniso_u_12[j][0]
-                    basis.u_aniso[i, 0, 2] = cif.atom_site_aniso_u_13[j][0]
-                    basis.u_aniso[i, 2, 0] = cif.atom_site_aniso_u_13[j][0]
-                    basis.u_aniso[i, 1, 2] = cif.atom_site_aniso_u_23[j][0]
-                    basis.u_aniso[i, 2, 1] = cif.atom_site_aniso_u_23[j][0]
-
-    # np.set_printoptions(precision=5, suppress=True)
-    # print(f"Anisotropic ADPs: {basis.u_aniso}")
-
-    # oxidation state
-    if "atom_type_symbol" in cif_dict:
-        # remove any trailing blanks
-        cif.atom_type_symbol = [s.rstrip() for s in cif.atom_type_symbol]
-        basis.oxno = np.zeros(basis.n_atoms, dtype=int)
-        # is there an oxidation number given in the cif
-        if cif.atom_type_oxidation_number is not None:
-            # link to the basis labels
-            for i in range(basis.n_atoms):
-                for j in range(len(cif.atom_type_symbol)):
-                    if cif.atom_type_symbol[j] == cif.atom_site_type_symbol[i]:
-                        basis.oxno[i] = cif.atom_type_oxidation_number[j][0]
-        # is there a case where oxidation state is just extracted from the end
-        # of atom_type_symbol?  If so, it should go here
-
-    # coordinate refinement
-    basis.atom_delta = np.zeros([basis.n_atoms, 3])  # direction of movement
-    basis.n_electrons = np.zeros(basis.n_atoms, dtype=float)  # for kappa
-
-    # %% read felix.hkl
-    px.read_hkl_file(hkl, "felix.hkl")
-    rc.n_out = len(hkl.input_hkls)+1  # we expect 000 NOT to be in the hkl list
-
-    # %% read felix.inp
-    inp_dict = px.read_inp_file('felix.inp')
-    rc.update_from_dict(inp_dict)
-
-    if rc.debug:
-        np.set_printoptions(precision=5, suppress=True)
-        for i in range(basis.n_atoms):
-            print(f"{basis.atom_label[i]}:  u_ij =\n {basis.u_aniso[i, :, :]}")
 
     # thickness
-    if rc.final_thickness > rc.initial_thickness + rc.delta_thickness:
+    if rc.final_thickness > rc.initial_thickness + rc.delta_thickness \
+            and 'X' not in rc.refine_mode:
         rc.thickness = np.arange(rc.initial_thickness, rc.final_thickness,
-                                 rc.delta_thickness)
-        rc.n_thickness = len(rc.thickness)
+                                 rc.delta_thickness, dtype=float)
     else:
-        # np.array rather than float so wave_functions works for 1 or many t's
-        rc.thickness = np.atleast_1d(rc.initial_thickness)
-        rc.n_thickness = 1
-    # give best thickness a value of 0 for the case of only one t
-    rc.best_t = 0
+        rc.thickness = np.array([rc.initial_thickness], dtype=float)
+    rc.n_thickness = len(rc.thickness)
+    if (2 * rc.image_radius) % rc.image_binning != 0:
+        raise ValueError("image_binning must divide the image size, "
+                         f"{2*rc.image_radius} pixels")
 
-    # convert arrays to numpy
-    rc.incident_beam_direction = np.array(rc.incident_beam_direction,
-                                          dtype=np.float32)
-    rc.normal = np.array(rc.normal, dtype=np.float32)
-    rc.x_direction = np.array(rc.x_direction, dtype=np.float32)
-    rc.atomic_sites = np.array(rc.atomic_sites, dtype='int')
-
+    rc.incident_beam_direction = np.array(rc.incident_beam_direction, float)
+    rc.normal = np.array(rc.normal, float)
+    rc.x_direction = np.array(rc.x_direction, float)
     # crystallography exp(2*pi*i*g.r) to physics convention exp(i*g.r)
     rc.g_limit = rc.g_limit * 2 * np.pi
 
     # set up reference frames
     px.reference_frames(xtal, cell, rc)
     print(f"Zone axis: {rc.incident_beam_direction.astype(int)}")
+    displacement_parameters(cif, xtal, basis, rc)
+    find_shared_sites(xtal, basis)
 
-    #  multiple occupancy check
-    tol = 0.05  # tolerance for saying atoms are the same, in Angstroms
-    # periodic boundary fix
-    coords = basis.atom_position - np.round(basis.atom_position)
-    coords = coords @ xtal.t_mat_c2o  # atom coords in Angstroms
-    diff = coords[:, None, :] - coords[None, :, :]
-    dist = np.sqrt(np.sum(diff**2, axis=2))
-    close = (dist <= tol) & (~np.eye(basis.n_atoms, dtype=bool))
-    # mult_occ has same number for shared occupancy, different otherwise
-    basis.mult_occ = np.arange(basis.n_atoms, dtype=int)
-    visited = np.zeros(basis.n_atoms, dtype=bool)
-    group_id = 0
-    for i in range(basis.n_atoms):
-        if visited[i]:
-            continue
-        stack = [i]  # Find all atoms at position i
-        cluster = []
-        while stack:
-            j = stack.pop()
-            if visited[j]:
-                continue
-            visited[j] = True
-            cluster.append(j)
-            neighbors = np.where(close[j])[0]
-            stack.extend(neighbors)
-        if len(cluster) > 1:
-            group_id += 1
-            basis.mult_occ[cluster] = group_id
-
-    # scatter factor method
-    if rc.scatter_factor_method == 0:
-        print("  Using Kirkland scattering factors")
-    elif rc.scatter_factor_method == 1:
-        print("  Using Lobato scattering factors")
-    elif rc.scatter_factor_method == 2:
-        print("  Using Peng scattering factors")
-    elif rc.scatter_factor_method == 3:
-        print("  Using Doyle & Turner scattering factors")
-    elif rc.scatter_factor_method > 3:
-        if rc.scatter_factor_method == 4:
-            print("  Using Coppens RHF scattering factors")
-        else:
-            print("  Using Bunge RHF scattering factors")
-        if "atom_site_pv" not in cif_dict and "atom_site_kappa" not in cif_dict:
-            # initialise pv, pc, kappa and electron density
-            basis.pv = np.zeros(basis.n_atoms, dtype=float)
-            basis.pc = np.zeros(basis.n_atoms, dtype=float)
-            # initial kappa is 1.0 for a neutral atom
-            basis.kappa = np.ones(basis.n_atoms, dtype=float)
-        px.electron_density(xtal, basis, rc)
-        for i in range(basis.n_atoms):
-            label = basis.atom_label[i]
-            Z = basis.atomic_number[i]
-            print(f"  {label}:")
-            print(f"    kappa = {basis.kappa[i]}")
-            print(f"    pv = {basis.pv[i]}")
-            print(f"    oxidation number {(Z-basis.n_electrons[i]):.2f}")
-    else:
+    names = ("Kirkland", "Lobato", "Peng", "Doyle & Turner",
+             "Coppens RHF", "Bunge RHF")
+    if rc.scatter_factor_method not in range(len(names)):
         raise ValueError("No scattering factors chosen in felix.inp")
+    print(f"  Using {names[rc.scatter_factor_method]} scattering factors")
+    if rc.scatter_factor_method > 3:
+        px.electron_density(xtal, basis, rc)
+        for i, label in enumerate(basis.atom_label):
+            print(f"  {label}: kappa = {basis.kappa[i]}, pv = {basis.pv[i]}, "
+                  "oxidation number "
+                  f"{basis.atomic_number[i]-basis.n_electrons[i]:.2f}")
 
-    # absorption
     if rc.absorption_method == 0:
         print("  No absorption")
     elif rc.absorption_method == 1:
@@ -334,408 +345,76 @@ if __name__ == '__main__':
     else:
         raise ValueError("Invalid absorption method !(0,1,2) chosen in felix.inp")
 
-    # refinement
+    names = ("phase correlation", "Pearson correlation",
+             "Pearson correlation, with a shift for each pattern",
+             "dot product correlation, with a shift for each pattern",
+             "Pearson correlation, with one distortion for all patterns",
+             "Pearson correlation with Sobel filter",
+             "Pearson correlation with mask")
+    if rc.correlation_type not in range(len(names)):
+        raise ValueError("Correlation type invalid in felix.inp")
+
+    rc.refined_variable_type = np.array([], dtype=int)  # simulation only
     if 'S' in rc.refine_mode:
         print("Simulation only, S")
-    elif 'A' in rc.refine_mode:
-        print("Refining Structure Factors, A")
-        # needs error check for any other refinement
-        # raise ValueError("Structure factor refinement
-        # incompatible with anything else")
-    else:  # atom-specific refinements can be done simultaneously
-        atm = 0  # flag for atom-specific refinements
-        if 'B' in rc.refine_mode:
-            atm = 1
-            print("Refining Atomic Coordinates, B")
-        if 'C' in rc.refine_mode:
-            atm = 1
-            print("Refining Occupancies, C")
-        if 'D' in rc.refine_mode:
-            atm = 1
-            print("Refining Isotropic atomic displacement parameters, D")
-        if 'E' in rc.refine_mode:
-            atm = 1
-            print("Refining Anisotropic atomic displacement parameters, E")
-        if 'J' in rc.refine_mode:
-            atm = 1
-            print("Refining valence electron population, J")
-        if 'K' in rc.refine_mode:
-            atm = 1
-            print("Refining Kappa, K")
-            # check we're using RHF scattering factors
-        if 'J' in rc.refine_mode or 'K' in rc.refine_mode:
-            if rc.scatter_factor_method < 4:
-                raise ValueError("scatter_factor_method must be 4 or 5 for kappa refinement")
-
-        if atm == 1:
-            # error check - do specified atom sites make sense
-            if len(rc.atomic_sites) > basis.n_atoms:
-                raise ValueError("Number of atomic sites to refine is larger \
-                                 than the number of atoms")
-            for i in range(len(rc.atomic_sites)):
-                if rc.atomic_sites[i] >= basis.n_atoms:
-                    raise ValueError(f"atomic_site {rc.atomic_sites[i]} selected for refinement but does not exist")
-                print(f"  Refining basis atom {rc.atomic_sites[i]}, {basis.atom_name[rc.atomic_sites[i]]}")
-
-        # non atom-specific refinements
-        if 'F' in rc.refine_mode:
-            print("Refining Lattice Parameters, F")
-        if 'G' in rc.refine_mode:
-            print("Refining Lattice Angles, G")
-        if 'H' in rc.refine_mode:
-            print("Refining Convergence Angle, H")
-        if 'I' in rc.refine_mode:
-            print("Refining Accelerating Voltage, I")
-        if 'O' in rc.refine_mode:
-            print("Beam pool optimisation, O")
-
-        if rc.correlation_type == 0:
-            print("  Using phase correlation")
-        elif rc.correlation_type == 1:
-            print("  Using Pearson correlation")
-        elif rc.correlation_type == 2:
-            print("  Using Pearson correlation with sub-pixel alignment")
-        elif rc.correlation_type == 3:
-            print("  Using dot product correlation with sub-pixel alignment")
-        elif rc.correlation_type == 4:
-            print("  Using Pearson correlation with affine transform and sub-pixel alignment")
-        elif rc.correlation_type == 5:
-            print("  Using Pearson correlation with Sobel filter")
-        elif rc.correlation_type == 6:
-            print("  Using Pearson correlation with mask")
-        else:
-            raise ValueError("Correlation type invalid in felix.inp")
-
-    # %% set up refinement
-    # --------------------------------------------------------------------
-    # n_variables calculated depending upon Ug and non-Ug refinement
-    # --------------------------------------------------------------------
-    # Ug refinement is a special case, cannot do any other refinement alongside
-    # We count the independent variables:
-    # rc.refined_variable = array of variables to be refined
-    # rc.refined_variable_type = what kind of variable, as follows
-    # 10 A1 = Ug amplitude *** NOT YET IMPLEMENTED ***
-    # 11 A2 = Ug phase *** NOT YET IMPLEMENTED ***
-    # 20 B = atom coordinate *** PARTIALLY IMPLEMENTED *** not all space groups
-    # 21 C = occupancy
-    # 22 D = isotropic atomic displacement parameters (ADPs)
-    # 23,24,25,26,27,28 E = anisotropic atomic displacement parameters (ADPs)
-    # 30,31,32 F = lattice parameters ***PARTIALLY IMPLEMENTED*** not rhombohedral
-    # 33,34,35 G = unit cell angles *** NOT YET IMPLEMENTED ***
-    # 40 H = convergence angle
-    # 41 I = accelerating_voltage_kv *** NOT YET IMPLEMENTED ***
-    # 50 K = Kappa
-    # 51 J = valence electrons
-    rc.n_variables = 0
-    rc.refined_variable = []  # array of floats, values to be refined
-    rc.refined_variable_type = []  # array of integers corresponding to above
-    rc.refined_variable_scale = []  # array of initial step sizes for differentials
-    rc.atom_refine_flag = []  # the index of the atom in the .cif, -1 if none
-    rc.atom_refine_vec = []  # the direction of atom movement, [0,0,0] if none
-    nullvec = np.array([0, 0, 0])  # null vector for above
-    if 'S' not in rc.refine_mode:
-
-        if 'O' in rc.refine_mode:
-            print("-------------------------------")
-            print("*** Beam pool optimisation ***")
-
-        if 'X' in rc.refine_mode:
-            print("-------------------------------")
-            print("*** Correlation analysis ***")
-            rc.thickness = np.atleast_1d(rc.initial_thickness)
-            rc.n_thickness = 1
-
-        n_sites = len(rc.atomic_sites)
-        # count refinement variables
-        if 'B' in rc.refine_mode:  # Atom coordinate refinement
-            # the input rc.atomic_sites gives the index of the atom in the cif
-            for i in range(n_sites):
-                # the [3, 3] matrix 'rc.moves' returned by atom_move gives the
-                # allowed movements for an atom (depending on its Wyckoff
-                # symbol and space group) as row vectors with magnitude 1.
-                # ***NB NOT ALL SPACE GROUPS IMPLEMENTED ***
-                rc.moves = px.atom_move(xtal.space_group,
-                                        xtal.space_group_number,
-                                        basis.wyckoff[rc.atomic_sites[i]])
-                degrees_of_freedom = np.sum(np.any(rc.moves, axis=1))
-                if degrees_of_freedom == 0:
-                    raise ValueError(f"Coordinate refinement of atom {rc.atomic_sites[i]} not possible")
-                else:
-                    for j in range(degrees_of_freedom):
-                        # the vector of movement
-                        rc.atom_coord_vec = rc.moves[j, :]
-                        # we refine the coordinate along the appropriate vector
-                        r_dot_v = np.dot(basis.atom_position[rc.atomic_sites[i]],
-                                         rc.moves[j, :])
-                        rc.refined_variable.append(r_dot_v)
-                        rc.refined_variable_type.append(20)  # flag to say it's a coord
-                        rc.refined_variable_scale.append(fu.delta[20])  # step size
-                        rc.atom_refine_flag.append(rc.atomic_sites[i])  # atom index
-                        rc.atom_refine_vec.append(rc.moves[j, :])  # atom movement
-                        rc.n_variables += 1
-                    sim.print_current_var(xtal, basis, rc, rc.n_variables-1)
-
-        if 'C' in rc.refine_mode:  # Occupancy
-            refined_sites = set()
-            for i in range(n_sites):
-                site = basis.mult_occ[rc.atomic_sites[i]]
-                # check if we already have this site
-                if site in refined_sites and 'X' not in rc.refine_mode:
-                    print(f"  Shared site: not refining occupancy of atom {rc.atomic_sites[i]}")
-                    continue
-                refined_sites.add(site)
-                rc.refined_variable.append(basis.occupancy[rc.atomic_sites[i]])
-                rc.refined_variable_type.append(21)
-                rc.refined_variable_scale.append(fu.delta[21])
-                rc.atom_refine_flag.append(rc.atomic_sites[i])
-                rc.atom_refine_vec.append(nullvec)  # no atom movement
-                sim.print_current_var(xtal, basis, rc, rc.n_variables)
-                rc.n_variables += 1
-
-        if 'D' in rc.refine_mode:  # Isotropic ADPs
-            for i in range(n_sites):
-                rc.refined_variable.append(basis.B_iso[rc.atomic_sites[i]])
-                rc.refined_variable_type.append(22)
-                rc.refined_variable_scale.append(fu.delta[22])
-                rc.atom_refine_flag.append(rc.atomic_sites[i])
-                rc.atom_refine_vec.append(nullvec)  # no atom movement
-                sim.print_current_var(xtal, basis, rc, rc.n_variables)
-                rc.n_variables += 1
-
-        if 'E' in rc.refine_mode:  # Anisotropic ADPs, only refine non-zero
-            for i in range(n_sites):
-                U = basis.u_aniso[rc.atomic_sites[i]]
-                # Extract symmetric independent components
-                aniso_params = np.array([U[0, 0], U[1, 1], U[2, 2],
-                                         U[0, 1], U[0, 2], U[1, 2]])
-                anisotypes = [23, 24, 25, 26, 27, 28]
-                for param, t in zip(aniso_params, anisotypes):
-                    if abs(param) > eps:
-                        rc.refined_variable.append(param)
-                        rc.refined_variable_type.append(t)
-                        rc.refined_variable_scale.append(fu.delta[t])
-                        rc.atom_refine_flag.append(rc.atomic_sites[i])
-                        rc.atom_refine_vec.append(nullvec)  # no atom movement
-                        rc.n_variables += 1
-
-        if 'F' in rc.refine_mode:  # Lattice parameters
-            # variable_type first digit=6 indicates lattice parameter
-            # second digit=1,2,3 indicates a,b,c
-            # This section needs work to include rhombohedral cells and
-            # non-standard settings!!!
-            rc.refined_variable.append(xtal.cell_a)  # is in all lattice types
-            rc.refined_variable_type.append(30)
-            rc.refined_variable_scale.append(fu.delta[30])
-            rc.atom_refine_flag.append(-1)  # -1 indicates not an atom
-            rc.atom_refine_vec.append(nullvec)  # no atom movement
-            if xtal.space_group_number < 75:  # Triclinic, monoclinic, orthorhombic
-                rc.refined_variable.append(xtal.cell_b)
-                rc.refined_variable_type.append(31)
-                rc.refined_variable_scale.append(fu.delta[31])
-                rc.atom_refine_flag.append(-1)
-                rc.n_variables += 1
-                rc.refined_variable.append(xtal.cell_c)
-                rc.refined_variable_type.append(32)
-                rc.refined_variable_scale.append(fu.delta[32])
-                rc.atom_refine_flag.append(-1)
-                rc.n_variables += 1
-                rc.atom_refine_vec.append(nullvec)  # no atom movement
-            elif 142 < xtal.space_group_number < 160:  # Rhombohedral 168
-                # Need to work out R- vs H- settings!!!
-                raise ValueError("Rhombohedral R- vs H- not yet implemented")
-            elif (160 < xtal.space_group_number < 195) or \
-                 (74 < xtal.space_group_number < 143):
-                rc.refined_variable.append(xtal.cell_c)
-                rc.refined_variable_type.append(32)
-                rc.refined_variable_scale.append(fu.delta[32])
-                rc.atom_refine_flag.append(-1)
-                rc.n_variables += 1
-                rc.atom_refine_vec.append(nullvec)  # no atom movement
-
-        if 'G' in rc.refine_mode:  # Unit cell angles
-            # Not yet implemented!!! variable_type 33,34,35
-            raise ValueError("Unit cell angle refinement not yet implemented")
-
-        if 'H' in rc.refine_mode:  # Convergence angle
-            rc.refined_variable.append(rc.convergence_angle)
-            rc.refined_variable_type.append(40)
-            rc.refined_variable_scale.append(fu.delta[40])
-            rc.atom_refine_flag.append(-1)
-            rc.atom_refine_vec.append(nullvec)  # no atom movement
-            print(f"Starting convergence angle {rc.convergence_angle} Å^-1")
-            rc.n_variables += 1
-
-        if 'I' in rc.refine_mode:  # accelerating_voltage_kv
-            rc.refined_variable.append(rc.accelerating_voltage_kv)
-            rc.refined_variable_type.append(41)
-            rc.refined_variable_scale.append(fu.delta[41])
-            rc.atom_refine_flag.append(-1)
-            rc.atom_refine_vec.append(nullvec)  # no atom movement
-            print(f"Starting kV {rc.accelerating_voltage_kv} kV")
-            rc.n_variables += 1
-
-        if 'J' in rc.refine_mode:
-            for i in range(n_sites):
-                rc.refined_variable.append(basis.pv[rc.atomic_sites[i]])
-                rc.refined_variable_type.append(51)
-                rc.refined_variable_scale.append(fu.delta[51])
-                rc.atom_refine_flag.append(rc.atomic_sites[i])
-                rc.atom_refine_vec.append(nullvec)  # no atom movement
-                rc.n_variables += 1
-
-        if 'K' in rc.refine_mode:
-            for i in range(n_sites):
-                rc.refined_variable.append(basis.kappa[rc.atomic_sites[i]])
-                rc.refined_variable_type.append(50)
-                rc.refined_variable_scale.append(fu.delta[50])
-                rc.atom_refine_flag.append(rc.atomic_sites[i])
-                rc.atom_refine_vec.append(nullvec)  # no atom movement
-                rc.n_variables += 1
-
-        # Total number of independent variables
-        if rc.n_variables == 0 and rc.refine_mode != 'O':
-            raise ValueError("No refinement variables! \
-            Check refine_mode flag in felix.inp. \
-                Valid refine modes are A,B,C,D,F,H,S,O,X")
-        if rc.n_variables == 1:
-            print("Only one independent variable")
-        else:
-            print(f"Number of independent variables = {rc.n_variables}")
-
-        rc.refined_variable = np.array(rc.refined_variable)
-        rc.refined_variable_sigma = np.zeros(rc.n_variables)
-        rc.refined_variable_fom = np.zeros(rc.n_variables)
-        rc.refined_variable_type = np.array(rc.refined_variable_type)
-        rc.refined_variable_scale = np.array(rc.refined_variable_scale)
-        rc.refined_variable_atom = np.array(rc.atom_refine_flag[:rc.n_variables])
-
-        rc.n_correlations = 1 + rc.n_variables * (rc.n_variables - 1) // 2
-        d = 2*rc.image_radius
-        cbed.lacbed_mask = np.zeros([rc.n_variables, d, d, rc.n_out],
-                                    dtype=np.float64)
-        cbed.lacbed_mask_i = np.zeros([rc.n_correlations, d, d, rc.n_out],
-                                      dtype=np.float64)
-        cbed.lacbed_mask_j = np.zeros([rc.n_correlations, d, d, rc.n_out],
-                                      dtype=np.float64)
     else:
-        # we still need a type for later code, set it to zero for sim only
-        rc.refined_variable_type = np.array([0])
+        set_up_variables(xtal, basis, rc)
+        print(f"  Using {names[rc.correlation_type]}")
+    print(f"{rc.n_thickness} thicknesses: "
+          f"{', '.join(f'{t/10:g}' for t in rc.thickness)} nm")
+    return xtal, basis, cell, hkl, bloch, cbed, rc
 
-    if 'X' in rc.refine_mode:
-        # check we have enough variables to correlate
-        if rc.n_variables < 2:
-            raise ValueError(" ## Too few variables to correlate! ##")
 
-    # # %% set up Ug refinement
-    # if 'A' in refine_mode:  # Ug refinement
-    #     print("Refining Structure Factors, A")
-    #     ...
+# ---------------------------------------------------------------------------
+if __name__ == '__main__':
 
-    # set up image arrays
-    cbed.lacbed_sim = np.zeros([rc.n_thickness, 2*rc.image_radius,
-                               2*rc.image_radius, rc.n_out], dtype=np.float64)
-    # difference images
-    cbed.lacbed_diff = np.copy(cbed.lacbed_sim)
-    # reference images
-    cbed.lacbed_ref = np.zeros([2*rc.image_radius,
-                               2*rc.image_radius, rc.n_out], dtype=np.float64)
-    # signature images - NB only initial thickness
-    cbed.lacbed_sig = np.zeros([rc.n_variables, 2*rc.image_radius,
-                               2*rc.image_radius, rc.n_out], dtype=np.float64)
-
-    if rc.n_thickness == 1:
-        print(f"Specimen thickness {rc.initial_thickness/10} nm")
-    else:
-        print(f"{rc.n_thickness} thicknesses: {', '.join(map(str, rc.thickness/10))} nm")
-
-    # %% baseline simulation
+    start = time.time()
+    print("-----------------------------------------------------------------")
+    print(f"felixrefine:  version {px.get_git()[:8]}")
+    print("felixrefine:  https://github.com/WarwickMicroscopy/Felix-python")
+    print("-----------------------------------------------------------------")
+    xtal, basis, cell, hkl, bloch, cbed, rc = read_inputs(os.getcwd())
+    everything = (xtal, basis, cell, hkl, bloch, cbed, rc)
     print("-------------------------------")
+
     if 'O' in rc.refine_mode:
-        diff_max, diff_mean, times = \
-            sim.optimise_pool(xtal, basis, cell, hkl, bloch, cbed, rc)
-    else:
+        print("*** Beam pool optimisation ***")
+        sim.optimise_pool(*everything)
+
+    elif 'S' in rc.refine_mode or 'X' in rc.refine_mode:
         print("Baseline simulation:")
-        sim.simulate(xtal, basis, cell, hkl, bloch, cbed, rc)
+        rc.image_binning = 1
+        sim.simulate(*everything)
         # print_LACBED has options 0=sim, 1=expt, 2=difference
         sim.print_LACBED(bloch, cbed, rc, 0)
-    if rc.image_processing == 1:
-        print(f"  Blur radius {rc.blur_radius} pixels")
-    print("-------------------------------")
+        if 'X' in rc.refine_mode:
+            print("*** Correlation analysis ***")
+            sim.correlations(*everything)
+            sim.print_LACBED(bloch, cbed, rc, 3)  # signature
+            if rc.plot > 0:
+                sim.plot_correlation(rc, bloch, basis, cbed)
+        sim.save_LACBED(xtal, bloch, cbed, rc)
 
-    if 'X' in rc.refine_mode:
-        sim.correlations(xtal, basis, cell, hkl, bloch, cbed, rc)
-
-    # %% read in experimental images and start refinement
-    os.chdir(rc.path)
-    if 'S' not in rc.refine_mode and 'X' not in rc.refine_mode:
-        cbed.lacbed_expt_raw = np.zeros([2*rc.image_radius, 2*rc.image_radius,
-                                         rc.n_out])
-        # get the list of available images
-        x_str = str(2*rc.image_radius)
-        dm3_folder = None
-        for dirpath, dirnames, filenames in os.walk(rc.path):
-            for dirname in dirnames:
-                # Check if 'dm3' and the number x are in the folder name
-                if 'dm3' in dirname.lower() and x_str in dirname:
-                    # Return the full path of the matching folder
-                    dm3_folder = os.path.join(dirpath, dirname)
-        if dm3_folder is not None:
-            dm3_files = [file for file in os.listdir(dm3_folder)
-                         if file.lower().endswith('.dm3')]
-            # just match the indices in the filename to felix.hkl
-            # expect the user to ensure the data is of the right material!
-            n_expt = rc.n_out
-            for i in range(rc.n_out):
-                g_string = px.hkl_string(bloch.hkl_indices[bloch.hkl_output[i]])
-                found = False
-                for file_name in dm3_files:
-                    if g_string in file_name:
-                        file_path = os.path.join(dm3_folder, file_name)
-                        cbed.lacbed_expt_raw[:, :, i] = (
-                            px.read_dm3(file_path,
-                                        2*rc.image_radius, rc.debug))
-                        found = True
-                if not found:
-                    n_expt -= 1
-                    print(f"{g_string} not found")
-            print(f"  {n_expt} experimental patterns loaded")
-            cbed.lacbed_expt = np.copy(cbed.lacbed_expt_raw)
-            # print experimental LACBED patterns
-            # print_LACBED has options 0=sim, 1=expt, 2=difference
-            sim.print_LACBED(bloch, cbed, rc, 1)
-            # initialise correlation
-            best_corr = np.ones(rc.n_out)
-        else:
-            raise ValueError(f"Experimental images DM3_{x_str}x{x_str} not found")
+    else:
+        # beam pool and list of patterns
+        sim.simulate(*everything)
+        sim.load_experiment(bloch, cbed, rc)
+        sim.print_LACBED(bloch, cbed, rc, 1)
+        if rc.correlation_type == 6:
+            px.read_mask(cbed, bloch, rc)
         print("-------------------------------")
-
-        # start refinement
-        sim.refine(xtal, basis, cell, hkl, bloch, cbed, rc)
-
-    # %% final print
-    sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
-    sim.save_LACBED(xtal, bloch, cbed, rc)
-    total_time = time.time() - start
-
-    # kappa model outputs
-    rc.plot = 5
-    if rc.scatter_factor_method > 3:
-        px.electron_density(xtal, basis, rc)
-
-    # comparisons with experiment
-    if all(x not in rc.refine_mode for x in ('S', 'O', 'X')):
-        sim.print_LACBED(bloch, cbed, rc, 2)  # difference sim-expt
-        for i in range(rc.n_variables):
-            sim.plot_parameter(rc, i)
-
-    # correlations
-    if 'X' in rc.refine_mode:
-        sim.print_LACBED(bloch, cbed, rc, 3)  # signature
-        sim.plot_correlation(rc, bloch, basis, cbed)
-        # sim.print_sig_pattern(0, 18, cbed, bloch)  # i=variable, j=pattern
-        # sim.print_sig_pattern(1, 18, cbed, bloch)  # i=variable, j=pattern
+        sim.refine(*everything)
+        sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
+        sim.print_LACBED(bloch, cbed, rc, 2)  # difference expt-sim
+        sim.save_LACBED(xtal, bloch, cbed, rc)
+        if rc.plot > 0:
+            for i in range(rc.n_variables):
+                sim.plot_parameter(rc, i)
+            if rc.scatter_factor_method > 3:
+                rc.plot = 5
+                px.electron_density(xtal, basis, rc)
 
     print("-----------------------------------------------------------------")
-    print(f"Total time {total_time:.1f} s")
+    print(f"Total time {time.time() - start:.1f} s")
     print("-----------------------------------------------------------------")
     print("|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||")
