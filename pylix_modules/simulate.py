@@ -608,44 +608,6 @@ def refine(xtal, basis, cell, hkl, bloch, cbed, rc):
             rc.refinement_scale *= 0.5
 
         elif rc.refine_method == 1:
-            # needs updating to function correctly!
-
-            # print("Multiparameter refinement, finding parameter gradients")
-            # # =========== step 1: individual variable minimisation
-            # # if all variables have been refined, reset
-            # if np.sum(np.abs(dydx)) < 1e-10:
-            #     dydx = np.ones(rc.n_variables)
-            # # Go through the variables looking at three points in the hope
-            # # of capturing a minimum - if there is one, we take it and remove
-            # # that variable from multidimensional refinement, dydx[i] = 0.
-            # # Otherwise dydx[i] is the gradient for that variable.
-            # # We also get a predicted best starting point
-            # # for gradient descent, rc.next_var
-            # for i in range(rc.n_variables):
-            #     # Skip variables already optimized
-            #     if abs(dydx[i]) < 1e-10:
-            #         dydx[i] = 0.0
-            #         continue
-            #     dydx[i] = refine_single_variable(xtal, basis, cell, hkl,
-            #                                          bloch, cbed, rc, i)
-
-            # # all variables have updated/predicted so do a final simulation
-            # # if it's better, update rc.best_fit and rc.best_var accordingly
-            # if np.count_nonzero(dydx) == 0:
-            #     print("Closing simulation for this cycle")
-            #     rc.refined_variable = np.copy(rc.next_var)
-            #     fom = sim_fom(xtal, basis, hkl, bloch, cbed, rc, i)
-            #     if (fom < rc.best_fit):
-            #         rc.best_fit = fom*1.0
-            #         rc.best_var = np.copy(rc.refined_variable)
-            # print("Vector gradient descent")
-            # # ===========step 2: vector descent
-            # # Downhill minimisation until we eliminate all variables
-            # while np.sum(np.abs(dydx)) > 1e-10:
-            #     # the returned dydx will have an extra zero!
-            #     dydx = refine_multi_variable(xtal, basis, cell, hkl,
-            #                                      bloch, cbed, rc, dydx, False)
-            # rc.refinement_scale *= (1 - 1 / (1 + rc.n_variables))
             print("Multiparameter refinement not functioning, needs updating")
         else:
             raise ValueError("No valid refine method (0,1) in felix.inp")
@@ -700,32 +662,6 @@ def refine_multi_variable(xtal, basis, cell, hkl, bloch, cbed,
     j = np.argmax(abs(dydx))
     t = rc.refined_variable_type[j]
     print(f"  Principal variable: changing {variable_message(t)}")
-
-    # Check the gradient vector magnitude and initialize vector descent
-    # if not single:  # needs updating
-    #     print(f"    Extrapolation, should be better than {100*rc.best_fit:.2f}%")
-    #     # initial trial uses the predicted best set of variables
-    #     rc.refined_variable = 1.0*rc.next_var
-    #     # simulate and get figure of merit
-    #     # check for validity: Occupancy and ADPs must be >=0
-    #     rc.refined_variable[j], cont = variable_check(rc.refined_variable[j],
-    #                                                   t)
-    #     fom = sim_fom(xtal, basis, cell, hkl, bloch, cbed, rc, j)
-    #     if rc.plot > 1:
-    #         print_LACBED(bloch, cbed, rc, 0)
-    #     # is it actually any better
-    #     if fom < rc.last_fit:
-    #         rc.best_fit = fom*1.0
-    #         rc.best_var = np.copy(rc.refined_variable)
-    #         print("Point 1 of 3: extrapolated")  # yes, use it
-    #     else:
-    #         print("Point 1 of 3: previous best")  # no, use the best
-    #     rc.refined_variable = np.copy(rc.best_var)
-    #     print_LACBED(bloch, cbed, rc, 0)
-    #     if rc.plot == 3:  # also do difference image
-    #         print_LACBED(bloch, cbed, rc, 2)
-
-    #     print(f"-a-----------------------------{rc.iter_count}")  # "{r3_var},{r3_fom}")
 
     # First point: incoming best simulation
     # starting point is the current best set of variables
@@ -810,10 +746,10 @@ def refine_multi_variable(xtal, basis, cell, hkl, bloch, cbed,
         plt.show()
 
         # masked figures of merit
-        masked_sim = (cbed.lacbed_mask[j] * sim)
-        masked_expt = (cbed.lacbed_mask[j] * cbed.lacbed_expt)
-        masked_ref = (cbed.lacbed_mask[j] * cbed.lacbed_ref)
-        refined_variable_hkl_fom = np.empty(rc.n_out)
+        # masked_sim = (cbed.lacbed_mask[j] * sim)
+        # masked_expt = (cbed.lacbed_mask[j] * cbed.lacbed_expt)
+        # masked_ref = (cbed.lacbed_mask[j] * cbed.lacbed_ref)
+        # refined_variable_hkl_fom = np.empty(rc.n_out)
         for i in range(rc.n_out):
             ex = masked_expt[:, :, i]
             ex = ex[ex != 0]  # 1d masked experimental image without zeros
@@ -1712,14 +1648,6 @@ def update_variables(xtal, basis, rc):
                     (var - r_dot_v), 1)
                 basis.atom_position[atom_id, :] = newpos
 
-                # ***
-                # hack for CaSrTiO3 keeping Ca & Sr together
-                # if atom_id == 0:
-                #     basis.atom_position[atom_id + 1, :] = newpos
-                #     # print('      hack: basis atom positions')
-                #     # print(basis.atom_position)
-                # ***
-
                 # error estimate - needs work
                 # Update uncertainty if independent_delta is non-zero
                 # if abs(independent_delta[i]) > 1e-10:  # Tiny threshold
@@ -1797,6 +1725,13 @@ def update_variables(xtal, basis, rc):
                     basis.kappa[j] = np.clip(var, 0.7, 1.3)
             elif sub[i] == 1:  # Pv
                 basis.pv[j] = var*1.0
+    # ***
+    # hack for CaSrTiO3 keeping Ca & Sr together
+    # basis.atom_position[1, :] = basis.atom_position[0, :]
+    # print('      hack: basis atom position 1 == basis atom position 0 !!!')
+    # print(basis.atom_position)
+    # ***
+
 
 
 def print_montage(bloch, cbed, rc, images, image_type, j):

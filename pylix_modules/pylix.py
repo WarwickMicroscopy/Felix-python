@@ -2864,7 +2864,6 @@ def atom_move(hm, space_group_number, wyckoff):
         elif ('g') in wyckoff:  # point symmetry mm, coordinate [0,1/2,z] & eq, allowed movement along z
             moves[0, :] = ([0.0, 0.0, 1.0])
         elif ('h') in wyckoff:  # point symmetry mm, coordinate [x,1/2+x,0] & eq, allowed movement along [110]
-            print("Spoink")
             moves[0, :] = ([1/np.sqrt(2), 1/np.sqrt(2), 0.0])
         elif ('i') in wyckoff:  # point symmetry 2, coordinate [x,x,1/4] & eq, allowed movement along [110]
             moves[0, :] = ([1/np.sqrt(2), 1/np.sqrt(2), 0.0])

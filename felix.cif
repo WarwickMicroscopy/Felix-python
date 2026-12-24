@@ -1,42 +1,79 @@
 
 #(C) 2026 by FIZ Karlsruhe - Leibniz Institute for Information Infrastructure.  All rights reserved.
-data_19790-ICSD
-_database_code_ICSD 19790
-_audit_creation_date 2021-08-01
-_chemical_name_common 'Calcium titanate'
-_chemical_formula_structural 'Ca Ti O3'
+data_162922-ICSD
+_database_code_ICSD 162922
+_audit_creation_date 2009-08-01
+_chemical_name_common 'Calcium titanate - HT'
+_chemical_formula_structural 'Ca0.4Sr0.6(Ti O3)'
 _chemical_formula_sum 'Ca1 O3 Ti1'
-_chemical_name_structure_type GdFeO3
-_exptl_crystal_density_diffrn 4.04
-_diffrn_ambient_temperature 225.
+_chemical_name_structure_type SrZrO3
+_exptl_crystal_density_diffrn 3.85
+_diffrn_ambient_temperature 1598.
+_citation_title
 
-_cell_length_a 5.4857
-_cell_length_b 5.4857
-_cell_length_c 7.7865
+;
+Structural phase transition and octahedral tilting in the calcium titanate
+perovskite Ca (Ti O3)
+;
+loop_
+_citation_id
+_citation_journal_full
+_citation_year
+_citation_journal_volume
+_citation_page_first
+_citation_page_last
+_citation_journal_id_ASTM
+primary 'Solid State Ionics' 2009 180 120 126 SSIOD3
+loop_
+_citation_author_citation_id
+_citation_author_name
+primary 'Yashima, M.'
+primary 'Ali, R.'
+_cell_length_a 5.485678(11)
+_cell_length_b 5.485678(11)
+_cell_length_c 7.786481(19)
 _cell_angle_alpha 90
 _cell_angle_beta 90
 _cell_angle_gamma 90
-_cell_volume 233.1
+_cell_volume 234.3159(13)
 _cell_formula_units_Z 4
-_space_group_name_H-M_alt 'P b n m'
-_space_group_IT_number 62
+_space_group_name_H-M_alt 'I 4/m c m'
+_space_group_IT_number 140
 loop_
 _space_group_symop_id
 _space_group_symop_operation_xyz
-1 '-x+1/2, y+1/2, z'
-2 'x, y, -z+1/2'
-3 'x+1/2, -y+1/2, z+1/2'
-4 '-x, -y, -z'
-5 'x+1/2, -y+1/2, -z'
-6 '-x, -y, z+1/2'
-7 '-x+1/2, y+1/2, -z+1/2'
-8 'x, y, z'
-loop_
-_atom_type_symbol
-_atom_type_oxidation_number
-Ca2+ 2
-Ti4+ 4
-O2- -2
+1 'y, x, -z+1/2'
+2 '-y, -x, -z+1/2'
+3 '-y, x, -z'
+4 'y, -x, -z'
+5 'x, -y, -z+1/2'
+6 '-x, y, -z+1/2'
+7 'x, y, -z'
+8 '-x, -y, -z'
+9 '-y, -x, z+1/2'
+10 'y, x, z+1/2'
+11 'y, -x, z'
+12 '-y, x, z'
+13 '-x, y, z+1/2'
+14 'x, -y, z+1/2'
+15 '-x, -y, z'
+16 'x, y, z'
+17 'y+1/2, x+1/2, -z'
+18 '-y+1/2, -x+1/2, -z'
+19 '-y+1/2, x+1/2, -z+1/2'
+20 'y+1/2, -x+1/2, -z+1/2'
+21 'x+1/2, -y+1/2, -z'
+22 '-x+1/2, y+1/2, -z'
+23 'x+1/2, y+1/2, -z+1/2'
+24 '-x+1/2, -y+1/2, -z+1/2'
+25 '-y+1/2, -x+1/2, z'
+26 'y+1/2, x+1/2, z'
+27 'y+1/2, -x+1/2, z+1/2'
+28 '-y+1/2, x+1/2, z+1/2'
+29 '-x+1/2, y+1/2, z'
+30 'x+1/2, -y+1/2, z'
+31 '-x+1/2, -y+1/2, z+1/2'
+32 'x+1/2, y+1/2, z+1/2'
 loop_
 _atom_site_label
 _atom_site_type_symbol
@@ -45,10 +82,10 @@ _atom_site_Wyckoff_symbol
 _atom_site_fract_x
 _atom_site_fract_y
 _atom_site_fract_z
-_atom_site_B_iso_or_equiv
 _atom_site_occupancy
-Ca1 Ca2+ 4 c 0.0 0.0 0.25 1.13 0.4
-Sr1 Sr2+ 4 c 0.0 0.0 0.25 1.13 0.6
-Ti1 Ti4+ 4 b 0.0 0.5 0.0 0.88 1.0
-O1 O2- 4 c 0.0 0.5 0.25 1.34 1.0
-O2 O2- 8 d 0.7764 0.2764 0 1.34 1.0
+_atom_site_B_iso_or_equiv
+Ca1 Ca 4 b 0 0.5 0.25 0.15 1.1
+Sr1 Sr 4 b 0 0.5 0.25 0.85 1.27
+Ti1 Ti 4 c 0 0 0 1 1.05
+O1 O 4 a 0 0 0.25 1 1.6
+O2 O 8 h 0.27540(16) 0.77540(16) 0 1 1.7
