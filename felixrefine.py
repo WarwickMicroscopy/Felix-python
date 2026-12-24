@@ -221,9 +221,20 @@ def set_up_variables(xtal, basis, rc):
         for i in one_for_each_site("coordinates"):
             moves = px.allowed_moves(xtal, basis.atom_position[i])
             if len(moves) == 0:
-                raise ValueError(f"Atom {i}, {basis.atom_label[i]}, has no free coordinates")
+                print(f"  Atom {i}, {basis.atom_label[i]}, has no free coordinates")
             for v in moves:
                 add(basis.atom_position[i] @ v, 20, i, v)
+        # in polar space groups moving all atoms together changes nothing, so
+        # one of them has to stay where it is
+        if set(basis.mult_occ[sites]) == set(basis.mult_occ):
+            for axis in px.row_reduce(xtal.symmetry_matrix.mean(axis=0).T)[0]:
+                axis = axis / np.linalg.norm(axis)
+                overlap = [abs(v[3] @ axis) if v[1] == 20 else 0
+                           for v in variables]
+                k = int(np.argmax(overlap))
+                print(f"  Atom {variables[k][2]} fixes the origin along "
+                      f"{np.round(axis, 3)}")
+                del variables[k]
     if 'C' in mode:
         for i in (sites if 'X' in mode else one_for_each_site("occupancy")):
             add(basis.occupancy[i], 21, i)
