@@ -135,8 +135,11 @@ class RunControl:
     correlation_type = None
     atomic_sites = None
     no_of_ugs = None
+    same_b = 1  # atoms on a shared site have the same B_iso, 0 = separate
+    output_folder = ''  # for results; '' is the folder with felix.inp
     # these have default values, so felix.inp does not need them
     image_binning = 1  # n x n pixels are averaged during refinement
+    accurate_beams = 0  # refine_method 1, see simulate.refine_together
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 
@@ -154,6 +157,8 @@ class RunControl:
     refined_variable: NDArray[np.floating] | None = None
     refined_variable_type: NDArray[np.integer] | None = None
     refined_variable_sigma: NDArray[np.floating] | None = None
+    specific: NDArray[np.floating] | None = None  # see specific_changes
+    covariance: NDArray[np.floating] | None = None  # only refine_method 1
     refined_variable_scale: NDArray[np.floating] | None = None
     refined_variable_fom: NDArray[np.floating] | None = None
     lacbed_fit_sigma: NDArray[np.floating] | None = None
@@ -320,6 +325,11 @@ class Cif:
     space_group_symop_operation_xyz = None
     symmetry_equiv_pos_as_xyz = None
     symmetry_space_group_name_h_m = None
+    symmetry_int_tables_number = None
+    space_group_name_h_m_full = None
+    space_group_name_hall = None
+    symmetry_space_group_name_hall = None
+    atom_site_site_symmetry_multiplicity = None
 
     def update_from_dict(self, data):
         for key, value in data.items():
@@ -362,10 +372,13 @@ class Crystal:
                                    microscope frame
     """
     space_group: str = ""
+    space_group_symbol: str = ""  # as written in felix.cif
     chemical_formula: str = ""
     lattice_type: str = ""
     space_group_number: int = 0
-    rhombohedral: bool = False  # a=b=c, alpha=beta=gamma
+    # groups of axes with the same length or angle, see px.cell_constraints
+    same_lengths: list | None = None
+    same_angles: list | None = None
     symmetry_matrix: NDArray[np.integer] | None = None
     symmetry_vector: NDArray[np.floating] | None = None
     cell_a: float = 0.0
@@ -420,6 +433,7 @@ class Basis:
     oxno: NDArray[np.integer] | None = None
     atomic_number: NDArray[np.integer] | None = None
     wyckoff: list | None = None
+    type_symbol: list | None = None  # as written in felix.cif
     atom_position: NDArray[np.floating] | None = None
     occupancy: NDArray[np.floating] | None = None
     mult_occ: NDArray[np.integer] | None = None

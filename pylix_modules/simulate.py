@@ -105,7 +105,7 @@ def propagate(potential, s_g, m, thickness, out):
                               axis=1)
 
 
-def choose_beams(bloch, rc):
+def choose_beams(bloch, rc, number):
     """
     Chooses the strong beams, bloch.strong_beam_indices.
 
@@ -128,7 +128,7 @@ def choose_beams(bloch, rc):
                      axis=1)
     score = (u[:, 0] + u[:, similar].mean(axis=1)) * closeness
     score[similar] = np.inf
-    n = min(max(rc.min_strong_beams, similar.sum()), bloch.n_hkl)
+    n = min(max(number, similar.sum()), bloch.n_hkl)
     limit = np.sort(score)[::-1][n-1]
     rest = np.setdiff1d(np.flatnonzero(score >= limit * (1 - 1e-3)),
                         bloch.hkl_output)
@@ -174,7 +174,7 @@ def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
     n_pix = 2 * rc.image_radius // rc.image_binning
     px.deviation_parameter(bloch, rc, n_pix)
     if bloch.strong_beam_indices is None:
-        choose_beams(bloch, rc)
+        choose_beams(bloch, rc, rc.min_strong_beams)
 
     if first:
         rc.n_out = bloch.n_out
@@ -182,7 +182,7 @@ def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
         print(f"  There are {cell.n_atoms} atoms in the unit cell")
         print(f"  Mean inner potential = {mip:.1f} Volts")
         print(f"  Beam pool: {bloch.n_hkl} reflexions ({bloch.n_beams} strong beams)")
-        print(f"  Maximum |g| = {np.max(bloch.g_pool_mag)/(2*np.pi):.3f} 1/Å")
+        print(f"  Maximum |g| = {np.max(bloch.g_pool_mag)/(2*np.pi):.3f} 1/Ã…")
         if rc.plot > 0:
             plot_unit_cell(cell)
             plot_beam_pool(bloch)
@@ -627,7 +627,7 @@ def edges(images):
 # refinement
 # ---------------------------------------------------------------------------
 def variable_message(vtype):
-    """Map variable type → message string."""
+    """Map variable type â†’ message string."""
     return variable_format[vtype][0]
 
 
@@ -635,14 +635,14 @@ def variable_message(vtype):
 variable_format = {
     10: ("Ug amplitude", 3, ""), 11: ("Ug phase", 3, ""),
     20: ("Atom coordinates", 5, ""), 21: ("Occupancy", 3, ""),
-    22: ("B_iso", 3, " Å^2"),
-    23: ("U[1,1]", 5, " Å^2"), 24: ("U[2,2]", 5, " Å^2"),
-    25: ("U[3,3]", 5, " Å^2"), 26: ("U[1,2]", 5, " Å^2"),
-    27: ("U[1,3]", 5, " Å^2"), 28: ("U[2,3]", 5, " Å^2"),
-    30: ("Lattice parameter a", 4, " Å"), 31: ("Lattice parameter b", 4, " Å"),
-    32: ("Lattice parameter c", 4, " Å"), 33: ("Lattice alpha", 4, " rad"),
+    22: ("B_iso", 3, " Ã…^2"),
+    23: ("U[1,1]", 5, " Ã…^2"), 24: ("U[2,2]", 5, " Ã…^2"),
+    25: ("U[3,3]", 5, " Ã…^2"), 26: ("U[1,2]", 5, " Ã…^2"),
+    27: ("U[1,3]", 5, " Ã…^2"), 28: ("U[2,3]", 5, " Ã…^2"),
+    30: ("Lattice parameter a", 4, " Ã…"), 31: ("Lattice parameter b", 4, " Ã…"),
+    32: ("Lattice parameter c", 4, " Ã…"), 33: ("Lattice alpha", 4, " rad"),
     34: ("Lattice beta", 4, " rad"), 35: ("Lattice gamma", 4, " rad"),
-    40: ("Convergence angle", 4, " Å^-1"), 41: ("Accelerating voltage", 2, " kV"),
+    40: ("Convergence angle", 4, " Ã…^-1"), 41: ("Accelerating voltage", 2, " kV"),
     50: ("Kappa", 3, ""), 51: ("Pv", 4, ""),
 }
 
@@ -676,6 +676,22 @@ def variable_check(x, t):
     return min(max(x, low), high), low <= x <= high
 
 
+def within_limits(basis, rc, variables):
+    """the nearest allowed values, including the total occupancy of a site"""
+    values = np.array([variable_check(x, t)[0] for x, t in
+                       zip(variables, rc.refined_variable_type)], dtype=float)
+    if 'X' in rc.refine_mode:
+        return values
+    occupancy = np.flatnonzero(rc.refined_variable_type == 21)
+    site = np.array([basis.mult_occ[rc.atom_refine_flag[k]] for k in occupancy])
+    for s in set(site):
+        k = occupancy[site == s]
+        if np.count_nonzero(basis.mult_occ == s) > 1:
+            values[k] *= min(1, basis.site_occupancy[s]
+                             / max(values[k].sum(), 1e-30))
+    return values
+
+
 def update_variables(xtal, basis, rc):
     """
     Puts the values in rc.refined_variable into xtal, basis and rc.
@@ -696,40 +712,35 @@ def update_variables(xtal, basis, rc):
             step = v * (value - basis.atom_position[j] @ v)
             basis.atom_position[basis.mult_occ == basis.mult_occ[j]] += step
         elif typ == 21:
+            # atoms on the same site that are not refined take up the rest
             others = basis.mult_occ == basis.mult_occ[j]
-            others[j] = False
+            refined = [k for k in range(rc.n_variables)
+                       if rc.refined_variable_type[k] == 21
+                       and others[rc.atom_refine_flag[k]]]
+            others[[rc.atom_refine_flag[k] for k in refined]] = False
             if np.any(others) and 'X' not in rc.refine_mode:
                 total = basis.site_occupancy[j]
-                value = min(value, total)
                 share = basis.site_share[others]
                 share = share / share.sum() if share.sum() > 0 \
                     else np.full(len(share), 1 / len(share))
-                basis.occupancy[others] = (total - value) * share
+                basis.occupancy[others] = share * max(
+                    total - rc.refined_variable[refined].sum(), 0)
             basis.occupancy[j] = value
         elif typ == 22:
-            basis.u_aniso[j] = px.isotropic_u(xtal, value / (8 * np.pi**2))
+            same = basis.mult_occ == basis.mult_occ[j] if rc.same_b else j
+            basis.u_aniso[same] = px.isotropic_u(xtal, value / (8 * np.pi**2))
         elif 23 <= typ <= 28:
             a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[typ - 23]
             # other components may have to follow, see px.allowed_u
             basis.u_aniso[j] += (value - basis.u_aniso[j, a, b]) \
                 * rc.atom_refine_vec[i]
-        elif typ == 30:
-            # b and c follow a when the crystal system requires it
-            if xtal.space_group_number > 74:
-                xtal.cell_b = value
-            if xtal.space_group_number > 194 or xtal.rhombohedral:
-                xtal.cell_c = value
-            xtal.cell_a = value
-        elif typ == 31:
-            xtal.cell_b = value
-        elif typ == 32:
-            xtal.cell_c = value
-        elif 33 <= typ <= 35:
-            if xtal.rhombohedral:
-                xtal.cell_alpha = xtal.cell_beta = xtal.cell_gamma = value
-            else:
-                setattr(xtal, ("cell_alpha", "cell_beta",
-                               "cell_gamma")[typ - 33], value)
+        elif 30 <= typ <= 35:
+            # the ones that have to be the same change too
+            names, same = (("cell_a", "cell_b", "cell_c"), xtal.same_lengths) \
+                if typ < 33 else (("cell_alpha", "cell_beta", "cell_gamma"),
+                                  xtal.same_angles)
+            for k in next(axes for axes in same if (typ - 30) % 3 in axes):
+                setattr(xtal, names[k], value)
         elif typ == 40:
             rc.convergence_angle = value
         elif typ == 41:
@@ -742,10 +753,7 @@ def update_variables(xtal, basis, rc):
 
 def sim_fom(xtal, basis, cell, hkl, bloch, cbed, rc, variables):
     """simulation and figure of merit for an array of variables"""
-    rc.refined_variable = np.array(variables, dtype=float)
-    for i in range(rc.n_variables):
-        rc.refined_variable[i], _ = variable_check(
-            rc.refined_variable[i], rc.refined_variable_type[i])
+    rc.refined_variable = within_limits(basis, rc, variables)
     update_variables(xtal, basis, rc)
     simulate(xtal, basis, cell, hkl, bloch, cbed, rc)
     fom = figure_of_merit(bloch, cbed, rc)
@@ -883,11 +891,22 @@ def minimise_variable(here, i, step, max_steps=10):
             break
 
 
-def refine_together(here, max_cycles=20):
+def refine_together(here, max_cycles=30):
     """
     Refines all variables, the thickness and the distortion together by least
-    squares (Levenberg-Marquardt).  Each cycle needs one simulation for each
-    variable, to find its derivative, and one or more for the new point.
+    squares (Levenberg-Marquardt) on the difference between simulation and
+    experiment, see normal_equations.
+
+    The derivatives of the patterns, dI/dp, need one simulation for each
+    variable.  This is only done at the start, when there is no more progress
+    and at the end.  In between they are corrected using the difference
+    between the last two simulations (Broyden's method).
+
+    Too few beams give small errors in the patterns that look like a change of
+    composition, but they hardly matter for the derivatives.  So when
+    rc.accurate_beams is more than rc.min_strong_beams it is used for the
+    simulations that are compared with experiment, and the smaller number for
+    the derivatives.
 
     Uncertainties are found from the scatter between patterns: each pattern
     is one independent measurement, not each pixel, since the errors of
@@ -910,9 +929,18 @@ def refine_together(here, max_cycles=20):
         rc.thickness = np.array([t - d_t, t, t + d_t])
         rc.n_thickness = 3
 
-    def evaluate(variables, t):
+    two_sets = rc.accurate_beams > rc.min_strong_beams
+    few = bloch.strong_beam_indices
+    if two_sets:
+        choose_beams(bloch, rc, rc.accurate_beams)
+        print(f"  {len(few)} beams for derivatives and {bloch.n_beams} for "
+              "comparison with experiment")
+    many = bloch.strong_beam_indices
+
+    def evaluate(variables, t, beams=many):
         """simulation at one point"""
         around(t)
+        bloch.strong_beam_indices = beams
         rc.refined_variable = np.array(variables)
         update_variables(xtal, basis, rc)
         simulate(xtal, basis, cell, hkl, bloch, cbed, rc)
@@ -931,23 +959,25 @@ def refine_together(here, max_cycles=20):
     sims = evaluate(best, t)
     fom, moved, foms = cost(sims[1], shape)
     damping, converged = 1e-3, False
+    raw = None  # derivatives, before they are moved
     for cycle in range(max_cycles):
-        # derivatives
-        derivatives = []
-        for i in range(n_v):
-            d = 0.2 * rc.refined_variable_scale[i]
-            # away from a limit
-            if not variable_check(best[i] + d, typ[i])[1]:
-                d = -d
-            trial = np.copy(best)
-            trial[i] += d
-            change = (evaluate(trial, t)[1] - sims[1]) / d
-            derivatives.append(change)
-        derivatives.append((sims[2] - sims[0]) / (2*d_t))
-        n_p = len(derivatives)
-        if fit_shape:
-            derivatives = [apply_distortion(cbed, rc, d, shape)
-                           for d in derivatives]
+        fresh = raw is None
+        if fresh:
+            fom_fresh, best_fresh = fom, np.copy(best)
+            start = evaluate(best, t, few)[1] if two_sets else sims[1]
+            raw = np.empty((n_v + 1, *sims[1].shape))
+            for i in range(n_v):
+                d = 0.2 * rc.refined_variable_scale[i]
+                trial = np.copy(best)
+                trial[i] += d
+                if np.any(within_limits(basis, rc, trial) != trial):
+                    d = -d  # away from a limit
+                    trial[i] = best[i] + d
+                raw[i] = (evaluate(trial, t, few)[1] - start) / d
+        raw[n_v] = (sims[2] - sims[0]) / (2*d_t)
+        n_p = n_v + 1
+        derivatives = [apply_distortion(cbed, rc, d, shape)
+                       for d in raw] if fit_shape else raw
         matrix, vector = normal_equations(cbed, rc, moved, derivatives)
         n_d = len(shape)
         prior = np.zeros(n_p + n_d)
@@ -955,6 +985,13 @@ def refine_together(here, max_cycles=20):
         matrix += np.diag(prior)
         total = vector.sum(axis=0)
         total[n_p:] -= prior[n_p:] * shape
+        # uncertainty from the scatter between patterns
+        spread = vector - vector.mean(axis=0)
+        inverse = np.linalg.pinv(matrix, hermitian=True)
+        n_g = np.count_nonzero(cbed.weight)
+        rc.covariance = covariance = inverse @ (spread.T @ spread) @ inverse \
+            * n_g / max(n_g - 1, 1)
+        sigma = np.sqrt(np.diag(covariance))
         accepted = False
         for _ in range(6):
             scale = np.sqrt(np.diag(matrix)) + 1e-30
@@ -976,12 +1013,15 @@ def refine_together(here, max_cycles=20):
             # not more than one pixel and 50 Angstroms at a time
             step[n_p:] *= min(1, 1 / (np.linalg.norm(step[n_p:]) + 1e-30))
             step[n_v:n_p] = np.clip(step[n_v:n_p], -50, 50)
-            trial = np.array([variable_check(best[i] + step[i], typ[i])[0]
-                              for i in range(n_v)])
+            trial = within_limits(basis, rc, best + step[:n_v])
+            step[:n_v] = trial - best
             t_new = max(t + step[n_v:n_p].sum(), 2*d_t)
             shape_new = shape + step[n_p:]
-            # nothing more to gain
-            if step @ total - step @ matrix @ step / 2 \
+            # Nothing more to gain.  The figure of merit is not enough: when
+            # variables are correlated (occupancies of a shared site) it
+            # hardly changes, although they are still far from the best values
+            small = np.all(np.abs(step[:n_v]) < 0.2 * sigma[:n_v])
+            if small and step @ total - step @ matrix @ step / 2 \
                     < 0.02 * abs(rc.precision):
                 break
             sims_new = evaluate(trial, t_new)
@@ -989,28 +1029,35 @@ def refine_together(here, max_cycles=20):
             if result[0] <= fom:
                 accepted = True
                 break
-            if result[0] - fom < 1e-6:
+            if result[0] - fom < 1e-7:
                 break
             damping = max(damping * 10, 1e-3)
-        # uncertainty from the scatter between patterns
-        spread = vector - vector.mean(axis=0)
-        inverse = np.linalg.pinv(matrix, hermitian=True)
-        n_g = np.count_nonzero(cbed.weight)
-        covariance = inverse @ (spread.T @ spread) @ inverse \
-            * n_g / max(n_g - 1, 1)
-        sigma = np.sqrt(np.diag(covariance))
+            if not fresh:  # better derivatives rather than a smaller step
+                break
+        # no need to calculate them again if nothing has changed since then
+        fresh = fresh or (fom_fresh - fom < 0.1 * abs(rc.precision) and np.all(
+            np.abs(best - best_fresh) < sigma[:n_v]))
+        if not accepted and not fresh:
+            raw = None
+            continue
         if not accepted:
             converged = True
         else:
             gain = fom - result[0]
+            # Broyden: the derivatives have to agree with this step
+            size = step[:n_p] / np.append(rc.refined_variable_scale, d_t)
+            error = sims_new[1] - sims[1] - np.tensordot(step[:n_p], raw, 1)
+            raw += np.multiply.outer(
+                size / np.append(rc.refined_variable_scale, d_t)
+                / (size @ size + 1e-30), error)
             best, t, shape, sims = trial, t_new, shape_new, sims_new
             fom, moved, foms = result
             damping = max(damping / 10, 1e-6)
-            # finished when the improvement is negligible, or when it is small
-            # and the variables change by much less than their uncertainty
-            converged = gain < 0.02 * abs(rc.precision) or (
-                gain < 0.2 * abs(rc.precision)
-                and np.all(np.abs(step[:n_v]) < 0.1 * sigma[:n_v]))
+            # finished when the improvement is small and the variables change
+            # by less than their uncertainty
+            converged = gain < 0.2 * abs(rc.precision) and small
+            if converged and not fresh:  # make sure
+                converged, raw = False, None
         rc.fit_log.append(fom)
         rc.param_log.append(np.copy(best))
         values = ", ".join(f"{x:.5g}" for x in best)
@@ -1027,12 +1074,44 @@ def refine_together(here, max_cycles=20):
         norm = np.outer(sigma[:n_v], sigma[:n_v]) + 1e-30
         print("  Correlations between the variables:")
         print(np.round(covariance[:n_v, :n_v] / norm, 2))
+    bloch.strong_beam_indices = many
+    specific_changes(cbed, basis, rc, raw, shape if fit_shape else None, matrix)
     rc.best_var, rc.best_fit = best, fom
     rc.best_distortion = shape if fit_shape else None
     rc.refined_variable = np.copy(best)
     update_variables(xtal, basis, rc)
     if rc.plot > 0:
         plot_progress(rc)
+
+
+def specific_changes(cbed, basis, rc, derivatives, shape, matrix):
+    """
+    The part of the change of the patterns, dI/dp, that is specific to each
+    variable: what is left when everything that can be imitated by the other
+    variables, thickness and distortion has been taken away.
+
+    Least squares uses exactly this image as the mask (with + and -) to find
+    each variable: step = sum(specific * difference) / sum(specific**2).  The
+    size of the specific part, compared with the whole change, shows if a
+    variable can be found independently of the others.  Images are in
+    cbed.lacbed_sig, rc.specific has the fractions.
+    """
+    n_v, n_p = rc.n_variables, len(derivatives)
+    inverse = np.linalg.pinv(matrix, hermitian=True)
+    size = np.diag(inverse)[:n_v] * np.diag(matrix)[:n_v]
+    rc.specific = 1 / np.sqrt(np.maximum(size, 1.0))
+    moved = np.stack([apply_distortion(cbed, rc, d, shape)
+                      for d in derivatives]) if shape is not None else derivatives
+    # only the variables and thickness are subtracted from the images
+    inverse = np.linalg.pinv(matrix[:n_p, :n_p], hermitian=True)
+    cbed.lacbed_sig = np.tensordot(
+        inverse[:n_v] / np.diag(inverse)[:n_v, None], moved, 1)
+    print("  Part of the change that is specific to each variable:")
+    for i in range(n_v):
+        warning = "  ***hard to separate from the others***" \
+            if rc.specific[i] < 0.25 else ""
+        print(f"    {variable_label(basis, rc, i)}: "
+              f"{100*rc.specific[i]:.0f}%{warning}")
 
 
 # ---------------------------------------------------------------------------
@@ -1143,7 +1222,7 @@ def remove_outliers(img):
 # ---------------------------------------------------------------------------
 def save_masks(cbed, bloch, rc):
     """Saves weighting masks, mask_i (0_) and mask_j (1_)"""
-    folder = os.path.join(rc.path, 'Masks')
+    folder = os.path.join(rc.path, rc.output_folder, 'Masks')
     os.makedirs(folder, exist_ok=True)
     for i, g in enumerate(bloch.hkl_indices[bloch.hkl_output]):
         for j in range(len(cbed.lacbed_mask_i)):
@@ -1152,25 +1231,38 @@ def save_masks(cbed, bloch, rc):
                     os.path.join(folder, f"{k}_{j}_{px.hkl_string(g)}.bin"))
 
 
+def output_names(xtal, rc):
+    """name of the material for files, and the folder for the results"""
+    name = re.sub(r'[<>:"/\\|?*]', '_', xtal.chemical_formula)
+    return name, os.path.join(rc.path, rc.output_folder, name)
+
+
 def save_LACBED(xtal, bloch, cbed, rc):
     """
     Saves LACBED patterns as .bin (float64) and .png, in a folder for the
     material with one for each thickness.  After a refinement it is only the
     best thickness, otherwise all of them.
     """
-    name = re.sub(r'[<>:"/\\|?*]', '_', xtal.chemical_formula)
+    name, main = output_names(xtal, rc)
     refined = rc.fit_log is not None
     for j in ([rc.best_t] if refined else range(len(rc.thickness))):
         # 0.1 nm steps are kept if there are any
         t = f"{rc.thickness[j]/10:.1f}".removesuffix(".0")
-        folder = os.path.join(rc.path, name, f"{t}nm")
+        folder = os.path.join(main, f"{t}nm")
         os.makedirs(folder, exist_ok=True)
         for i, g in enumerate(bloch.hkl_indices[bloch.hkl_output]):
             image = np.ascontiguousarray(cbed.lacbed_sim[j, :, :, i])
             fname = os.path.join(folder, f"{name}_{px.hkl_string(g)}_{t}nm")
             image.tofile(fname + ".bin")
             plt.imsave(fname + ".png", image, cmap='gray')
-    print(f"Patterns saved in {os.path.join(rc.path, name)}")
+    print(f"Patterns saved in {main}")
+
+
+def save_structure(xtal, basis, rc):
+    """the refined structure as a .cif, next to the patterns"""
+    name, folder = output_names(xtal, rc)
+    os.makedirs(folder, exist_ok=True)
+    px.write_cif(os.path.join(folder, f"{name}_refined.cif"), xtal, basis, rc)
 
 
 def finish_plot(ax, x_label, y_label, percent=False):
@@ -1277,7 +1369,7 @@ def plot_beam_pool(bloch):
                 xycoords='axes pixels', size=24)
     ax.set_aspect('equal')
     ax.grid(True, color='grey', linestyle='--', linewidth=0.5)
-    ax.set_xlabel('1/Å')
+    ax.set_xlabel('1/Ã…')
     plt.show()
 
 
@@ -1328,8 +1420,8 @@ def plot_charge_density(xtal, basis, rc, i):
     plt.plot(r, cd_total, label='total')
     ax.set_xlim(left=1e-02)
     ax.set_ylim(bottom=1e-02)
-    ax.set_xlabel(r'$r$, Å', size=24)
-    ax.set_ylabel(r'Charge density, electrons/Å$^3$', size=24)
+    ax.set_xlabel(r'$r$, Ã…', size=24)
+    ax.set_ylabel(r'Charge density, electrons/Ã…$^3$', size=24)
     ax.legend(loc='best', fontsize=22)
     plt.yscale('log')
     plt.xscale('log')
@@ -1363,7 +1455,7 @@ def plot_f_e(basis, rc, s, f_kappa, f_k, i):
     ax.set_ylim(bottom=0)
     # ax.set_xlim(left=0)
     # ax.set_ylim(top=10)
-    ax.set_xlabel(r'$s$ (Å$^{-1}$)', size=24)
+    ax.set_xlabel(r'$s$ (Ã…$^{-1}$)', size=24)
     ax.set_ylabel(r'$f_e$', size=24)
     ax.legend(loc='best', fontsize=22)
     # plt.xscale('log')
@@ -1398,7 +1490,7 @@ def plot_f_x(s, f_x_v, f_x_c, kappa, pv, name):
     plt.grid(True, which='both')
     tit = f"X-ray scattering factor for atom {name}"
     plt.title(tit, fontsize=24)
-    ax.set_xlabel(r'$s$ (Å$^{-1}$)', size=24)
+    ax.set_xlabel(r'$s$ (Ã…$^{-1}$)', size=24)
     ax.set_ylabel('$f_x$', size=24)
     ax.set_xlim(left=0)
     ax.legend(loc='best', fontsize=22)

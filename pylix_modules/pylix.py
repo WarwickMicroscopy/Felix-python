@@ -1,4 +1,6 @@
 import ast
+import fractions
+import functools
 import glob
 import re
 import numpy as np
@@ -182,6 +184,10 @@ def read_cif(filename):
         "_space_group_name_h-m_alt",
         "_symmetry_space_group_name_h-m",
         "_symmetry_space_group_name_hall",
+        "_space_group_name_hall",
+        "_space_group_name_h-m_full",
+        "_atom_site_symmetry_multiplicity",
+        "_atom_site_site_symmetry_multiplicity",
         "_chemical_formula_structural",
         "_chemical_formula_iupac",
         "_chemical_formula_sum",
@@ -278,6 +284,532 @@ def symop_convert(symop_xyz):
                 else:
                     vec[i, j] += value
     return mat, vec
+
+
+def operation(matrix, vector=(0, 0, 0)):
+    """symmetry operation as a 4x4 matrix"""
+    result = np.eye(4)
+    result[:3, :3], result[:3, 3] = matrix, vector
+    return result
+
+
+def close_group(operations):
+    """
+    All the operations that can be made by combining the given ones, without
+    lattice translations [n, 4, 4].  Translations must be multiples of 1/48.
+    """
+    def tidy(ops):
+        ops = np.array(ops).reshape(-1, 4, 4)
+        ops[:, :3, 3] = np.round(ops[:, :3, 3] * 48) % 48 / 48
+        _, first = np.unique(np.round(ops[:, :3].reshape(len(ops), -1) * 48),
+                             axis=0, return_index=True)
+        return ops[np.sort(first)]
+
+    group = tidy([np.eye(4), *operations])
+    while True:
+        larger = tidy(np.concatenate(
+            [group, np.einsum('iab,jbc->ijac', group, group).reshape(-1, 4, 4)]))
+        if len(larger) == len(group):
+            return group
+        if len(larger) > 192:
+            raise ValueError("The symmetry operations are not a space group")
+        group = larger
+
+
+def same_group(first, second):
+    """True if two sets of operations are the same"""
+    a, b = ({tuple(np.round(op[:3].ravel() * 48).astype(int)) for op in group}
+            for group in (first, second))
+    return a == b
+
+
+def change_axes(group, axes):
+    """
+    A space group with other unit cell axes, given by the columns of axes in
+    terms of the old ones.  The origin stays where it is.
+    """
+    new = operation(np.linalg.inv(axes))
+    old_cell = [operation(np.eye(3), new[:3, k]) for k in range(3)]
+    return close_group([*(new @ group @ operation(axes)), *old_cell])
+
+
+def hall_operations(symbol):
+    """
+    The operations for a Hall symbol (S.R. Hall, Acta Cryst. A37, 517, 1981),
+    which defines the setting and the origin as well as the space group.
+    """
+    symbol = symbol.replace('_', ' ').replace('=', '"')
+    shift = re.search(r"\((.*)\)", symbol)
+    symbol = re.sub(r"\(.*\)", "", symbol)
+    lattice, *parts = symbol.split()
+    h = 0.5
+    centring = {'P': [], 'A': [[0, h, h]], 'B': [[h, 0, h]], 'C': [[h, h, 0]],
+                'I': [[h, h, h]], 'F': [[0, h, h], [h, 0, h]],
+                'R': [[2/3, 1/3, 1/3]], 'H': [[2/3, 1/3, 0]]}
+    translations = {'a': [h, 0, 0], 'b': [0, h, 0], 'c': [0, 0, h],
+                    'n': [h, h, h], 'u': [h/2, 0, 0], 'v': [0, h/2, 0],
+                    'w': [0, 0, h/2], 'd': [h/2, h/2, h/2]}
+    # rotations around z
+    rotations = {1: np.eye(3), 2: np.diag([-1, -1, 1]),
+                 3: np.array([[0, -1, 0], [1, -1, 0], [0, 0, 1]]),
+                 4: np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]),
+                 6: np.array([[1, -1, 0], [1, 0, 0], [0, 0, 1]])}
+
+    ops = [operation(np.eye(3), v) for v in centring[lattice[-1].upper()]]
+    if lattice[0] == '-':
+        ops.append(operation(-np.eye(3)))
+    axis, before = 2, 0  # axis and order of the previous rotation
+    for i, part in enumerate(parts):
+        sign, part = (-1 if part[0] == '-' else 1), part.lstrip('-')
+        n = int(part[0])
+        letters = part[1:]
+        direction = next((x for x in letters if x in "xyz'\"*"), None)
+        # directions that are left out: z; then x after 2 or 4 and a-b after
+        # 3 or 6; then the body diagonal
+        if direction is None:
+            if i == 1 and n == 2:
+                direction = 'x' if before in (2, 4) else "'"
+            elif i == 2 and n == 3:
+                direction = '*'
+            else:
+                direction = 'z'
+        if direction == '*':
+            matrix = np.array([[0, 0, 1], [1, 0, 0], [0, 1, 0]])
+        elif direction in "'\"":
+            s = -1 if direction == "'" else 1
+            matrix = np.array([[0, s, 0], [s, 0, 0], [0, 0, -1]])
+            matrix = np.roll(matrix, axis - 2, (0, 1))
+            if parts[0].lstrip('-').startswith('3*'):
+                matrix = np.array([[0, -1, 0], [-1, 0, 0], [0, 0, -1]])
+        else:
+            axis = 'xyz'.index(direction)
+            matrix = np.roll(rotations[n], axis - 2, (0, 1))
+        vector = np.zeros(3)
+        for letter in letters:
+            if letter.isdigit():  # screw axis
+                vector[axis] += int(letter) / n
+            elif letter in translations:
+                vector += translations[letter]
+        ops.append(operation(sign * matrix, vector))
+        before = n
+    group = close_group(ops)
+    if shift:
+        if ',' in shift[1]:
+            matrix, vector = symop_convert([shift[1]])
+            change = operation(matrix[0], vector[0])
+        else:
+            change = operation(np.eye(3),
+                               [float(x) / 12 for x in shift[1].split()])
+        moved = change @ group @ np.linalg.inv(change)
+        lattice = [operation(np.eye(3), change[:3, k]) for k in range(3)]
+        group = close_group([*moved, *lattice])
+    return group
+
+
+@functools.lru_cache(maxsize=1)
+def space_group_settings():
+    """
+    Names of the settings of all space groups: a dictionary, with a list of
+    (number, Hall symbol, axes, choice) for each name.  The axes are for
+    change_axes; the choice is '1' or '2' for the origin, 'H' or 'R' for
+    hexagonal or rhombohedral axes, otherwise ''.
+
+    Different axes:
+        monoclinic: unique axis b, c or a and three cell choices
+        orthorhombic: six orders of the axes
+        tetragonal: C and F cells of twice the volume, when the name is clear
+        triclinic: A, B, C, I and F cells
+    """
+    table = {}
+
+    def add(names, number, axes=np.eye(3)):
+        for k, hall in enumerate(halls):
+            choice = '' if len(halls) == 1 else \
+                ('HR'[k] if 142 < number < 168 else '12'[k])
+            for name in names:
+                table.setdefault(name, []).append((number, hall, axes, choice))
+
+    a, b, c = np.eye(3)
+    for standard, number in fu.space_groups.items():
+        halls = fu.hall_symbols[number - 1].split('|')
+        names = (standard, *fu.old_space_group_names.get(number, ()))
+        if number < 3:
+            add(names, number)
+            for letter, axes in (('A', (a, b-c, b+c)), ('B', (a+c, b, c-a)),
+                                 ('C', (a-b, a+b, c)), ('I', (b+c, a+c, a+b)),
+                                 ('F', (b+c-a, a+c-b, a+b-c))):
+                add([letter + standard[1:]], number, np.column_stack(axes))
+        elif number < 16:
+            glide = {'c': c/2}.get(standard[-1])
+            n_fold = standard[1:].split('/')[0].rstrip('c')
+            order = []
+            # cells with unique axis b, then the same with axis c and axis a
+            for x, z in ((a, c), (-a-c, a), (c, -a-c), (c, -a), (a, a+c),
+                         (-a-c, c)):
+                for k, unique in enumerate('bca'):
+                    axes = np.roll(np.column_stack((x, b, z)), k, 1)
+                    if np.linalg.det(axes) < 0:
+                        axes[:, 'abc'.index(unique)] *= -1
+                    new = np.linalg.inv(axes)
+                    letter = 'P'
+                    if standard[0] == 'C':
+                        zero = np.abs((new @ (a + b)) % 2) < 0.5
+                        letter = 'I' if not zero.any() else \
+                            'ABC'[int(np.argmax(zero))]
+                    plane = n_fold
+                    if glide is not None:
+                        half = np.abs((new @ glide * 2) % 2) > 0.5
+                        plane = 'n' if half.sum() == 2 else \
+                            'abc'[int(np.argmax(half))]
+                        if '/' in standard:
+                            plane = n_fold + '/' + plane
+                    elif '/' in standard:
+                        plane = n_fold + '/m'
+                    where = 'abc'.index(unique)
+                    order.append((k, [letter + plane, letter + '1' * where
+                                      + plane + '1' * (2 - where)], axes))
+            for _, names, axes in sorted(order, key=lambda x: x[0]):
+                add(names, number, axes)
+        elif number < 75:
+            tokens = [re.findall(r"21|[1-9]|[a-z]", name[1:]) for name in names]
+            for axes in ((a, b, c), (b, a, -c), (c, a, b), (-c, b, a),
+                         (b, c, a), (a, -c, b)):
+                axes = np.column_stack(axes)
+                old = np.argmax(np.abs(axes), axis=0)  # old axis for each new
+                letters = dict(zip('abcABC', 'abcABC'))
+                for new_axis, old_axis in enumerate(old):
+                    letters['abc'[old_axis]] = 'abc'[new_axis]
+                    letters['ABC'[old_axis]] = 'ABC'[new_axis]
+                add({letters.get(name[0], name[0]) + ''.join(
+                    letters.get(token[k], token[k]) for k in old)
+                    for name, token in zip(names, tokens)}, number, axes)
+        else:
+            add(names, number)
+            tokens = re.findall(r"-[1-6]|(?:21|4[123]|[1-6])(?:/[a-z])?|[a-z]",
+                                standard[1:])
+            if number < 143 and not set('abnd') & set(standard):
+                axes = np.column_stack((a - b, a + b, c))
+                letter = {'P': 'C', 'I': 'F'}[standard[0]]
+                add([letter + tokens[0] + ''.join(tokens[:0:-1])], number, axes)
+    return table
+
+
+def tidy_symbol(symbol):
+    """
+    Different ways of writing a Hermann-Mauguin symbol.
+    Returns the symbol as used in space_group_settings, and the choice of
+    origin or axes ('1', '2', 'H', 'R' or '').
+    """
+    choice = ''
+    found = re.search(r"\(?origin\D*([12])\)?|:\s*([12HRhr])\s*$"
+                      r"|(?<=[\w)])\s+\(?([SZHR])\)?\s*$", symbol)
+    if found:
+        choice = next(x for x in found.groups() if x).upper()
+        choice = {'S': '1', 'Z': '2'}.get(choice, choice)  # used by the ICSD
+        symbol = symbol[:found.start()]
+    symbol = re.sub(r"\s*:.*|sub|[\s_'\"{}$]", "", symbol)
+    symbol = re.sub(r"\((\d)\)", r"\1", symbol)  # P2(1)/c
+    symbol = re.sub(r"\\(?:bar|overline)", "-", symbol)
+    symbol = symbol[:1].upper() + symbol[1:].lower()
+    table = space_group_settings()
+    if symbol[:1] == 'H':  # Protein Data Bank, rhombohedral lattice
+        symbol, choice = 'R' + symbol[1:], 'H'
+    if symbol in table:
+        return symbol, choice
+    # full symbols, such as F 4/m -3 2/m or P 21/n 21/m 21/a
+    short = re.sub(r"2[1]?/([a-z])", r"\1", symbol)
+    short = re.sub(r"4[1-3]?/([a-z])(?=-?3)", r"\1", short)
+    for trial in (short, re.sub(r"^(.[a-z])3", r"\1-3", short),  # Fm3m
+                  re.sub(r"(?<=.{3})1$", "", short)):
+        if trial in table:
+            return trial, choice
+    return symbol, choice
+
+
+def cell_metric(lengths, angles):
+    """dot products of the unit cell vectors, angles in radians"""
+    cosine = np.eye(3)
+    for k, (i, j) in enumerate(((1, 2), (0, 2), (0, 1))):
+        cosine[i, j] = cosine[j, i] = np.cos(angles[k])
+    return cosine * np.outer(lengths, lengths)
+
+
+def fits_cell(matrices, metric, tolerance=3e-3):
+    """True if the operations do not change the unit cell"""
+    size = np.sqrt(np.diag(metric))
+    moved = matrices.transpose(0, 2, 1) @ metric @ matrices
+    return np.all(np.abs(moved - metric) < tolerance * np.outer(size, size))
+
+
+def find_symmetry(xtal, symbols, number, hall, symops, positions, multiplicity):
+    """
+    Finds the space group and its operations: xtal.space_group,
+    space_group_number, symmetry_matrix and symmetry_vector.
+
+    symbols      Hermann-Mauguin symbols in the .cif, any setting
+    number       space group number, or None
+    hall         Hall symbol, or None
+    symops       operations in the .cif, or None
+    positions    atoms, with their multiplicity (or None), which can show
+                 which origin has been used
+
+    The operations in the .cif are used if there are any.  If not, they come
+    from the Hall symbol or from the name, when that is not ambiguous.
+    """
+    metric = cell_metric((xtal.cell_a, xtal.cell_b, xtal.cell_c),
+                         (xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma))
+    table = space_group_settings()
+    name, choice, options = "", "", []
+    for symbol in symbols:
+        name, choice = tidy_symbol(symbol)
+        options = table.get(name, [])
+        if options:
+            break
+    if not options and number:
+        standard = list(fu.space_groups)[number - 1]
+        if name:
+            print(f"  Space group symbol {name} is not known")
+        else:
+            name = standard
+            options = table[name]
+    if options and number and all(x[0] != number for x in options):
+        print(f"  ***Space group {name} is number {options[0][0]}, but the .cif "
+              f"says {number}***")
+    if number and any(x[0] == number for x in options):
+        options = [x for x in options if x[0] == number]
+    elif options:
+        number = options[0][0]
+
+    def fits(option):
+        return fits_cell(change_axes(hall_operations(option[1]),
+                                     option[2])[:, :3, :3], metric)
+
+    group = None
+    if symops:
+        matrix, vector = symop_convert(symops)
+        if not fits_cell(matrix, metric):
+            raise ValueError("The symmetry operations in the .cif do not fit "
+                             "the unit cell")
+        nearest = np.round(vector * 48) / 48
+        if np.all(np.abs(vector - nearest) < 2e-3):  # 0.333 becomes 1/3
+            group = close_group([operation(m, v)
+                                 for m, v in zip(matrix, nearest)])
+            unique = np.unique(np.round(np.concatenate(
+                [matrix.reshape(-1, 9), nearest % 1], axis=1) * 48) % 2304,
+                axis=0)
+            if len(group) > len(unique):
+                print(f"  The .cif has {len(unique)} symmetry operations, the "
+                      f"complete set has {len(group)}")
+                matrix, vector = group[:, :3, :3], group[:, :3, 3]
+            else:
+                vector = nearest
+        else:
+            print("  Unusual translations, symmetry operations not checked")
+    elif hall:
+        group = hall_operations(hall)
+        if not fits_cell(group[:, :3, :3], metric):
+            raise ValueError(f"Hall symbol {hall} does not fit the unit cell")
+        matrix, vector = group[:, :3, :3], group[:, :3, 3]
+    elif options:
+        # axes that fit the cell, then the choice of origin
+        options = [x for x in options if fits(x)]
+        if not options:
+            raise ValueError(f"Space group {name} does not fit the unit cell")
+        if choice and any(x[3] == choice for x in options):
+            options = [x for x in options if x[3] == choice]
+        groups = [change_axes(hall_operations(x[1]), x[2]) for x in options]
+        if len({x[3] for x in options}) > 1 and multiplicity is not None:
+            good = [k for k, g in enumerate(groups) if np.array_equal(
+                [site_multiplicity(g[:, :3, :3], g[:, :3, 3], r)
+                 for r in positions], multiplicity)]
+            options = [options[k] for k in good] or options
+            groups = [groups[k] for k in good] or groups
+        if len({x[3] for x in options}) > 1:
+            raise ValueError(
+                f"Space group {name} has two origins.  Please write {name}:1 or "
+                f"{name}:2 (centre of symmetry at 0,0,0) in the .cif, or give "
+                "the symmetry operations")
+        group = groups[0]
+        matrix, vector = group[:, :3, :3], group[:, :3, 3]
+        print(f"  Symmetry operations from the space group name, {name}"
+              + (f":{options[0][3]}" if options[0][3] else ""))
+    else:
+        raise ValueError("No symmetry operations or known space group in the .cif")
+
+    if group is not None and (symops or hall):
+        # does it agree with the name?
+        def matches(options):
+            return [x for x in options if same_group(
+                group, change_axes(hall_operations(x[1]), x[2]))]
+        if not options:
+            for name, options in table.items():
+                if matches(options):
+                    number = options[0][0]
+                    print(f"  The symmetry operations are space group {name}")
+                    break
+            else:
+                name, number = name if symbols else "Unknown", number or 0
+        elif not matches(options):
+            size = {len(hall_operations(x[1])) * round(np.linalg.det(x[2]))
+                    for x in options}
+            if len(group) in size:
+                print(f"  {name} has an unusual setting or origin: using the "
+                      "symmetry operations given")
+            else:
+                print(f"  ***{name} should have {min(size)} symmetry operations "
+                      f"but there are {len(group)}, please check the .cif***")
+    xtal.space_group, xtal.space_group_number = name, number or 0
+    xtal.space_group_symbol = symbols[0] if symbols else name
+    xtal.lattice_type = name[:1]
+    xtal.symmetry_matrix, xtal.symmetry_vector = matrix, vector
+
+
+def site_multiplicity(matrix, vector, position):
+    """number of equivalent positions in the unit cell"""
+    points = matrix @ position + vector
+    diff = points[:, None] - points[None]
+    diff -= np.round(diff)
+    return int(np.sum(~np.any(np.tril(
+        np.all(np.abs(diff) < 1e-3, axis=2), -1), axis=1)))
+
+
+def xyz_string(matrix, vector):
+    """a symmetry operation as text, x+1/2,-y,z"""
+    text = []
+    for row, shift in zip(matrix, vector):
+        part = "".join(("+" if m > 0 else "-") + axis
+                       for m, axis in zip(row, "xyz") if abs(m) > 0.5)
+        shift = fractions.Fraction(float(shift % 1)).limit_denominator(48)
+        text.append(part.removeprefix("+") + (f"+{shift}" if shift else ""))
+    return ",".join(text)
+
+
+def with_uncertainty(value, sigma, digits=5):
+    """a number as in a .cif, 0.2755(4), or without a known uncertainty"""
+    if not np.isfinite(sigma) or sigma <= 0:
+        return f"{value:.{digits}f}"
+    # two digits when the uncertainty starts with 1
+    digits = max(int(np.ceil(-np.log10(sigma) + np.log10(1.95))), 0)
+    return f"{value:.{digits}f}({round(sigma * 10**digits)})"
+
+
+def write_cif(filename, xtal, basis, rc):
+    """
+    Writes the refined structure.  Refinement does not change the symmetry of
+    a site, so the Wyckoff symbols are the same as in felix.cif ('?' if there
+    were none).  Uncertainties are only known for refine_method 1.
+    """
+    n = basis.n_atoms
+    s_xyz, s_occ, s_b = np.zeros((n, 3)), np.zeros(n), np.zeros(n)
+    s_u, s_cell = np.zeros((n, 3, 3)), np.zeros(6)
+    if rc.covariance is not None:
+        for k, typ in enumerate(rc.refined_variable_type):
+            j, sigma = rc.atom_refine_flag[k], rc.refined_variable_sigma[k]
+            same_site = basis.mult_occ == basis.mult_occ[j]
+            if typ == 20:
+                s_xyz[same_site] = np.hypot(
+                    s_xyz[same_site], np.abs(rc.atom_refine_vec[k]) * sigma)
+            elif typ == 21:
+                s_occ[j] = sigma
+            elif typ == 22:
+                s_b[same_site if rc.same_b else j] = sigma
+            elif 23 <= typ <= 28:
+                s_u[j] = np.hypot(s_u[j], np.abs(rc.atom_refine_vec[k]) * sigma)
+            elif 30 <= typ <= 35:
+                same = xtal.same_lengths if typ < 33 else xtal.same_angles
+                for m in next(x for x in same if (typ - 30) % 3 in x):
+                    s_cell[m + 3 * (typ > 32)] = sigma
+        # atoms that take up the rest of a site
+        for site in set(basis.mult_occ):
+            refined = [k for k in np.flatnonzero(rc.refined_variable_type == 21)
+                       if basis.mult_occ[rc.atom_refine_flag[k]] == site]
+            others = [j for j in np.flatnonzero(basis.mult_occ == site)
+                      if j not in [rc.atom_refine_flag[k] for k in refined]]
+            if refined and others:
+                total = np.sqrt(rc.covariance[np.ix_(refined, refined)].sum())
+                share = basis.site_share[others]
+                s_occ[others] = total * (share / share.sum() if share.sum() > 0
+                                         else 1 / len(others))
+    s_cell[3:] = np.degrees(s_cell[3:])
+    cell = [xtal.cell_a, xtal.cell_b, xtal.cell_c, *np.degrees(
+        [xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma])]
+    unit = isotropic_u(xtal, 1.0)
+    u_eq = np.trace(basis.u_aniso @ np.linalg.inv(unit), axis1=1, axis2=2) / 3
+    b_iso = 8 * np.pi**2 * u_eq
+    extra = rc.scatter_factor_method > 3
+    known = basis.wyckoff is not None and len(basis.wyckoff) == n
+    lines = ["data_felix", "_audit_creation_method 'Felix, Bloch wave refinement'",
+             f"_chemical_formula_sum '{xtal.chemical_formula}'"]
+    lines += [f"_cell_{name} {with_uncertainty(x, s)}" for name, x, s in zip(
+        ("length_a", "length_b", "length_c", "angle_alpha", "angle_beta",
+         "angle_gamma"), cell, s_cell)]
+    lines += [f"_space_group_name_H-M_alt '{xtal.space_group_symbol}'"]
+    if xtal.space_group_number:
+        lines += [f"_space_group_IT_number {xtal.space_group_number}"]
+    lines += ["loop_", "_space_group_symop_id", "_space_group_symop_operation_xyz"]
+    lines += [f"{k+1} '{xyz_string(m, v)}'" for k, (m, v) in enumerate(
+        zip(xtal.symmetry_matrix, xtal.symmetry_vector))]
+    lines += ["loop_"] + ["_atom_site_" + name for name in (
+        "label", "type_symbol", "symmetry_multiplicity", "Wyckoff_symbol",
+        "fract_x", "fract_y", "fract_z", "occupancy", "B_iso_or_equiv",
+        *(("kappa", "pv") if extra else ()))]
+    for j in range(n):
+        items = [basis.atom_label[j], basis.type_symbol[j], str(site_multiplicity(
+            xtal.symmetry_matrix, xtal.symmetry_vector, basis.atom_position[j])),
+            basis.wyckoff[j] if known else "?"]
+        items += [with_uncertainty(x, s) for x, s in zip(
+            basis.atom_position[j], s_xyz[j])]
+        items += [with_uncertainty(basis.occupancy[j], s_occ[j], 4),
+                  with_uncertainty(b_iso[j], s_b[j], 4)]
+        if extra:
+            items += [f"{basis.kappa[j]:.4f}", f"{basis.pv[j]:.4f}"]
+        lines.append(" ".join(items))
+    anisotropic = [j for j in range(n) if np.abs(
+        basis.u_aniso[j] - u_eq[j] * unit).max() > 1e-7]
+    if anisotropic:
+        index = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+        lines += ["loop_", "_atom_site_aniso_label"]
+        lines += [f"_atom_site_aniso_U_{a+1}{b+1}" for a, b in index]
+        for j in anisotropic:
+            lines.append(" ".join([basis.atom_label[j]] + [with_uncertainty(
+                basis.u_aniso[j, a, b], s_u[j, a, b], 6) for a, b in index]))
+    with open(filename, "w", encoding="utf-8") as file:
+        file.write("\n".join(lines) + "\n")
+    print(f"Refined structure saved in {filename}")
+
+
+def cell_constraints(xtal):
+    """
+    Which lattice parameters are the same, or fixed, because of the symmetry.
+    Returns two lists of groups of axes (0, 1, 2), for lengths and angles:
+    ([[0, 1], [2]], [[1]]) means a = b, and only beta can change.
+    It comes from the operations, so there is no need to know the setting.
+    """
+    R = xtal.symmetry_matrix
+
+    def groups(related):
+        result = []
+        for k in range(3):
+            if related[k, k] and not any(k in g for g in result):
+                result.append([m for m in range(3) if related[k, m]])
+        return result
+
+    lengths = np.any([np.abs(np.abs(m) - 1) < 1e-6
+                      for m in R[np.all(np.abs(R).sum(axis=1) < 1.5, axis=1)]],
+                     axis=0)
+    # hexagonal axes: some of the operations are not permutations of the axes
+    if np.any(np.all(np.abs(np.abs(R[:, :, 0]) - [0, 1, 0]) < 1e-6, axis=1)):
+        lengths[0, 1] = lengths[1, 0] = True
+    angles = np.zeros((3, 3), dtype=bool)
+    pairs = ((1, 2), (0, 2), (0, 1))
+    for k, (i, j) in enumerate(pairs):
+        change = np.zeros((3, 3))
+        change[i, j] = change[j, i] = 1
+        mean = np.mean(R.transpose(0, 2, 1) @ change @ R, axis=0)
+        # what is left must not change the lengths
+        if np.abs(np.diag(mean)).max() < 1e-6:
+            angles[k] = [abs(mean[a, b]) > 1e-6 for a, b in pairs]
+    return groups(lengths), groups(angles)
 
 
 def unique_atom_positions(xtal, basis, cell, rc):
@@ -1047,7 +1579,7 @@ def read_mask(cbed, bloch, rc):
     loads images in the Masks folder into cbed.lacbed_mask_i (files 0_) and
     cbed.lacbed_mask_j (files 1_), size [n_correlations, d, d, n_out]
     """
-    folder = os.path.join(rc.path, 'Masks')
+    folder = os.path.join(rc.path, rc.output_folder, 'Masks')
     if not os.path.isdir(folder):
         raise ValueError('No Masks folder found, run a correlation analysis (X)')
     d = 2*rc.image_radius

@@ -45,7 +45,8 @@ Correlation type:
     Pearson (zncc) with one smooth distortion for all patterns, 4
         with a penalty, so that a poor match can't be hidden by a distortion
     Pearson (zncc) with Sobel filter, 5
-    Masked (zncc), 6, created from a correlation analysis
+    Masked (zncc), 6, created from a correlation analysis (only the first pair of variables)
+        refine_method 1 with type 4 already gives each variable the best mask
 
 max_shift: largest shift in pixels, types 0, 2 and 3 (default 5).  The same
     number of pixels is left out at the edges, whatever the shift
@@ -58,6 +59,23 @@ weighting_flag: 0 = all patterns are equal, 1 = noisy patterns count less
 Strong beams: min_strong_beams beams are included fully and the rest of the pool as a
     perturbation.  Don't use too few in order to save time (use image_binning):
     it changes the refined values.  Check with refine_mode O
+accurate_beams: (refine_method 1) a larger number of beams, only used for the simulations
+    that are compared with experiment; min_strong_beams is then used for the derivatives.
+    Use about 220, with min_reflection_pool 300 or more, for three or more elements on one
+    site: small errors look like a different composition.  0 = not used
+
+Several elements on one site (same coordinates in felix.cif): the total occupancy stays the
+    same.  With all of the atoms in atomic_sites the one with the largest occupancy takes up
+    the rest, and the others are refined.  Use refine_method 1.
+same_b: 1 = these atoms have the same B_iso (default), 0 = separate, which often doesn't work
+
+output_folder: where results are saved, e.g. 'D:/results'.  '' = the folder with felix.inp
+    After a refinement this includes the refined structure, *_refined.cif
+
+Space group in felix.cif: any setting, old or new names (Cmca = Cmce).  The symmetry
+    operations are used if there are any, otherwise they come from the name.  Add :1 or :2
+    to the name for the choice of origin, e.g. 'F d -3 m:2'
+
 
 Image processing:
     None, 0
@@ -139,3 +157,6 @@ atomic_sites              = [0,1,3,4]
 precision                 = -0.00002
 weighting_flag            = 0
 no_of_ugs                 = 40
+accurate_beams            = 0
+same_b                    = 1
+output_folder             = ''

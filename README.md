@@ -8,6 +8,9 @@ experimental patterns `DM3_{size}x{size}` (one material only) in the working fol
 
 Needs numpy, scipy, matplotlib, scikit-image and PyCifRW; threadpoolctl makes it faster.
 
+After a refinement the structure is saved as `*_refined.cif`. Set `output_folder` in `felix.inp`
+to keep results out of this folder, since git tracks everything in it.
+
 * `felixrefine.py` reads the input and sets up the refinement
 * `pylix_modules/pylix.py` crystallography, scattering factors, structure factors, files
 * `pylix_modules/simulate.py` simulation, comparison with experiment, refinement, plots

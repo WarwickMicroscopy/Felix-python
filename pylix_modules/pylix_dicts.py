@@ -53,6 +53,7 @@ atomic_number_map = {
     'Fm': 100, 'Md': 101, 'No': 102, 'Lr': 103
     }
 
+# standard names; other settings are made in pylix.space_group_settings
 space_groups = {
     "P1": 1, "P-1": 2, "P2": 3, "P21": 4, "C2": 5, "Pm": 6,
     "Pc": 7, "Cm": 8, "Cc": 9, "P2/m": 10, "P21/m": 11, "C2/m": 12,
@@ -66,10 +67,10 @@ space_groups = {
     "Pmmm": 47, "Pnnn": 48, "Pccm": 49, "Pban": 50, "Pmma": 51,
     "Pnna": 52, "Pmna": 53, "Pcca": 54, "Pbam": 55, "Pccn": 56,
     "Pbcm": 57, "Pnnm": 58, "Pmmn": 59, "Pbcn": 60, "Pbca": 61,
-    "Pnma": 62, "Pmnb": 62, "Pbnm": 62, "Pcmn": 62, "Pcnm": 62, "Pnam": 62,
-    "Cmcm": 63, "Cmca": 64, "Cmmm": 65, "Cccm": 66,
-    "Cmma": 67, "Ccca": 68, "Fmmm": 69, "Fddd": 70,
-    "Immm": 71, "Ibam": 72, "Ibca": 73, "Imma": 74, "Ibmm": 74, "P4": 75,
+    "Pnma": 62,
+    "Cmcm": 63, "Cmce": 64, "Cmmm": 65, "Cccm": 66,
+    "Cmme": 67, "Ccce": 68, "Fmmm": 69, "Fddd": 70,
+    "Immm": 71, "Ibam": 72, "Ibca": 73, "Imma": 74, "P4": 75,
     "P41": 76, "P42": 77, "P43": 78, "I4": 79, "I41": 80,
     "P-4": 81, "I-4": 82, "P4/m": 83, "P42/m": 84, "P4/n": 85,
     "P42/n": 86, "I4/m": 87, "I41/a": 88, "P422": 89, "P4212": 90,
@@ -109,6 +110,54 @@ space_groups = {
     "Fd-3c": 228, "Im-3m": 229, "Ia-3d": 230
     }
     
+# names used before 1992 for groups with an e glide plane
+old_space_group_names = {
+    39: ("Abm2",), 41: ("Aba2",), 64: ("Cmca", "Cmcb"), 67: ("Cmma", "Cmmb"),
+    68: ("Ccca", "Cccb")}
+
+# Hall symbols of the 230 space groups (S.R. Hall, Acta Cryst. A37, 517, 1981),
+# standard settings of International Tables: monoclinic with unique axis b,
+# hexagonal axes for rhombohedral groups.  Where there are two origins the
+# first is origin choice 1 and the second (after |) choice 2, with the centre
+# of symmetry at 0,0,0.  For rhombohedral groups the second has rhombohedral
+# axes.
+hall_symbols = """
+P 1;-P 1;P 2y;P 2yb;C 2y;P -2y;P -2yc;C -2y;C -2yc;-P 2y;-P 2yb;-C 2y;-P 2yc;
+-P 2ybc;-C 2yc;P 2 2;P 2c 2;P 2 2ab;P 2ac 2ab;C 2c 2;C 2 2;F 2 2;I 2 2;
+I 2b 2c;P 2 -2;P 2c -2;P 2 -2c;P 2 -2a;P 2c -2ac;P 2 -2bc;P 2ac -2;P 2 -2ab;
+P 2c -2n;P 2 -2n;C 2 -2;C 2c -2;C 2 -2c;A 2 -2;A 2 -2b;A 2 -2a;A 2 -2ab;
+F 2 -2;F 2 -2d;I 2 -2;I 2 -2c;I 2 -2a;-P 2 2;P 2 2 -1n|-P 2ab 2bc;-P 2 2c;
+P 2 2 -1ab|-P 2ab 2b;-P 2a 2a;-P 2a 2bc;-P 2ac 2;-P 2a 2ac;-P 2 2ab;
+-P 2ab 2ac;-P 2c 2b;-P 2 2n;P 2 2ab -1ab|-P 2ab 2a;-P 2n 2ab;-P 2ac 2ab;
+-P 2ac 2n;-C 2c 2;-C 2bc 2;-C 2 2;-C 2 2c;-C 2b 2;C 2 2 -1bc|-C 2b 2bc;
+-F 2 2;F 2 2 -1d|-F 2uv 2vw;-I 2 2;-I 2 2c;-I 2b 2c;-I 2b 2;
+P 4;P 4w;P 4c;P 4cw;I 4;I 4bw;P -4;I -4;-P 4;-P 4c;P 4ab -1ab|-P 4a;
+P 4n -1n|-P 4bc;-I 4;I 4bw -1bw|-I 4ad;P 4 2;P 4ab 2ab;P 4w 2c;P 4abw 2nw;
+P 4c 2;P 4n 2n;P 4cw 2c;P 4nw 2abw;I 4 2;I 4bw 2bw;P 4 -2;P 4 -2ab;P 4c -2c;
+P 4n -2n;P 4 -2c;P 4 -2n;P 4c -2;P 4c -2ab;I 4 -2;I 4 -2c;I 4bw -2;I 4bw -2c;
+P -4 2;P -4 2c;P -4 2ab;P -4 2n;P -4 -2;P -4 -2c;P -4 -2ab;P -4 -2n;I -4 -2;
+I -4 -2c;I -4 2;I -4 2bw;-P 4 2;-P 4 2c;P 4 2 -1ab|-P 4a 2b;
+P 4 2 -1n|-P 4a 2bc;-P 4 2ab;-P 4 2n;P 4ab 2ab -1ab|-P 4a 2a;
+P 4ab 2n -1ab|-P 4a 2ac;-P 4c 2;-P 4c 2c;P 4n 2c -1n|-P 4ac 2b;
+P 4n 2 -1n|-P 4ac 2bc;-P 4c 2ab;-P 4n 2n;P 4n 2n -1n|-P 4ac 2a;
+P 4n 2ab -1n|-P 4ac 2ac;-I 4 2;-I 4 2c;I 4bw 2bw -1bw|-I 4bd 2;
+I 4bw 2aw -1bw|-I 4bd 2c;
+P 3;P 31;P 32;R 3|P 3*;-P 3;-R 3|-P 3*;P 3 2;P 3 2";P 31 2c (0 0 1);P 31 2";
+P 32 2c (0 0 -1);P 32 2";R 3 2"|P 3* 2;P 3 -2";P 3 -2;P 3 -2"c;P 3 -2c;
+R 3 -2"|P 3* -2;R 3 -2"c|P 3* -2n;-P 3 2;-P 3 2c;-P 3 2";-P 3 2"c;
+-R 3 2"|-P 3* 2;-R 3 2"c|-P 3* 2n;P 6;P 61;P 65;P 62;P 64;P 6c;P -6;-P 6;
+-P 6c;P 6 2;P 61 2 (0 0 -1);P 65 2 (0 0 1);P 62 2c (0 0 1);P 64 2c (0 0 -1);
+P 6c 2c;P 6 -2;P 6 -2c;P 6c -2;P 6c -2c;P -6 2;P -6c 2;P -6 -2;P -6c -2c;
+-P 6 2;-P 6 2c;-P 6c 2;-P 6c 2c;
+P 2 2 3;F 2 2 3;I 2 2 3;P 2ac 2ab 3;I 2b 2c 3;-P 2 2 3;
+P 2 2 3 -1n|-P 2ab 2bc 3;-F 2 2 3;F 2 2 3 -1d|-F 2uv 2vw 3;-I 2 2 3;
+-P 2ac 2ab 3;-I 2b 2c 3;P 4 2 3;P 4n 2 3;F 4 2 3;F 4d 2 3;I 4 2 3;
+P 4acd 2ab 3;P 4bd 2ab 3;I 4bd 2c 3;P -4 2 3;F -4 2 3;I -4 2 3;P -4n 2 3;
+F -4a 2 3;I -4bd 2c 3;-P 4 2 3;P 4 2 3 -1n|-P 4a 2bc 3;-P 4n 2 3;
+P 4n 2 3 -1n|-P 4bc 2bc 3;-F 4 2 3;-F 4a 2 3;F 4d 2 3 -1d|-F 4vw 2vw 3;
+F 4d 2 3 -1ad|-F 4ud 2vw 3;-I 4 2 3;-I 4bd 2c 3
+""".replace("\n", "").split(";")
+
 orbital_order = [
     '1s',
     '2s', '2p',

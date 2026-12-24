@@ -135,6 +135,127 @@ def test_symop_convert():
     assert np.allclose(matrix[1], np.diag([1, 1, -1]))
 
 
+def crystal(a, b, c, alpha=90, beta=90, gamma=90):
+    xtal = pc.Crystal()
+    xtal.cell_a, xtal.cell_b, xtal.cell_c = a, b, c
+    xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma = np.radians(
+        [alpha, beta, gamma])
+    return xtal
+
+
+def symmetry(xtal, name, symops=None, atoms=((0.1, 0.2, 0.3),), mult=None,
+             number=None):
+    px.find_symmetry(xtal, [name] if name else [], number, None, symops,
+                     np.array(atoms), mult)
+    return px.cell_constraints(xtal)
+
+
+def test_all_space_groups():
+    """number of operations of all 230 space groups"""
+    order = {1: 1, 2: 2, 3: 2, 9: 4, 10: 4, 12: 8, 16: 4, 22: 16, 47: 8,
+             62: 8, 69: 32, 75: 4, 99: 8, 123: 16, 141: 32, 146: 9, 166: 36,
+             194: 24, 198: 12, 205: 24, 216: 96, 221: 48, 227: 192, 230: 96}
+    assert len(fu.hall_symbols) == 230
+    for number, symbol in enumerate(fu.hall_symbols, 1):
+        groups = [px.hall_operations(s) for s in symbol.split("|")]
+        if number in order:
+            assert len(groups[0]) == order[number], number
+
+
+@pytest.mark.parametrize("name, number", [
+    ("P n m a", 62), ("P b n m", 62), ("Pcmn", 62), ("Pcnm", 53),
+    ("P 21/n 21/m 21/a", 62), ("C m c e", 64), ("Cmca", 64), ("B b c m", 64),
+    ("P 2(1)/c", 14), ("P 1 1 21/b", 14), ("I 2/a", 15), ("F d -3 m Z", 227),
+    ("Fm3m", 225), ("H 3 2", 155), ("R -3 c :R", 167), ("F 4/m m m", 139),
+    ("P 3 1 2", 149), ("P 31 2 1", 152), ("P n -3 m (origin choice 2)", 224)])
+def test_names(name, number):
+    found, _ = px.tidy_symbol(name)
+    assert {x[0] for x in px.space_group_settings()[found]} == {number}
+
+
+def test_settings():
+    """operations from a name, and lattice parameters that can change"""
+    # the mirror plane is perpendicular to b in Pnma and to c in Pbnm
+    xtal = crystal(5.4, 5.5, 7.6)
+    assert symmetry(xtal, "P b n m") == ([[0], [1], [2]], [])
+    assert len(px.allowed_moves(xtal, [0.1, 0.2, 0.25])) == 2
+    assert px.allowed_moves(xtal, [0.1, 0.2, 0.25])[:, 2].tolist() == [0, 0]
+    # monoclinic, unique axis from the cell
+    assert symmetry(crystal(5, 6, 7, beta=100), "P21/n") == (
+        [[0], [1], [2]], [[1]])
+    assert symmetry(crystal(5, 6, 7, gamma=100), "P 1 1 21/n") == (
+        [[0], [1], [2]], [[2]])
+    assert symmetry(crystal(5, 5, 14, gamma=120), "R 3 c") == ([[0, 1], [2]], [])
+    assert symmetry(crystal(5, 5, 5, 60, 60, 60), "R 3 c") == (
+        [[0, 1, 2]], [[0, 1, 2]])
+    assert symmetry(crystal(5, 5, 5), "F d -3 m:2")[0] == [[0, 1, 2]]
+    # which origin: diamond has 8 atoms at 0,0,0 for origin 1
+    xtal = crystal(5.6, 5.6, 5.6)
+    symmetry(xtal, "F d -3 m", atoms=[(0, 0, 0)], mult=[8])
+    assert px.site_multiplicity(xtal.symmetry_matrix, xtal.symmetry_vector,
+                                np.zeros(3)) == 8
+    with pytest.raises(ValueError, match="two origins"):
+        symmetry(crystal(5.6, 5.6, 5.6), "F d -3 m")
+    with pytest.raises(ValueError, match="does not fit"):
+        symmetry(crystal(5, 6, 7), "P 4 m m")
+
+
+def test_symmetry_operations(capsys):
+    """operations without a name, and an incomplete list"""
+    xtal = crystal(5.4, 7.6, 5.5)
+    pnma = ["x,y,z", "-x+1/2,-y,z+1/2", "-x,y+1/2,-z", "x+1/2,-y+1/2,-z+1/2",
+            "-x,-y,-z", "x+1/2,y,-z+1/2", "x,-y+1/2,z", "-x+1/2,y+1/2,z+1/2"]
+    symmetry(xtal, None, pnma)
+    assert (xtal.space_group, xtal.space_group_number) == ("Pnma", 62)
+    symmetry(xtal, "P n m a", pnma[:5])
+    assert len(xtal.symmetry_matrix) == 8
+    capsys.readouterr()
+    symmetry(xtal, "P b c a", pnma)
+    assert "unusual setting" in capsys.readouterr().out
+    text = [px.xyz_string(m, v) for m, v in zip(xtal.symmetry_matrix,
+                                                xtal.symmetry_vector)]
+    matrix, vector = px.symop_convert(text)
+    assert np.allclose(matrix, xtal.symmetry_matrix)
+    assert np.allclose(vector, xtal.symmetry_vector)
+
+
+def test_write_cif(make, tmp_path):
+    """the refined structure can be read again, with its Wyckoff symbols"""
+    first = make(refine_mode='BC', atomic_sites=[0, 1, 2])
+    xtal, basis, rc = first[0], first[1], first[6]
+    rc.refined_variable_sigma = np.array([.0004, .0012, .013, .02])
+    rc.covariance = np.diag(rc.refined_variable_sigma**2)
+    basis.u_aniso[4] = np.diag([0.01, 0.02, 0.03])
+    make()
+    px.write_cif(tmp_path / "felix.cif", xtal, basis, rc)
+    text = (tmp_path / "felix.cif").read_text()
+    assert "Ti1 Ti4+ 1 b 0.50000 0.50000 0.5200(12)" in text
+    assert "0.700(13)" in text and "0.300(13)" in text
+    again = felix.read_inputs(str(tmp_path))
+    assert np.allclose(again[1].atom_position, basis.atom_position)
+    assert np.allclose(again[1].u_aniso, basis.u_aniso, atol=1e-5)
+    assert list(again[1].wyckoff) == ['a', 'a', 'b', 'b', 'c']
+
+
+def test_specific_changes(make):
+    """
+    The part of dI/dp that is specific to one variable, used as a mask, gives
+    the same step for it as least squares with all variables.
+    """
+    everything = make(refine_mode='BC', atomic_sites=[0, 1])
+    basis, cbed, rc = everything[1], everything[5], everything[6]
+    rng = np.random.default_rng(2)
+    d = rng.normal(size=(3, 20, 20, 1))  # two variables and thickness
+    d[1] += 5 * d[0]
+    difference = 0.3 * d[0] - 0.2 * d[1] + 0.1 * d[2]
+    flat = d.reshape(3, -1)
+    sim.specific_changes(cbed, basis, rc, d, None, flat @ flat.T)
+    mask = cbed.lacbed_sig.reshape(2, -1)
+    step = mask @ difference.ravel() / np.sum(mask**2, axis=1)
+    assert np.allclose(step, [0.3, -0.2])
+    assert np.all(rc.specific < 0.3)
+
+
 def test_symmetry_of_sites(make):
     """coordinates and displacement parameters that are free to change"""
     xtal, basis, cell, *_ = make()
@@ -156,7 +277,7 @@ def test_shared_site(make):
     assert rc.refined_variable_type.tolist() == [20, 20, 21, 21]
     rc.refined_variable = np.array([0.02, 0.5, 0.6, 1.0])
     sim.update_variables(xtal, basis, rc)
-    assert np.allclose(basis.occupancy[:3], [0.6, 0.4, 1])
+    assert np.allclose(basis.occupancy[:3], [0.4, 0.6, 1])
     assert np.allclose(basis.atom_position[:2], [0, 0, 0.02])
 
 

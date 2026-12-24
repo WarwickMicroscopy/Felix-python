@@ -54,50 +54,45 @@ def read_crystal(path):
             break
     print(f"Material: {xtal.chemical_formula}")
 
-    # space group: the number is used if the symbol is not in our list
-    symbol = next((s for s in (cif.space_group_symbol,
-                               cif.space_group_name_h_m_alt,
-                               cif.symmetry_space_group_name_h_m)
-                   if s is not None), None)
-    xtal.space_group = symbol.replace(' ', '') if symbol else "Unknown"
-    if xtal.space_group in fu.space_groups:
-        xtal.space_group_number = fu.space_groups[xtal.space_group]
-    elif cif.space_group_it_number is not None:
-        number = np.ravel(cif.space_group_it_number)[0]
-        xtal.space_group_number = int(number)
-    else:
-        raise ValueError(f"Space group {xtal.space_group} not recognised, "
-                         "please add _space_group_IT_number to the .cif")
-    xtal.lattice_type = xtal.space_group[0]
-
     # cell, angles in radians
     xtal.cell_a, xtal.cell_b, xtal.cell_c = (
         x[0] for x in (cif.cell_length_a, cif.cell_length_b, cif.cell_length_c))
     angles = [x[0] for x in (cif.cell_angle_alpha, cif.cell_angle_beta,
                              cif.cell_angle_gamma)]
     xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma = np.radians(angles)
-    # trigonal with rhombohedral axes, rather than hexagonal
-    xtal.rhombohedral = (142 < xtal.space_group_number < 168
-                         and abs(angles[2] - 120) > 0.01)
-
-    # symmetry operations
-    symops = cif.space_group_symop_operation_xyz \
-        or cif.symmetry_equiv_pos_as_xyz
-    if not symops:
-        raise ValueError("Symmetry operations not found in .cif")
-    xtal.symmetry_matrix, xtal.symmetry_vector = px.symop_convert(symops)
-
     # basis: labels as given, symbols without any charge and in the right case
     n = basis.n_atoms = len(cif.atom_site_label)
     basis.atom_label = [s.rstrip() for s in cif.atom_site_label]
     basis.atom_name = [''.join(filter(str.isalpha, s)).capitalize()
                        for s in cif.atom_site_type_symbol]
+    basis.type_symbol = cif.atom_site_type_symbol
     basis.atomic_number = np.array([fu.atomic_number_map[s]
                                     for s in basis.atom_name])
     basis.wyckoff = cif.atom_site_wyckoff_symbol
     basis.atom_position = np.column_stack(
         [first_values(x) for x in (cif.atom_site_fract_x, cif.atom_site_fract_y,
                                    cif.atom_site_fract_z)])
+
+    # space group and symmetry operations
+    symbols = [s for s in (cif.space_group_symbol, cif.space_group_name_h_m_alt,
+                           cif.symmetry_space_group_name_h_m,
+                           cif.space_group_name_h_m_full) if s]
+    number = next((int(np.ravel(x)[0]) for x in (
+        cif.space_group_it_number, cif.symmetry_int_tables_number)
+        if x is not None), None)
+    multiplicity = cif.atom_site_symmetry_multiplicity \
+        or cif.atom_site_site_symmetry_multiplicity
+    if multiplicity is not None:
+        multiplicity = [int(m) for m in multiplicity] \
+            if all(m.isdigit() for m in multiplicity) else None
+    px.find_symmetry(xtal, symbols, number, cif.space_group_name_hall
+                     or cif.symmetry_space_group_name_hall,
+                     cif.space_group_symop_operation_xyz
+                     or cif.symmetry_equiv_pos_as_xyz,
+                     basis.atom_position, multiplicity)
+    xtal.same_lengths, xtal.same_angles = px.cell_constraints(xtal)
+    print(f"Space group: {xtal.space_group}, number {xtal.space_group_number}")
+
     basis.occupancy = np.ones(n) if cif.atom_site_occupancy is None \
         else first_values(cif.atom_site_occupancy)
     basis.n_electrons = np.zeros(n)
@@ -217,6 +212,20 @@ def set_up_variables(xtal, basis, rc):
                 done.add(basis.mult_occ[i])
                 yield i
 
+    def free_occupancies():
+        """
+        The total for a site stays the same, so when all of the atoms on it
+        are in the list the one with the largest occupancy takes up the rest.
+        """
+        for i in sites:
+            together = np.flatnonzero(basis.mult_occ == basis.mult_occ[i])
+            rest = together[np.argmax(basis.occupancy[together])]
+            if len(together) > 1 and i == rest and set(together) <= set(sites):
+                print(f"  Atom {i}, {basis.atom_label[i]}, has the rest of the "
+                      "occupancy of its site")
+            else:
+                yield i
+
     if 'B' in mode:
         for i in one_for_each_site("coordinates"):
             moves = px.allowed_moves(xtal, basis.atom_position[i])
@@ -236,35 +245,25 @@ def set_up_variables(xtal, basis, rc):
                       f"{np.round(axis, 3)}")
                 del variables[k]
     if 'C' in mode:
-        for i in (sites if 'X' in mode else one_for_each_site("occupancy")):
+        for i in (sites if 'X' in mode else free_occupancies()):
             add(basis.occupancy[i], 21, i)
     if 'D' in mode:
-        for i in sites:
+        for i in (one_for_each_site("B_iso") if rc.same_b else sites):
             add(basis.B_iso[i], 22, i)
     if 'E' in mode:
         for i in sites:
             for k, matrix in px.allowed_u(xtal, basis.atom_position[i]):
                 a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[k]
                 add(basis.u_aniso[i, a, b], 23 + k, i, matrix)
-    number = xtal.space_group_number
     if 'F' in mode:
-        add(xtal.cell_a, 30)
-        if number < 75:  # triclinic, monoclinic, orthorhombic
-            add(xtal.cell_b, 31)
-        if number < 195 and not xtal.rhombohedral:
-            add(xtal.cell_c, 32)
+        for axes in xtal.same_lengths:
+            add((xtal.cell_a, xtal.cell_b, xtal.cell_c)[axes[0]], 30 + axes[0])
     if 'G' in mode:
-        angles = [xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma]
-        if xtal.rhombohedral:
-            add(angles[0], 33)
-        elif number < 3:
-            for k in range(3):
-                add(angles[k], 33 + k)
-        elif number < 16:  # the one that isn't 90 degrees
-            k = int(np.argmax(np.abs(np.array(angles) - np.pi/2)))
-            add(angles[k], 33 + k)
-        else:
+        if not xtal.same_angles:
             raise ValueError("The unit cell angles are fixed by symmetry")
+        for axes in xtal.same_angles:
+            add((xtal.cell_alpha, xtal.cell_beta,
+                 xtal.cell_gamma)[axes[0]], 33 + axes[0])
     if 'H' in mode:
         add(rc.convergence_angle, 40)
     if 'I' in mode:
@@ -418,6 +417,9 @@ if __name__ == '__main__':
         sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
         sim.print_LACBED(bloch, cbed, rc, 2)  # difference expt-sim
         sim.save_LACBED(xtal, bloch, cbed, rc)
+        sim.save_structure(xtal, basis, rc)
+        if rc.refine_method == 1:
+            sim.print_LACBED(bloch, cbed, rc, 3)  # specific changes
         if rc.plot > 0:
             for i in range(rc.n_variables):
                 sim.plot_parameter(rc, i)
