@@ -673,6 +673,101 @@ def site_multiplicity(matrix, vector, position):
         np.all(np.abs(diff) < 1e-3, axis=2), -1), axis=1)))
 
 
+@functools.lru_cache(maxsize=1)
+def wyckoff_table():
+    """
+    Wyckoff positions from Wyckoff.csv, which is part of spglib (see
+    Wyckoff_LICENSE.txt).  A dictionary: for each set of operations, a list
+    of (multiplicity, letter, coordinates).
+
+    Ccca and Cccb with origin 1 have the same operations, but e and f are
+    swapped (also Abaa/Acaa and Bbcb/Bbab).  The first of each is used.
+    """
+    settings = []
+    path = os.path.join(os.path.dirname(__file__), "Wyckoff.csv")
+    with open(path, encoding="utf-8") as file:
+        for line in file:
+            item = line.strip().split(':')
+            if item[0].isdigit():  # a new setting
+                sites = []
+                settings.append((item[1], sites))
+            elif len(item) > 4 and item[2]:
+                sites.append((int(item[2]), item[3], item[5:]))
+            elif len(item) > 4:  # more coordinates for the same letter
+                sites[-1][2].extend(item[1:])
+
+    centring = {'A': [[0, .5, .5]], 'B': [[.5, 0, .5]], 'C': [[.5, .5, 0]],
+                'I': [[.5, .5, .5]], 'R': [[2/3, 1/3, 1/3], [1/3, 2/3, 2/3]],
+                'F': [[0, .5, .5], [.5, 0, .5], [.5, .5, 0]]}
+    table = {}
+    for name, sites in settings:
+        sites = [(m, letter, [x.strip('()') for x in xyz if x])
+                 for m, letter, xyz in sites]
+        # the general position, listed first, gives the operations
+        matrix, vector = symop_convert(sites[0][2])
+        lattice = [[0, 0, 0]]
+        if len(matrix) < sites[0][0]:  # not for rhombohedral axes
+            lattice += centring[name[0]]
+        table.setdefault(operation_set(
+            np.tile(matrix, (len(lattice), 1, 1)),
+            np.concatenate([vector + shift for shift in lattice])), sites)
+    return table
+
+
+def operation_set(matrix, vector):
+    """symmetry operations as a set, to look them up in a dictionary"""
+    return frozenset(map(tuple, np.concatenate(
+        [np.round(matrix).reshape(-1, 9), np.round(vector * 48) % 48],
+        axis=1).astype(int)))
+
+
+def wyckoff_letters(xtal, positions):
+    """
+    The Wyckoff letter of each position, or '?' if it is not known.
+
+    The letters depend on the setting and origin.  If the operations are not
+    in the table the axes are changed to those of the standard setting; other
+    origins than those in the International Tables are not possible.
+    """
+    table = wyckoff_table()
+    group = np.array([operation(m, v) for m, v in zip(
+        xtal.symmetry_matrix, xtal.symmetry_vector)])
+    axes = np.eye(3)
+    sites = table.get(operation_set(group[:, :3, :3], group[:, :3, 3]))
+    if sites is None:
+        for _, hall, axes, _ in space_group_settings().get(xtal.space_group, []):
+            standard = hall_operations(hall)
+            if same_group(group, change_axes(standard, axes)):
+                group = standard
+                sites = table.get(operation_set(group[:, :3, :3],
+                                                group[:, :3, 3]))
+                break
+    if sites is None:
+        return ['?'] * len(positions)
+
+    matrix, vector = group[:, :3, :3], group[:, :3, 3]
+    cells = np.stack(np.meshgrid(*[np.arange(-2, 3)] * 3), -1).reshape(-1, 3)
+    letters = []
+    for position in positions:
+        position = axes @ position
+        multiplicity = site_multiplicity(matrix, vector, position)
+        equivalent = (matrix @ position + vector) % 1
+        points = (equivalent[:, None] + cells).reshape(-1, 3)
+        best = (2e-3, '?')  # distance and letter
+        for m, letter, xyz in sites:
+            if m != multiplicity:
+                continue
+            # distance to the point, line or plane, such as x,2x,1/4
+            form, start = symop_convert(xyz[:1])
+            form, start = form[0], start[0]
+            away = np.eye(3) - form @ np.linalg.pinv(form)
+            distance = np.linalg.norm((points - start) @ away.T, axis=1).min()
+            if distance < best[0]:
+                best = (distance, letter)
+        letters.append(best[1])
+    return letters
+
+
 def xyz_string(matrix, vector):
     """a symmetry operation as text, x+1/2,-y,z"""
     text = []
@@ -696,8 +791,8 @@ def with_uncertainty(value, sigma, digits=5):
 def write_cif(filename, xtal, basis, rc):
     """
     Writes the refined structure.  Refinement does not change the symmetry of
-    a site, so the Wyckoff symbols are the same as in felix.cif ('?' if there
-    were none).  Uncertainties are only known for refine_method 1.
+    a site, so the Wyckoff symbols are those of the starting structure.
+    Uncertainties are only known for refine_method 1.
     """
     n = basis.n_atoms
     s_xyz, s_occ, s_b = np.zeros((n, 3)), np.zeros(n), np.zeros(n)

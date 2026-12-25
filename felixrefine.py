@@ -93,6 +93,17 @@ def read_crystal(path):
     xtal.same_lengths, xtal.same_angles = px.cell_constraints(xtal)
     print(f"Space group: {xtal.space_group}, number {xtal.space_group_number}")
 
+    # Wyckoff letters: those in the .cif are kept, missing ones are found
+    letters = px.wyckoff_letters(xtal, basis.atom_position)
+    given = basis.wyckoff or ['?'] * n
+    basis.wyckoff = [new if old in ('?', '.', '') else old
+                     for old, new in zip(given, letters)]
+    for label, old, new in zip(basis.atom_label, basis.wyckoff, letters):
+        # some .cif files have the multiplicity too, 4c
+        if new != '?' and old.lstrip('0123456789') != new:
+            print(f"  Wyckoff symbol of {label} is {old} in the .cif, but {new} "
+                  "in the International Tables for this setting and origin")
+
     basis.occupancy = np.ones(n) if cif.atom_site_occupancy is None \
         else first_values(cif.atom_site_occupancy)
     basis.n_electrons = np.zeros(n)

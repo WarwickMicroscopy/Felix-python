@@ -15,6 +15,9 @@ to keep results out of this folder, since git tracks everything in it.
 * `pylix_modules/pylix.py` crystallography, scattering factors, structure factors, files
 * `pylix_modules/simulate.py` simulation, comparison with experiment, refinement, plots
 * `pylix_modules/pylix_class.py`, `pylix_dicts.py` variables and tables
+* `pylix_modules/Wyckoff.csv` Wyckoff positions, used for atoms without a Wyckoff symbol in
+  `felix.cif`. It is an unchanged file from [spglib](https://github.com/spglib/spglib), under the
+  licence in `Wyckoff_LICENSE.txt`
 
 `python -m pytest test_felix.py` runs the tests (less than a minute).
 

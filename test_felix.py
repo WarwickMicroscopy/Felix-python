@@ -237,6 +237,40 @@ def test_write_cif(make, tmp_path):
     assert list(again[1].wyckoff) == ['a', 'a', 'b', 'b', 'c']
 
 
+def test_wyckoff_letters(make, tmp_path):
+    """Wyckoff letters from the table, for different settings"""
+    xtal = crystal(5.4, 7.6, 5.5)
+    symmetry(xtal, "P n m a")
+    atoms = [(.02, .25, .99), (0, 0, .5), (.5, .5, .5), (.1, .2, .3)]
+    assert px.wyckoff_letters(xtal, atoms) == ['c', 'b', 'a', 'd']
+    # the same crystal with other axes
+    xtal = crystal(5.5, 5.4, 7.6)
+    symmetry(xtal, "P b n m")
+    assert px.wyckoff_letters(xtal, [(.99, .02, .25), (.5, 0, 0), (0, 0, 0)]) \
+        == ['c', 'b', 'a']
+    # a C cell that is not in the table; coordinates with four decimals
+    xtal = crystal(5.6, 5.6, 4)
+    symmetry(xtal, "C 4 m m")
+    assert px.wyckoff_letters(xtal, [(0, 0, .1), (0, .5, .1), (.25, .25, 0)]) \
+        == ['a', 'b', 'c']
+    xtal = crystal(3, 3, 5, gamma=120)
+    symmetry(xtal, "P 63/m m c")
+    assert px.wyckoff_letters(xtal, [(.3333, .6667, .25), (.6667, .3333, .25),
+                                     (.17, .34, .1)]) == ['c', 'd', 'k']
+    # an origin that is not in the International Tables
+    xtal = crystal(5, 6, 7)
+    symmetry(xtal, None, ["x,y,z", "-x+1/4,-y,-z"])
+    assert px.wyckoff_letters(xtal, [(.125, 0, 0)]) == ['?']
+    # a .cif without letters
+    make()
+    text = (tmp_path / "felix.cif").read_text()
+    text = text.replace("_atom_site_Wyckoff_symbol\n", "")
+    for letter in "abc":
+        text = text.replace(f" {letter} 0", " 0")
+    (tmp_path / "felix.cif").write_text(text)
+    assert felix.read_inputs(str(tmp_path))[1].wyckoff == list("aabbc")
+
+
 def test_specific_changes(make):
     """
     The part of dI/dp that is specific to one variable, used as a mask, gives
