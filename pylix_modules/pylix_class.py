@@ -136,6 +136,10 @@ class RunControl:
     atomic_sites = None
     no_of_ugs = None
     same_b = 1  # atoms on a shared site have the same B_iso, 0 = separate
+    common_scale = 0  # 1 = one intensity scale for all patterns
+    neutral = 1  # the last of charge_sites balances the charge (refine mode J)
+    charge_sites = None  # atoms for modes J and K, None = atomic_sites
+    occupancy_sites = None  # atoms for mode C, None = atomic_sites
     output_folder = ''  # for results; '' is the folder with felix.inp
     # these have default values, so felix.inp does not need them
     image_binning = 1  # n x n pixels are averaged during refinement
@@ -165,6 +169,7 @@ class RunControl:
     fom_array: NDArray[np.floating] | None = None  # [n_thickness, n_out]
     best_t: int = 0  # index of the best thickness
     refined_thickness: float = 0.0
+    neutral_atom: int | None = None  # balances the charge of the others
     best_distortion: NDArray[np.floating] | None = None
     atom_refine_flag: NDArray[np.integer] | None = None
     atom_refine_vec: NDArray[np.floating] | None = None
@@ -439,6 +444,7 @@ class Basis:
     mult_occ: NDArray[np.integer] | None = None
     site_occupancy: NDArray[np.floating] | None = None  # total for the site
     site_share: NDArray[np.floating] | None = None  # initial occupancy
+    multiplicity: NDArray[np.integer] | None = None
     u_aniso: NDArray[np.floating] | None = None
     u_iso: NDArray[np.floating] | None = None
     B_iso: NDArray[np.floating] | None = None

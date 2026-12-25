@@ -315,6 +315,20 @@ def test_shared_site(make):
     assert np.allclose(basis.atom_position[:2], [0, 0, 0.02])
 
 
+def test_neutral(make):
+    """the last atom balances the charge of the others"""
+    xtal, basis, *_, rc = make(refine_mode='J', atomic_sites=[2, 3, 4],
+                               scatter_factor_method=4)
+    assert rc.atom_refine_flag == [2, 3] and rc.neutral_atom == 4
+    rc.refined_variable = np.array([1.0, 7.5])  # Ti 3+, O 1.5-
+    sim.update_variables(xtal, basis, rc)
+    number = np.array([.7, .3, 1, 1, 2])
+    charge = basis.atomic_number - basis.pc - basis.pv
+    assert np.isclose(number @ charge, 0)
+    assert np.allclose(charge[2:4], [3, -1.5])
+    assert np.isclose(charge[4], -0.75)  # Sr and Ca are neutral here
+
+
 @pytest.mark.parametrize("normal", [[1, 0, 0], [5, 1, 0]])
 def test_propagation(normal):
     """the Chebyshev series gives the same answer as the eigenvalues"""
@@ -375,8 +389,61 @@ def test_missing_data(make):
     assert sim.figure_of_merit(bloch, cbed, rc) < 1e-6
 
 
-@pytest.mark.parametrize("method", [0, 1])
-def test_refinement(make, method):
+def test_pattern_symmetry(make, monkeypatch):
+    """using the symmetry of the patterns changes nothing but the time"""
+    a = make(incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
+             x_direction=[1, 0, 0])
+    sim.simulate(*a)
+    n_pix = a[5].lacbed_sim.shape[1]
+    pixels = sim.pattern_symmetry(a[0], a[4], n_pix)[0]
+    assert len(pixels) < 0.6 * n_pix**2
+    fast = np.copy(a[5].lacbed_sim)
+    everything = np.arange(n_pix**2)
+    monkeypatch.setattr(sim, 'pattern_symmetry', lambda xtal, bloch, n: (
+        everything, everything,
+        np.tile(np.arange(bloch.n_out), (n**2, 1))))
+    sim.simulate(*a)
+    assert np.allclose(fast, a[5].lacbed_sim, atol=2e-5)
+
+
+def test_occupancy_sites(make):
+    """occupancies can be refined for some of the atoms only"""
+    *_, rc = make(refine_mode='CD', atomic_sites=[0, 1, 2, 3],
+                  occupancy_sites=[0, 1])
+    occupancy = np.array(rc.refined_variable_type) == 21
+    assert occupancy.sum() == 1  # Ca, and Sr has the rest
+    assert (~occupancy).sum() == 3
+
+
+def test_common_scale(make):
+    """with one scale for all patterns a wrong relative intensity counts"""
+    everything = make(refine_mode='C', common_scale=1)
+    sim.simulate(*everything)
+    bloch, cbed, rc = everything[4:]
+    cbed.g_xy = np.zeros((bloch.n_out, 2))
+    image = cbed.lacbed_sim[0]
+    background = np.arange(bloch.n_out)
+    cbed.lacbed_expt_raw = 700 * image + background
+    sim.prepare_experiment(cbed, rc)
+    assert np.isclose(sim.one_scale(cbed, image), 700)
+    assert sim.mismatch(cbed, rc, image).max() < 1e-6
+    cbed.lacbed_expt_raw = image * np.where(background == 2, 800, 700)
+    sim.prepare_experiment(cbed, rc)
+    assert sim.mismatch(cbed, rc, image)[2] > 0.004
+    rc.common_scale = 0
+    assert sim.mismatch(cbed, rc, image)[2] < 1e-6
+    # derivatives of the figure of merit agree with the equations
+    rc.common_scale = 1
+    other = np.roll(image, 1, axis=0)
+    _, vector = sim.normal_equations(cbed, rc, image, [other])
+    foms = [cbed.weight @ sim.mismatch(cbed, rc, image + d * other)
+            for d in (-1e-4, 1e-4)]
+    assert np.isclose((foms[0] - foms[1]) / 2e-4, vector.sum(axis=0)[0],
+                      rtol=1e-2)
+
+
+@pytest.mark.parametrize("method, common", [(0, 0), (1, 0), (1, 1)])
+def test_refinement(make, method, common):
     """
     recovers the occupancy, a coordinate and the thickness from patterns
     with noise and a distortion
@@ -400,7 +467,7 @@ def test_refinement(make, method):
     everything = make(refine_mode='BC', atomic_sites=[0, 2],
                       initial_thickness=440.0, final_thickness=621.0,
                       image_processing=1, blur_radius=0.7,
-                      refine_method=method)
+                      refine_method=method, common_scale=common)
     rc = everything[6]
     sim.simulate(*everything)
     everything[5].lacbed_expt_raw = data

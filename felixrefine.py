@@ -208,6 +208,8 @@ def set_up_variables(xtal, basis, rc):
                 raise ValueError(f"atomic_site {i} selected for refinement but does not exist")
             print(f"  Refining basis atom {i}, {basis.atom_label[i]}")
 
+    occupied = sites if rc.occupancy_sites is None \
+        else [int(i) for i in np.ravel(rc.occupancy_sites)]
     variables = []
 
     def add(value, typ, atom=-1, vec=None):
@@ -228,10 +230,10 @@ def set_up_variables(xtal, basis, rc):
         The total for a site stays the same, so when all of the atoms on it
         are in the list the one with the largest occupancy takes up the rest.
         """
-        for i in sites:
+        for i in occupied:
             together = np.flatnonzero(basis.mult_occ == basis.mult_occ[i])
             rest = together[np.argmax(basis.occupancy[together])]
-            if len(together) > 1 and i == rest and set(together) <= set(sites):
+            if len(together) > 1 and i == rest and set(together) <= set(occupied):
                 print(f"  Atom {i}, {basis.atom_label[i]}, has the rest of the "
                       "occupancy of its site")
             else:
@@ -256,7 +258,7 @@ def set_up_variables(xtal, basis, rc):
                       f"{np.round(axis, 3)}")
                 del variables[k]
     if 'C' in mode:
-        for i in (sites if 'X' in mode else free_occupancies()):
+        for i in (occupied if 'X' in mode else free_occupancies()):
             add(basis.occupancy[i], 21, i)
     if 'D' in mode:
         for i in (one_for_each_site("B_iso") if rc.same_b else sites):
@@ -279,11 +281,23 @@ def set_up_variables(xtal, basis, rc):
         add(rc.convergence_angle, 40)
     if 'I' in mode:
         add(rc.accelerating_voltage_kv, 41)
+    rc.neutral_atom = None
+    charged = sites if rc.charge_sites is None \
+        else [int(i) for i in np.ravel(rc.charge_sites)]
     if 'J' in mode:
-        for i in sites:
-            add(basis.pv[i], 51, i)
+        # a crystal has no net charge, so one atom has to balance the others
+        if rc.neutral:
+            rc.neutral_atom = charged[-1]
+            print(f"  The charge of atom {charged[-1]}, "
+                  f"{basis.atom_label[charged[-1]]}, balances the others")
+            basis.multiplicity = np.array([px.site_multiplicity(
+                xtal.symmetry_matrix, xtal.symmetry_vector, r)
+                for r in basis.atom_position])
+        for i in charged:
+            if i != rc.neutral_atom:
+                add(basis.pv[i], 51, i)
     if 'K' in mode:
-        for i in sites:
+        for i in charged:
             add(basis.kappa[i], 50, i)
 
     rc.n_variables = len(variables)

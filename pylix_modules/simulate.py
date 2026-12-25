@@ -136,6 +136,49 @@ def choose_beams(bloch, rc, number):
     bloch.n_beams = len(bloch.strong_beam_indices)
 
 
+def pattern_symmetry(xtal, bloch, n_pix):
+    """
+    Symmetry of the patterns, so that only some of the pixels are calculated.
+
+    A crystal symmetry operation R that changes neither the beam direction
+    nor the surface normal gives I[Rg](Rk) = I[g](k).  Returns
+    pixels : the pixels to calculate, for the others there is an equivalent
+    find   : for each pixel, its equivalent in this list
+    beams  : for each pixel, the strong beam that takes the place of each
+             output beam [n_pixels, n_out]
+    """
+    beams = bloch.strong_beam_indices
+    index = np.arange(n_pix**2)
+    best, which = np.copy(index), np.zeros(n_pix**2, dtype=int)
+    outputs = [np.arange(bloch.n_out)]
+    centred = np.stack(np.meshgrid(*[np.arange(n_pix) - (n_pix - 1) / 2] * 2),
+                       axis=-1).reshape(-1, 2)  # k_x, k_y of each pixel
+    lookup = {tuple(g): i for i, g in enumerate(bloch.hkl_indices[beams])}
+    to_m = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
+    done = [np.eye(3)]
+    for matrix in xtal.symmetry_matrix:
+        R = to_m @ matrix @ np.linalg.inv(to_m)
+        # it has to turn the grid of pixels into itself
+        if np.abs(R - np.round(R)).max() > 1e-6 or R[2, 2] < 0.5 \
+                or np.abs(R @ xtal.norm_dir_m - xtal.norm_dir_m).max() > 1e-6 \
+                or any(np.allclose(R, other) for other in done):
+            continue
+        # indices of Rg; every beam must have its equivalent in the list
+        turned = np.round(bloch.hkl_indices[beams]
+                          @ np.linalg.inv(matrix)).astype(int)
+        new = [lookup.get(tuple(g), -1) for g in turned]
+        if min(new) < 0:
+            continue
+        done.append(R)
+        outputs.append(np.array(new[:bloch.n_out]))
+        moved = np.round(centred @ R[:2, :2].T + (n_pix - 1) / 2).astype(int)
+        moved = moved[:, 1] * n_pix + moved[:, 0]
+        better = moved < best
+        best[better], which[better] = moved[better], len(outputs) - 1
+    pixels, find = np.unique(best, return_inverse=True)
+    return pixels, find, np.array(outputs)[which]
+
+
 def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
     """
     Calculates cbed.lacbed_sim [n_thickness, n_pix, n_pix, n_out] for the
@@ -208,8 +251,12 @@ def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
         @ full[np.ix_(weak, beams)]
     # U_0 is already in K, but its absorption is not
     np.fill_diagonal(potential, 1j * np.diag(potential).imag)
-    intensity = propagate(potential, s_g, m, rc.thickness,
-                          np.arange(bloch.n_out))
+    # symmetry: only calculate pixels that are different
+    pixels, find, equivalent = pattern_symmetry(xtal, bloch, n_pix)
+    needed, column = np.unique(equivalent, return_inverse=True)
+    intensity = propagate(potential, s_g[pixels], m[pixels], rc.thickness,
+                          needed)
+    intensity = intensity[:, find[:, None], column.reshape(equivalent.shape)]
     # in the image x (rc.x_direction) is up and y is to the right
     cbed.lacbed_sim = intensity.reshape(
         len(rc.thickness), n_pix, n_pix, bloch.n_out
@@ -372,6 +419,43 @@ def zncc(img1, img2, valid=None):
     return (a*b).sum(axis=(0, 1)) / np.maximum(norm, 1e-30)
 
 
+def one_scale(cbed, sim):
+    """
+    The scale A of the simulation, the same for all patterns, that gives the
+    best match with experiment, A*sim + background (one for each pattern).
+    """
+    top = bottom = 0.0
+    for j in np.flatnonzero(cbed.weight):
+        ok = cbed.valid[:, :, j]
+        ex, s = cbed.lacbed_expt[:, :, j][ok], sim[:, :, j][ok]
+        ex, s = ex - ex.mean(), s - s.mean()
+        w = cbed.weight[j] / (ex @ ex)
+        top += w * (ex @ s)
+        bottom += w * (s @ s)
+    return top / (bottom + 1e-30)
+
+
+def mismatch(cbed, rc, sim):
+    """
+    Figure of merit of each pattern, 0 = perfect.
+
+    Usually 1 - correlation, which ignores the intensity of each pattern.
+    With rc.common_scale it is |difference|^2 / 2|experiment|^2 using one
+    scale for all patterns.  That is almost the same number if the relative
+    intensities are right, and larger if not.
+    """
+    if not rc.common_scale:
+        return 1 - zncc(cbed.lacbed_expt, sim, cbed.valid)
+    scale = one_scale(cbed, sim)
+    result = np.ones(sim.shape[2])
+    for j in np.flatnonzero(cbed.weight):
+        ok = cbed.valid[:, :, j]
+        ex, s = cbed.lacbed_expt[:, :, j][ok], sim[:, :, j][ok]
+        ex = ex - ex.mean()
+        result[j] = np.sum((ex - scale * (s - s.mean()))**2) / (2 * ex @ ex)
+    return result
+
+
 def dotc(img1, img2, valid):
     """as zncc, but the mean is not subtracted"""
     a, b = img1 * valid, img2 * valid
@@ -451,10 +535,15 @@ def normal_equations(cbed, rc, sim, derivatives):
     size = n_p + n_d
     matrix = np.zeros((size, size))
     vector = np.zeros((sim.shape[2], size))
+    if rc.common_scale:  # also needs the equations for the scale itself
+        common = one_scale(cbed, sim)
+        with_scale, scale_scale = np.zeros(size), 0.0
+        scale_vector = np.zeros(sim.shape[2])
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         ex = cbed.lacbed_expt[:, :, j][ok]
-        ex = (ex - ex.mean()) / ex.std()
+        size_ex = ex.std()
+        ex = (ex - ex.mean()) / size_ex
         s = sim[:, :, j][ok]
         s0 = s - s.mean()
         s0 /= np.sqrt(s0 @ s0) + 1e-30
@@ -473,6 +562,18 @@ def normal_equations(cbed, rc, sim, derivatives):
             if cbed.use_g_shift:
                 qx, qy = cbed.g_xy[j]
                 columns += [g_y*qx, g_y*qy, g_x*qx, g_x*qy]
+        if rc.common_scale:
+            columns = np.array(columns) * common / size_ex
+            columns -= columns.mean(axis=1, keepdims=True)
+            fit = common / size_ex * (s - s.mean())
+            residual = ex - fit
+            w = cbed.weight[j] / len(ex)
+            matrix += w * columns @ columns.T
+            vector[j] = w * columns @ residual
+            with_scale += w * columns @ fit
+            scale_scale += w * fit @ fit
+            scale_vector[j] = w * fit @ residual
+            continue
         columns = np.array(columns) * max(scale, 0.0)
         columns -= columns.mean(axis=1, keepdims=True)
         columns -= np.outer(columns @ s0, s0)
@@ -481,6 +582,9 @@ def normal_equations(cbed, rc, sim, derivatives):
         w = cbed.weight[j] / len(ex) / max(cc, 0.1)
         matrix += w * columns @ columns.T
         vector[j] = w * columns @ residual
+    if rc.common_scale:  # the scale follows the other parameters
+        matrix -= np.outer(with_scale, with_scale) / scale_scale
+        vector -= np.outer(scale_vector, with_scale) / scale_scale
     return matrix, vector
 
 
@@ -493,9 +597,8 @@ def fit_distortion(cbed, rc, sim, cycles=4):
 
     def cost(coefficients):
         moved = apply_distortion(cbed, rc, sim, coefficients)
-        cc = zncc(cbed.lacbed_expt, moved, cbed.valid)
-        return (cbed.weight @ (1 - cc) + penalty/2 * np.sum(coefficients**2),
-                moved)
+        return (cbed.weight @ mismatch(cbed, rc, moved)
+                + penalty/2 * np.sum(coefficients**2), moved)
 
     best, moved = cost(cbed.distortion)
     for _ in range(cycles):
@@ -571,7 +674,7 @@ def figure_of_merit(bloch, cbed, rc):
         elif rc.correlation_type == 5:
             foms[i] = 1 - zncc(edges(expt), edges(sim), valid)
         else:
-            foms[i] = 1 - zncc(expt, sim, valid)
+            foms[i] = mismatch(cbed, rc, sim)
 
     mean = foms @ cbed.weight
     rc.best_t = int(np.argmin(mean))
@@ -582,12 +685,12 @@ def figure_of_merit(bloch, cbed, rc):
         for _ in range(3):
             i = rc.best_t
             sims[i] = fit_distortion(cbed, rc, processed_simulation(cbed, rc, i))
-            foms[i] = 1 - zncc(expt, sims[i], valid)
+            foms[i] = mismatch(cbed, rc, sims[i])
             for k in range(max(i-2, 0), min(i+3, n_t)):
                 if k != i:
                     sims[k] = apply_distortion(
                         cbed, rc, processed_simulation(cbed, rc, k))
-                    foms[k] = 1 - zncc(expt, sims[k], valid)
+                    foms[k] = mismatch(cbed, rc, sims[k])
             mean = foms @ cbed.weight
             rc.best_t = int(np.argmin(mean))
             if rc.best_t == i:
@@ -606,12 +709,13 @@ def figure_of_merit(bloch, cbed, rc):
     best = sims[rc.best_t]
     cbed.lacbed_fit = best
     cbed.lacbed_diff = np.zeros_like(best)
+    scale = one_scale(cbed, best) if rc.common_scale else None
     for j in np.flatnonzero(cbed.weight):
         ok = valid[:, :, j]
         a, b = expt[:, :, j], best[:, :, j]
+        size = b[ok].std() + 1e-30 if scale is None else a[ok].std() / scale
         cbed.lacbed_diff[:, :, j] = ok * (
-            (a - a[ok].mean()) / a[ok].std()
-            - (b - b[ok].mean()) / (b[ok].std() + 1e-30))
+            (a - a[ok].mean()) / a[ok].std() - (b - b[ok].mean()) / size)
 
     if rc.plot >= 2 and n_t > 1:
         plot_thickness(rc, bloch, cbed)
@@ -749,6 +853,13 @@ def update_variables(xtal, basis, rc):
             basis.kappa[j] = value
         elif typ == 51:
             basis.pv[j] = value
+
+    j = rc.neutral_atom
+    if j is not None:
+        number = basis.multiplicity * basis.occupancy  # atoms in the cell
+        charge = number * (basis.atomic_number - basis.pc - basis.pv)
+        if number[j] > 0:
+            basis.pv[j] = max(basis.pv[j] + charge.sum() / number[j], 0.0)
 
 
 def sim_fom(xtal, basis, cell, hkl, bloch, cbed, rc, variables):
@@ -949,7 +1060,7 @@ def refine_together(here, max_cycles=30):
     def cost(sim, coefficients):
         moved = apply_distortion(cbed, rc, sim, coefficients) \
             if fit_shape else sim
-        foms = 1 - zncc(cbed.lacbed_expt, moved, cbed.valid)
+        foms = mismatch(cbed, rc, moved)
         return cbed.weight @ foms + 0.01 * np.sum(coefficients**2) \
             / rc.distortion_sigma**2, moved, foms
 

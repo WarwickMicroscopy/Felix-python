@@ -68,6 +68,13 @@ Several elements on one site (same coordinates in felix.cif): the total occupanc
     same.  With all of the atoms in atomic_sites the one with the largest occupancy takes up
     the rest, and the others are refined.  Use refine_method 1.
 same_b: 1 = these atoms have the same B_iso (default), 0 = separate, which often doesn't work
+occupancy_sites, charge_sites: the atoms for modes C, and J and K, if not the ones in
+    atomic_sites.  E.g. to refine Mg on a Li site without changing the other occupancies
+neutral: 1 = the crystal has no net charge (default).  In mode J the valence electrons of the
+    last atom in charge_sites are not refined, they balance the charge of the others
+common_scale: 1 = one intensity scale for all patterns, so their relative intensities count.
+    Only for patterns that were measured and processed together.  Gives more information
+    about occupancies and charge.  0 = each pattern has its own scale (default)
 
 output_folder: where results are saved, e.g. 'D:/results'.  '' = the folder with felix.inp
     After a refinement this includes the refined structure, *_refined.cif
