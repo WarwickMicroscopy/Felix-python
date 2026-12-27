@@ -24,6 +24,7 @@ from matplotlib.ticker import FormatStrFormatter, LogLocator, NullFormatter
 from pylix_modules import pylix as px
 from pylix_modules import simulate as sim
 from pylix_modules import strategy as st
+from pylix_modules import potential as pot
 
 INK, GREY, LINE = '#191919', '#666666', '#d9d9d9'
 BLUE, ORANGE, RED = '#257de0', '#f47230', '#dc3c3d'
@@ -151,8 +152,7 @@ def summary(page, here, seconds):
          f"{100*rc.misfit_final:.3f} %"),
         ("The same with all pixels", f"{100*rc.best_fit:.3f} %"),
         ("Thickness", f"{rc.refined_thickness/10:.2f} +/- "
-         f"{rc.thickness_sigma/10:.2f} nm" if rc.refine_method else
-         f"{rc.refined_thickness/10:.1f} nm"),
+         f"{rc.thickness_sigma/10:.2f} nm"),
         ("Patterns", n_patterns),
         ("Space group", f"{xtal.space_group}, number {xtal.space_group_number}"),
         ("Beam direction, x direction", f"{px_vector(rc.incident_beam_direction)}, "
@@ -338,13 +338,15 @@ def patterns_page(page, here):
 
 
 def matrix_picture(ax, values, columns, rows, limit, text):
-    """a table coloured by value, with numbers"""
+    """a table coloured by value, with numbers if there is space"""
     ax.imshow(values, cmap=diverging, vmin=-limit, vmax=limit, aspect='auto')
     ax.grid(False)
     ax.set_xticks(range(len(columns)), columns, rotation=90)
     ax.set_yticks(range(len(rows)), rows)
     ax.tick_params(labelsize=7, colors=INK, length=0)
     for (i, j), x in np.ndenumerate(values):
+        if len(columns) > 25:
+            break
         ax.text(j, i, text.format(x), ha='center', va='center', size=6.5,
                 color='white' if abs(x) > 0.65 * limit else INK)
     for side in ax.spines.values():
@@ -357,6 +359,13 @@ def correlation_page(page, here):
     names, _ = st.variable_names(here[1], rc)
     page.new("Correlations between the variables")
     n = len(names)
+    if n > 25:  # a picture without numbers
+        ax = page.fig.add_axes([0.2, 0.32, 0.72, 0.51])
+        ax.imshow(rc.correlation, cmap=diverging, vmin=-1, vmax=1)
+        ax.set_xticks(range(n), names, rotation=90)
+        ax.set_yticks(range(n), names)
+        ax.tick_params(labelsize=min(7, 280 / n), length=0)
+        return
     height = min(0.03 * n + 0.05, 0.6)
     page.y -= height
     ax = page.fig.add_axes([0.24, page.y, 0.68, height])
@@ -474,6 +483,105 @@ def specific_pages(pdf, here):
         pdf.savefig(fig, dpi=150)
 
 
+def structure_factor_page(page, here):
+    """refined structure factors, compared with the model and neutral atoms"""
+    rows = pot.compare(here)
+    page.new("Structure factors")
+    page.text("Fourier coefficients of the potential, in volts, with thermal "
+              "vibration and without absorption. Model: the structure on the first "
+              "page. Neutral: the same with neutral, spherical atoms. Phases of 0 or "
+              "180 degrees are fixed by symmetry.", 8, GREY)
+    page.table(
+        (Left("h k l"), "g, 1/\u00c5", "|V|", "+/-", "model", "neutral",
+         "change/+/-", "phase", "+/-", "change"),
+        [(" ".join(map(str, r["hkl"])), f"{r['g']:.3f}",
+          number(r["amplitude"], r["sigma"]), number(r["sigma"], r["sigma"]),
+          number(r["model"], r["sigma"]), number(r["neutral"], r["sigma"]),
+          f"{(r['amplitude'] - r['model']) / max(r['sigma'], 1e-9):+.1f}",
+          f"{r['phase']:.1f}", "fixed" if r["fixed_phase"] else
+          f"{r['phase_sigma']:.1f}", "" if r["fixed_phase"] else
+          f"{r['phase_change']:+.1f}") for r in rows],
+        (0.12, 0.08, 0.09, 0.08, 0.09, 0.09, 0.1, 0.08, 0.07, 0.08))
+    page.space(0.3)
+    page.heading("Difference from neutral atoms")
+    page.text("Blue: refined. Grey: the model. Error bars are one standard "
+              "deviation.", 8, GREY)
+    ax = page.axes(0.18)
+    g = np.array([r["g"] for r in rows])
+    ax.axhline(0, color=LINE, linewidth=0.8)
+    ax.plot(g, [r["model"] - r["neutral"] for r in rows], 's', color=GREY,
+            markersize=4)
+    ax.errorbar(g, [r["amplitude"] - r["neutral"] for r in rows],
+                [r["sigma"] for r in rows], fmt='o', color=BLUE, markersize=4,
+                elinewidth=1)
+    ax.set_xlabel("g, 1/\u00c5", size=8, color=GREY)
+    ax.set_ylabel("change of |V|, volts", size=8, color=GREY)
+
+
+def potential_pages(pdf, here):
+    """maps of the potential along the beam, and of the electron density"""
+    xtal, basis, cell, rc = here[0], here[1], here[2], here[6]
+    rows = pot.compare(here)
+    hkl, refined, model, neutral = pot.all_reflections(here, rows)
+    vectors = np.array([xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m])[:, :2]
+    height, width = np.clip(1.15 * np.abs(vectors).max(axis=0), 5, 14) / 2
+    x, y = np.meshgrid(np.linspace(-height, height, 160),
+                       np.linspace(-width, width, 160), indexing='ij')
+    # atoms in this area: x is up, y to the right
+    shifts = np.stack(np.meshgrid(*[np.arange(-4, 5)] * 3), -1).reshape(-1, 3)
+    atoms = [(p, basis.atom_name[i]) for r, i in
+             zip(cell.atom_coordinate, cell.basis_atom_index)
+             for p in {tuple(np.round(r[:2] + s, 2)) for s in shifts @ vectors}
+             if abs(p[0]) < height and abs(p[1]) < width]
+    names = list(dict.fromkeys(a[1] for a in atoms))
+    for density, title, unit in (
+            (False, "Potential", "volts"),
+            (True, "Electron density", "electrons/\u00c5\u00b3")):
+        change = [refined - model, refined - neutral, model - neutral]
+        if density:
+            change = [pot.electron_density(xtal, hkl, v) for v in change]
+        maps = [pot.projection(xtal, hkl, v, x, y) for v in change]
+        sigma = pot.map_uncertainty(here, rows, x, y, density)
+        fig = Figure(figsize=A4)
+        fig.text(0.08, 0.95, f"{title}, mean along the beam", size=16,
+                 color=INK, weight='bold')
+        fig.text(0.08, 0.915, "Up is x_direction. Red is more "
+                 + ("electrons" if density else "positive potential")
+                 + f", blue less, in {unit}.\nUncertainty: from the refined "
+                 "structure factors. Those that were not refined are as in the "
+                 "model.", size=8, color=GREY, va='center')
+        top = max(np.percentile(np.abs(m), 99.8) for m in maps) + 1e-12
+        for k, (image, name) in enumerate((
+                (maps[0], "refined - model"), (maps[1], "refined - neutral atoms"),
+                (maps[2], "model - neutral atoms"),
+                (maps[0] / (sigma + 0.02 * sigma.max() + 1e-12),
+                 "(refined - model)/uncertainty"))):
+            ax = fig.add_axes([0.09 + 0.46 * (k % 2), 0.53 - 0.42 * (k // 2),
+                               0.37, 0.33])
+            limit = top if k < 3 else 5
+            picture = ax.imshow(image, cmap=diverging, vmin=-limit, vmax=limit,
+                                origin='lower',
+                                extent=(-width, width, -height, height))
+            for name_, marker in zip(names, "o^sDvP*X" * 5):
+                p = np.array([a[0] for a in atoms if a[1] == name_])
+                ax.plot(p[:, 1], p[:, 0], marker, color=INK, markersize=3.5,
+                        fillstyle='none', markeredgewidth=0.7, label=name_)
+            ax.set_xlim(-width, width), ax.set_ylim(-height, height)
+            tidy(ax)
+            ax.grid(False)
+            ax.set_title(name, size=9, color=INK, loc='left')
+            ax.set_xlabel("\u00c5", size=8, color=GREY)
+            bar = fig.colorbar(picture, ax=ax, fraction=0.045, pad=0.03)
+            bar.outline.set_visible(False)
+            bar.ax.tick_params(labelsize=7, colors=GREY)
+            if k == 3:
+                ax.legend(fontsize=7, loc='upper left', ncols=len(names),
+                          bbox_to_anchor=(0, -0.12), frameon=False)
+        fig.text(0.08, 0.05, "Median uncertainty of refined - model: "
+                 f"{np.median(sigma):.2g} {unit}", size=8, color=INK)
+        pdf.savefig(fig, dpi=150)
+
+
 def distortion_graph(page, here):
     """size and direction of the distortion that all patterns share"""
     cbed, rc = here[5], here[6]
@@ -519,13 +627,17 @@ def write_report(here, seconds):
             patterns_page(page, here)
             if rc.correlation is not None and rc.n_variables > 1:
                 correlation_page(page, here)
+            if xtal.structure_factors:
+                structure_factor_page(page, here)
+                page.close()
+                potential_pages(pdf, here)
+                page.new("Distortion of the patterns")
             distortion_graph(page, here)
             if rc.check_results:
                 checks_page(page, here)
             page.close()
             compare_pages(pdf, here)
-            if rc.refine_method == 1:
-                specific_pages(pdf, here)
+            specific_pages(pdf, here)
             settings_page(page, rc)
             page.close()
     except PermissionError:

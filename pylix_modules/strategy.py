@@ -18,6 +18,7 @@ from math import comb
 import numpy as np
 from pylix_modules import pylix as px
 from pylix_modules import pylix_dicts as fu
+from pylix_modules import potential as pot
 from pylix_modules import simulate as sim
 
 
@@ -26,8 +27,8 @@ def set_up_variables(xtal, basis, rc):
     Makes the list of variables to refine:
     rc.refined_variable         values
     rc.refined_variable_type    what kind of variable, as follows
-        10 A1 = Ug amplitude *** NOT YET IMPLEMENTED ***
-        11 A2 = Ug phase *** NOT YET IMPLEMENTED ***
+        10 A = amplitude of a structure factor, volts
+        11 A = phase of a structure factor, degrees
         20 B = atom coordinate
         21 C = occupancy
         22 D = isotropic atomic displacement parameters (ADPs)
@@ -40,17 +41,16 @@ def set_up_variables(xtal, basis, rc):
         51 J = valence electrons
     rc.refined_variable_scale   initial step
     rc.atom_refine_flag         the index of the atom in the .cif, -1 if none
-    rc.atom_refine_vec          how it changes, for coordinates and ADPs
+    rc.atom_refine_vec          how it changes, for coordinates and ADPs, or
+                                the number in xtal.structure_factors
     """
-    modes = {'B': "Atomic Coordinates", 'C': "Occupancies",
+    modes = {'A': "Structure Factors", 'B': "Atomic Coordinates", 'C': "Occupancies",
              'D': "Isotropic atomic displacement parameters",
              'E': "Anisotropic atomic displacement parameters",
              'J': "valence electron population", 'K': "Kappa",
              'F': "Lattice Parameters", 'G': "Lattice Angles",
              'H': "Convergence Angle", 'I': "Accelerating Voltage"}
     mode = rc.refine_mode
-    if 'A' in mode:
-        raise ValueError("Structure factor refinement not yet implemented")
     unknown = set(mode) - set(modes) - set('OX')
     if unknown:
         raise ValueError(f"Refine mode {unknown} in felix.inp not recognised")
@@ -100,6 +100,16 @@ def set_up_variables(xtal, basis, rc):
             else:
                 yield i
 
+    xtal.structure_factors = []  # those of the structure
+    if 'A' in mode:
+        xtal.structure_factors = groups = pot.choose_groups(xtal, basis, rc)
+        origin = pot.fix_origin(xtal, groups)
+        for k, group in enumerate(groups):
+            add(group.amplitude, 10, vec=k)
+            if k in origin:
+                print(f"  The phase of {group.hkl} fixes the origin")
+            elif not group.fixed_phase:
+                add(group.phase, 11, vec=k)
     if 'B' in mode:
         for i in one_for_each_site("coordinates"):
             moves = px.allowed_moves(xtal, basis.atom_position[i])
@@ -161,6 +171,8 @@ def set_up_variables(xtal, basis, rc):
         for i in charged:
             add(basis.kappa[i], 50, i)
 
+    rc.structure_factor_names = [" ".join(map(str, g.hkl)) for g in
+                                 xtal.structure_factors]
     rc.n_variables = len(variables)
     if rc.n_variables == 0 and 'O' not in mode:
         raise ValueError("No refinement variables! Check refine_mode in felix.inp")
@@ -332,6 +344,9 @@ def variable_names(basis, rc):
             v = rc.atom_refine_vec[i]
             axis = np.flatnonzero(np.abs(v) > 1e-6)
             name = "".join("xyz"[k] for k in axis)
+        elif typ in (10, 11):
+            g = rc.structure_factor_names[rc.atom_refine_vec[i]]
+            name = f"{'|V|' if typ == 10 else 'phase'} {g}"
         elif name is None:
             name = "U" + ("11", "22", "33", "12", "13", "23")[typ - 23]
         number = sum(k[:2] == (typ, atom) for k in keys)
@@ -369,12 +384,7 @@ def run_stages(here):
             basis.B_iso = px.equivalent_b(xtal, basis.u_aniso)
             set_up_variables(xtal, basis, rc)
         sim.start_refinement(here)
-        sim.run_refinement(here)
-        if rc.refine_method == 0:  # what the other method keeps by itself
-            sim.sim_fom(*here, rc.best_var)
-            rc.fit_log.pop(), rc.param_log.pop()
-            rc.pattern_fom = rc.fom_array[rc.best_t]
-            rc.refined_thickness = float(rc.thickness[rc.best_t])
+        sim.refine_together(here)
         stage.labels, stage.keys = variable_names(basis, rc)
         stage.values = np.copy(rc.best_var)
         stage.sigma = np.copy(rc.refined_variable_sigma)
@@ -509,7 +519,7 @@ def full_refit(here, start):
     rc.thickness = np.array([rc.refined_thickness + 30.0])
     rc.n_thickness = 1
     sim.start_refinement(here)
-    sim.run_refinement(here)
+    sim.refine_together(here)
     return rc.best_var, rc.refined_thickness, rc.best_fit, rc.pattern_fom
 
 
@@ -630,9 +640,6 @@ def run_checks(here):
                          f"they are {list(CHECKS)}")
     rc.check_results = []
     if not rc.checks:
-        return []
-    if rc.refine_method != 1:
-        warn(rc, "The checks need refine_method 1")
         return []
     reference = np.copy(rc.pattern_fom)
     for kind in rc.checks:

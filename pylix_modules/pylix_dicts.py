@@ -10,6 +10,8 @@ import numpy as np
 
 # magnitude of small changes for difference (signature) images
 delta = {
+    10: 0.05,  # structure factor amplitude, volts
+    11: 2.0,  # structure factor phase, degrees
     20: 0.0005,  # atom coordinate
     21: 0.05,  # occupancy
     22: 0.1,  # isotropic atomic displacement parameters (ADPs) Biso

@@ -118,6 +118,39 @@ chemically possible (vacancies instead of a dopant, an atom on another site, ano
 put it in a second `felix.cif` and refine it in the same way. When both have the same figure of
 merit, the data can't tell which is right, and another zone axis or another method is needed.
 
+### 7. Structure factors: mode `A`
+
+This refines the amplitudes (volts) and phases (degrees) of the structure factors themselves, so
+it needs no model of the bonding. It comes last: coordinates, displacement parameters and thickness
+have to be right first, since errors in them end up in the structure factors.
+
+```python
+refine_mode   = 'AH'      # don't refine the atoms at the same time
+refine_stages = []
+no_of_ugs     = 12        # those with the smallest |g|, or give a list, ug_list
+image_binning = 2
+```
+
+Use the refined `.cif`, thickness and convergence angle as the start. Felix finds the equivalent
+reflections, with their phases, from the space group. Phases that symmetry fixes at 0 or 180° are not
+refined, and in a polar crystal one phase is kept to fix the origin.
+
+* Only reflections at right angles to the beam are measured well, so **one zone axis gives the
+  projection of the potential along the beam**, not a map in three dimensions. The `.xplor` files are
+  in three dimensions, but whatever was not refined is that of the model.
+* Compare with *neutral atoms* to see the bonding, and with the *model* to see what kappa refinement
+  missed. Look at the map divided by its uncertainty before believing a feature.
+* Repeat it with a second specimen or data set. Agreement between the two is the best test.
+* All errors of the model (absorption, displacement parameters) go into the structure factors. The
+  uncertainties do not include them.
+
+### 8. Unit cell and voltage: modes `F`, `G` and `I`
+
+These are not independent of the other variables. The cell, the convergence angle and the voltage
+all change the scale of the pattern, so refine only one of F, H and I unless you have a reason, and
+look at the correlations. The result can't be better than the calibration of the data: if the
+patterns were made with a fixed axial ratio or angle, that is what will be found.
+
 ## An example of `felix.inp`
 
 This is for an oxide with a dopant (atom 3) that shares the site of atom 0, with charge transfer
@@ -152,14 +185,12 @@ distortion_sigma        = 1.0
 common_scale            = 1
 weighting_flag          = 1
 
-refine_method           = 1
 refine_mode             = 'BDH'
 refine_stages           = ['BDH', 'BDHJ', 'BDHJK', 'BCDHJK']    #*
 atomic_sites            = []
 occupancy_sites         = [0, 3]                                #*
 charge_sites            = [2, 1]                                #*
-refinement_scale        = -1.0
-precision               = -0.00005
+precision               = 0.00005
 
 indexing_test           = 1
 checks                  = ['patterns', 'model', 'beams', 'start', 'recover', 'profile']
