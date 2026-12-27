@@ -208,6 +208,7 @@ def read_inputs(path):
     rc.incident_beam_direction = np.array(rc.incident_beam_direction, float)
     rc.normal = np.array(rc.normal, float)
     rc.x_direction = np.array(rc.x_direction, float)
+    rc.thickness_gradient = np.array(rc.thickness_gradient, float)
     # crystallography exp(2*pi*i*g.r) to physics convention exp(i*g.r)
     rc.g_limit = rc.g_limit * 2 * np.pi
 

@@ -37,6 +37,7 @@ def set_up_variables(xtal, basis, rc):
         33,34,35 G = unit cell angles
         40 H = convergence angle
         41 I = accelerating voltage, kV
+        42, 43 T = thickness gradient, up and right
         50 K = Kappa
         51 J = valence electrons
     rc.refined_variable_scale   initial step
@@ -49,7 +50,8 @@ def set_up_variables(xtal, basis, rc):
              'E': "Anisotropic atomic displacement parameters",
              'J': "valence electron population", 'K': "Kappa",
              'F': "Lattice Parameters", 'G': "Lattice Angles",
-             'H': "Convergence Angle", 'I': "Accelerating Voltage"}
+             'H': "Convergence Angle", 'I': "Accelerating Voltage",
+             'T': "Thickness gradient"}
     mode = rc.refine_mode
     unknown = set(mode) - set(modes) - set('OX')
     if unknown:
@@ -116,11 +118,17 @@ def set_up_variables(xtal, basis, rc):
             if len(moves) == 0:
                 print(f"  Atom {i}, {basis.atom_label[i]}, has no free coordinates")
             for v in moves:
-                add(basis.atom_position[i] @ v, 20, i, v)
+                if rc.fix_along_beam and along_beam(xtal, v):
+                    print(f"  Atom {i}, {basis.atom_label[i]}: not refining the "
+                          "coordinate along the beam")
+                else:
+                    add(basis.atom_position[i] @ v, 20, i, v)
         # in polar space groups moving all atoms together changes nothing, so
         # one of them has to stay where it is
         if set(basis.mult_occ[sites]) == set(basis.mult_occ):
             for axis in px.row_reduce(xtal.symmetry_matrix.mean(axis=0).T)[0]:
+                if rc.fix_along_beam and along_beam(xtal, axis):
+                    continue  # nothing moves that way
                 axis = axis / np.linalg.norm(axis)
                 overlap = [abs(v[3] @ axis) if v[1] == 20 else 0
                            for v in variables]
@@ -135,8 +143,10 @@ def set_up_variables(xtal, basis, rc):
         for i in (one_for_each_site("B_iso") if rc.same_b else sites):
             add(basis.B_iso[i], 22, i)
     if 'E' in mode:
-        for i in sites:
+        for i in (one_for_each_site("U_ij") if rc.same_b else sites):
             for k, matrix in px.allowed_u(xtal, basis.atom_position[i]):
+                if rc.fix_along_beam and not vibrates_in_plane(xtal, matrix):
+                    continue
                 a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[k]
                 add(basis.u_aniso[i, a, b], 23 + k, i, matrix)
     if 'F' in mode:
@@ -152,6 +162,9 @@ def set_up_variables(xtal, basis, rc):
         add(rc.convergence_angle, 40)
     if 'I' in mode:
         add(rc.accelerating_voltage_kv, 41)
+    if 'T' in mode:
+        add(rc.thickness_gradient[0], 42)
+        add(rc.thickness_gradient[1], 43)
     rc.neutral_atom = None
     charged = sites if rc.charge_sites is None \
         else [int(i) for i in np.ravel(rc.charge_sites)]
@@ -189,6 +202,24 @@ def set_up_variables(xtal, basis, rc):
     if rc.write_flag > 0 or not rc.pdf_report:
         for i in range(rc.n_variables):
             sim.print_current_var(xtal, basis, rc, i)
+
+
+def along_beam(xtal, v):
+    """True if the direction v (fractional coordinates) is that of the beam"""
+    v = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m)) @ v
+    return np.linalg.norm(v[:2]) < 0.01 * np.linalg.norm(v)
+
+
+def vibrates_in_plane(xtal, matrix):
+    """
+    False if this component of U_ij only changes the vibration along the beam
+    """
+    # U_ij refers to the axes a* a etc., so that h U h.T is (2 pi g.u)^2 / 2
+    stars = np.column_stack((xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m))
+    direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
+    a = direct * np.linalg.norm(stars, axis=0)
+    u = a @ matrix @ a.T
+    return np.abs(u[:2, :2]).max() > 1e-6 * np.abs(u).max()
 
 
 def warn(rc, text):
@@ -339,7 +370,8 @@ def variable_names(basis, rc):
         typ, atom = int(rc.refined_variable_type[i]), rc.atom_refine_flag[i]
         name = {20: "", 21: "occupancy", 22: "B", 30: "a", 31: "b", 32: "c",
                 33: "alpha", 34: "beta", 35: "gamma", 40: "convergence angle",
-                41: "voltage", 50: "kappa", 51: "valence"}.get(typ)
+                41: "voltage", 42: "thickness, to the top",
+                43: "thickness, to the right", 50: "kappa", 51: "valence"}.get(typ)
         if typ == 20:
             v = rc.atom_refine_vec[i]
             axis = np.flatnonzero(np.abs(v) > 1e-6)
@@ -416,19 +448,26 @@ def run_stages(here):
         results.append(stage)
     if len(modes) > 1:
         rc.scatter_factor_method = method
-    limits(rc, basis)
+    limits(rc, basis, xtal)
     return results
 
 
-def limits(rc, basis):
+def limits(rc, basis, xtal):
     """warnings about the values of the variables after the last stage"""
     names, _ = variable_names(basis, rc)
     typical = {22: (0.05, 3.0), 50: (0.8, 1.2)}
+    direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
     for i, name in enumerate(names):
         value, typ = rc.best_var[i], rc.refined_variable_type[i]
         low, high = typical.get(typ, (-np.inf, np.inf))
         if not low <= value <= high:
             warn(rc, f"{name} = {value:.3g} is not a likely value")
+        if typ == 20:
+            size = np.linalg.norm(direct @ rc.atom_refine_vec[i])
+            if rc.refined_variable_sigma[i] * size > 0.1:
+                warn(rc, f"{name} has no effect on these patterns (uncertainty "
+                     f"{rc.refined_variable_sigma[i]*size:.1f} Å), its value means "
+                     "nothing. Keep it fixed, see fix_along_beam")
         if any(sim.variable_check(value + d, typ)[0] == value
                for d in (-1e-4, 1e-4)):
             warn(rc, f"{name} = {value:.3g} is at the end of its range")

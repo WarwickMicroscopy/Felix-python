@@ -29,6 +29,8 @@ delta = {
     35: 0.002,  # lattice angle, radians
     40: 0.05,  # convergence angle
     41: 1.0,  # accelerating voltage, kV
+    42: 10.0,  # thickness gradient, up
+    43: 10.0,  # and right
     50: 0.02,  # kappa
     51: 0.05,  # valence electrons
 }

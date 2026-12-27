@@ -51,8 +51,24 @@ the crystal. For example the positions of the discs are the same for +*c* and �
 crystal. `indexing_test` compares them and uses the better one. If the starting structure is too
 poor to decide, there is a warning.
 
+Check now that there are enough beams, before comparing any structures. Put `'beams'` in `checks`, or
+simulate once with twice as many. **A short zone axis such as ⟨001⟩ of a perovskite needs many more
+beams than a long one**: 100–140 in each part of the pattern, `accurate_beams` of about 200 and
+`min_reflection_pool` of 700. With too few beams the wrong structure can win.
+
 With good data and a good structure the figure of merit is 1–5 %. If it is over 20 %, stop and find
 out why before refining anything else: wrong zone axis, thickness range, voltage or structure.
+
+### 2a. Is the thickness the same everywhere?
+
+The beam can move over the specimen while the patterns are collected, or the specimen can drift. Then
+one side of every pattern is thicker than the other. Signs of this are a poor match of patterns that
+looks like fringes in the wrong places, and symmetry that is good in the centre of 000 and bad at its
+edges. Mode **`T`** refines the increase of the thickness from the centre to the top and to the right
+edge, two variables, e.g. `refine_stages = ['BDHT']`. Use it when it is a significant improvement.
+
+**Use the patterns that were not averaged** (`*_unaveraged_uncropped.tif`) in this case. Averaging
+equivalent patterns mixes different thicknesses, and can't be undone.
 
 ### 3. Structure with neutral atoms: `BDH`
 
@@ -117,6 +133,25 @@ A good fit and a small uncertainty do not show that the model is right. If anoth
 chemically possible (vacancies instead of a dopant, an atom on another site, another space group),
 put it in a second `felix.cif` and refine it in the same way. When both have the same figure of
 merit, the data can't tell which is right, and another zone axis or another method is needed.
+
+**When the space group is not known**, for example a perovskite with tilted octahedra:
+
+* Make a `.cif` for each possible structure, in *every orientation* that gives the same pattern of
+  spots (all domains). Use the same number of beams and the same stages for all of them.
+* Don't start with the atoms exactly on a more symmetrical position. The first derivative is zero
+  there, so they never move. Start with a small displacement (a tilt of 4–5°).
+* One zone axis shows the structure **projected along the beam**. Coordinates along the beam have no
+  effect, unless upper-layer reflections are in the pattern. Set `fix_along_beam = 1`, or they drift.
+  Felix gives a warning if a coordinate has no effect.
+* In projection a rotation of the octahedra about the beam that is reversed in alternate layers is the
+  same as any other sequence with equal amounts of both, and also as a crystal with many stacking
+  faults. **The matrix reflections can't tell them apart.** Look for superlattice reflections, also in
+  selected area patterns with long exposures.
+* Check the indices of a diffraction pattern with the *calibration* of the image, not only from its
+  geometry. In a square net a mistake of 45° and √2 is easy to make.
+* To see if two areas are domains of one phase, refine each with the structure found for the other one
+  (only thickness, scale and distortion). Compare the increase of the figure of merit with that for a
+  structure that is known to be wrong.
 
 ### 7. Structure factors: mode `A`
 
@@ -216,6 +251,10 @@ Felix does this by itself with `refine_stages`. To do it by hand, change these l
 | final simulation | – | 4 | refined | stage 4, `image_binning = 1` |
 
 ## Limits
+
+* The figure of merit can't be lower than the noise allows. Weak patterns can have a figure of merit of
+  5–30 % with a perfect model, so compare strong patterns with strong patterns.
+* The crystal is perfect. Stacking faults and domains that overlap along the beam are not included.
 
 * The handedness of a chiral crystal can't be found in this way, unless the handedness of the camera
   image is known.
