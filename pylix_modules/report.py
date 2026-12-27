@@ -338,13 +338,15 @@ def patterns_page(page, here):
 
 
 def matrix_picture(ax, values, columns, rows, limit, text):
-    """a table coloured by value, with numbers"""
+    """a table coloured by value, with numbers if there is space"""
     ax.imshow(values, cmap=diverging, vmin=-limit, vmax=limit, aspect='auto')
     ax.grid(False)
     ax.set_xticks(range(len(columns)), columns, rotation=90)
     ax.set_yticks(range(len(rows)), rows)
     ax.tick_params(labelsize=7, colors=INK, length=0)
     for (i, j), x in np.ndenumerate(values):
+        if len(columns) > 25:
+            break
         ax.text(j, i, text.format(x), ha='center', va='center', size=6.5,
                 color='white' if abs(x) > 0.65 * limit else INK)
     for side in ax.spines.values():

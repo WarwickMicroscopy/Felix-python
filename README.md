@@ -445,7 +445,7 @@ Makes the .pdf. Each page has its own function.
 | `stages_page` | What each stage achieved, and the values after each |
 | `pattern_scales` | Scale of each pattern, experiment/simulation, relative to the mean |
 | `patterns_page` | Figure of merit and scale of each pattern, on the reciprocal lattice |
-| `matrix_picture` | A table coloured by value, with numbers |
+| `matrix_picture` | A table coloured by value, with numbers if there is space |
 | `correlation_page` | Correlations between the variables |
 | `checks_page` | Results of the checks |
 | `compare_pages` | Experiment, simulation and difference of all patterns |
