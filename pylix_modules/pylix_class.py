@@ -36,14 +36,14 @@ Bloch  (bloch)
     Everything derived from the beam-pool construction and the pixel-by-pixel
     deviation-parameter calculation: g-vectors, the Ug matrix, deviation
     parameters, wave vectors, and the hkl_indices array (integer Miller
-    indices for each beam in the pool, shape (n_hkl, 3)), which is needed
-    by build_atom_ug_grad to form the h_diff differences.
+    indices for each beam in the pool, shape (n_hkl, 3)),
+    used for the differences g-h in the Ug matrix.
 
 RunControl  (rc)
     All parameters read from felix.inp, refinement state, and the
     atom_refine_vec array (shape (n_variables, 3)) that records the allowed
     fractional-coordinate movement direction for each coordinate refinement
-    variable — set by atom_move / preferred_basis in pylix.py.
+    variable — from px.allowed_moves.
 
 CBED  (cbed)
     Simulation outputs and their comparison with experiment:
@@ -52,7 +52,6 @@ CBED  (cbed)
         lacbed_diff  [n_thickness, imgX, imgY, n_out]   — sim − expt
         lacbed_sig   [n_variables, imgX, imgY, n_out]   — sensitivity images dI/dp
         lacbed_mask  [n_variables, imgX, imgY, n_out]   — thresholded sensitivity
-        lacbed_grad  [n_grad_vars, n_thickness, imgX, imgY, n_out]
                                                         — analytical gradient dI/dp
                      n_grad_vars = number of coordinate refinement variables
                      (indexed by position in grad_var_indices, not by var_idx)
@@ -77,8 +76,8 @@ class RunControl:
 
     atom_refine_vec  : ndarray (n_variables, 3) float
         Fractional-coordinate direction in which basis atom
-        atom_refine_flag[i] is allowed to move.  Set by atom_move /
-        preferred_basis in pylix.py.  Used by build_atom_ug_grad as v.
+        atom_refine_flag[i] is allowed to move, from px.allowed_moves.
+        For anisotropic displacements it is a (3, 3) matrix, see px.allowed_u.
 
     refined_variable_type : ndarray (n_variables,) int
         Variable type code.  Coordinate variables have type 20.
@@ -131,11 +130,22 @@ class RunControl:
     refine_mode = 'S'
     refine_method = None
     refinement_scale = None
-    weighting_flag = None
+    weighting_flag = 0
     precision = None
     correlation_type = None
     atomic_sites = None
     no_of_ugs = None
+    same_b = 1  # atoms on a shared site have the same B_iso, 0 = separate
+    common_scale = 0  # 1 = one intensity scale for all patterns
+    neutral = 1  # the last of charge_sites balances the charge (refine mode J)
+    charge_sites = None  # atoms for modes J and K, None = atomic_sites
+    occupancy_sites = None  # atoms for mode C, None = atomic_sites
+    output_folder = ''  # for results; '' is the folder with felix.inp
+    # these have default values, so felix.inp does not need them
+    image_binning = 1  # n x n pixels are averaged during refinement
+    accurate_beams = 0  # refine_method 1, see simulate.refine_together
+    max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
+    distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 
     def update_from_dict(self, data):
         for key, value in data.items():
@@ -151,22 +161,24 @@ class RunControl:
     refined_variable: NDArray[np.floating] | None = None
     refined_variable_type: NDArray[np.integer] | None = None
     refined_variable_sigma: NDArray[np.floating] | None = None
+    specific: NDArray[np.floating] | None = None  # see specific_changes
+    covariance: NDArray[np.floating] | None = None  # only refine_method 1
     refined_variable_scale: NDArray[np.floating] | None = None
     refined_variable_fom: NDArray[np.floating] | None = None
     lacbed_fit_sigma: NDArray[np.floating] | None = None
+    fom_array: NDArray[np.floating] | None = None  # [n_thickness, n_out]
+    best_t: int = 0  # index of the best thickness
+    refined_thickness: float = 0.0
+    neutral_atom: int | None = None  # balances the charge of the others
+    best_distortion: NDArray[np.floating] | None = None
     atom_refine_flag: NDArray[np.integer] | None = None
     atom_refine_vec: NDArray[np.floating] | None = None
-    atom_coord_vec: NDArray[np.floating] | None = None
-    moves: NDArray[np.floating] | None = None
     n_variables: int = 0
-    n_correlations: int = 0
     best_fit: float = 0.0
     last_fit: float = 0.0
     best_var: NDArray[np.floating] | None = None
     fit_log: NDArray[np.floating] | None = None
     param_log: NDArray[np.floating] | None = None
-    df: float = 1.0
-    fom: float = 1.0
     iter_count: int = 0
     plot: int = 0
     path = None
@@ -186,19 +198,16 @@ class Bloch:
     hkl_indices      : ndarray (n_hkl, 3) int
         Integer Miller indices for every beam in the pool, in the same order
         as the rows/columns of ug_matrix, s_g, etc.
-        Used by build_atom_ug_grad to compute h_diff[m,n] = hkl[m] − hkl[n].
 
     hkl_output       : ndarray (n_out,) int
         Indices into hkl_indices for the requested output beams.
 
     g_pool           : ndarray (n_hkl, 3)  — g-vectors (1/Å, microscope frame)
     g_pool_mag       : ndarray (n_hkl,)    — |g| (1/Å)
-    g_matrix         : ndarray (n_hkl, n_hkl, 3)  — g_m − g_n vectors
     g_dot_norm       : ndarray (n_hkl,)    — g · n̂ (surface normal component)
 
     ug_matrix        : ndarray (n_hkl, n_hkl) complex  — optical potential
     s_g              : ndarray (imgX, imgY, n_hkl)     — deviation parameters
-    k_dot_n          : ndarray (imgX, imgY)             — k · n̂ per pixel
     tilted_k         : ndarray (imgX, imgY, 3)          — k-vector per pixel
 
     big_k_mag        : float  — |K| in crystal (Å⁻¹)
@@ -211,24 +220,15 @@ class Bloch:
     big_k: NDArray[np.floating] | None = None
     big_k_mag: float = 0.0
     tilted_k: NDArray[np.floating] | None = None
-    k_dot_n: NDArray[np.floating] | None = None
-    k_dot_n_pix: NDArray[np.floating] | None = None
     n_hkl: int = 0
     n_out: int = 0
     hkl_indices: NDArray[np.integer] | None = None
     hkl_output: NDArray[np.integer] | None = None
     g_pool: NDArray[np.floating] | None = None
     g_pool_mag: NDArray[np.floating] | None = None
-    g_matrix: NDArray[np.floating] | None = None
-    uniq_gmag: NDArray[np.floating] | None = None
     ug_matrix: NDArray[np.floating] | None = None
     g_dot_norm: NDArray[np.floating] | None = None
     s_g: NDArray[np.floating] | None = None
-    s_g_pix: NDArray[np.floating] | None = None
-    wave_function: NDArray[np.complex128] | None = None
-    strong_beam: NDArray[np.integer] | None = None
-    gamma: NDArray[np.complex128] | None = None
-    eigenvecs: NDArray[np.complex128] | None = None
     n_beams: int = 0
     strong_beam_indices: NDArray[np.integer] | None = None
 
@@ -245,17 +245,16 @@ class Cbed:
     lacbed_sim   : (n_thickness, imgX, imgY, n_out)      simulated intensities
     lacbed_expt  : (imgX, imgY, n_out)                   experimental patterns
     lacbed_expt_raw : (imgX, imgY, n_out)                unmodified experiment
-    lacbed_diff  : (n_thickness, imgX, imgY, n_out)      sim − expt (normalised)
-    lacbed_ref   : (imgX, imgY, n_out)                   reference simulation
+    lacbed_fit   : (imgX, imgY, n_out)     best simulation as compared: blurred
+                   and moved to match the experiment
+    lacbed_diff  : (imgX, imgY, n_out)     expt − sim (normalised)
     lacbed_sig   : (n_variables, imgX, imgY, n_out)      sensitivity dI/dp
-    lacbed_mask  : (n_variables, imgX, imgY, n_out)      thresholded sensitivity
 
-    lacbed_grad  : (n_grad_vars, n_thickness, imgX, imgY, n_out)
-        Analytical gradient dI/dp for each coordinate refinement variable,
-        already projected onto the allowed movement direction v.
-        n_grad_vars = len(grad_var_indices) as built in simulate().
-        The mapping from axis-0 index to var_idx is given by
-        grad_var_indices (stored in simulate's shared_data).
+    valid        : (imgX, imgY, n_out) bool   pixels that are compared
+    weight       : (n_out,)   contribution of each pattern, the sum is 1
+    distortion   : coefficients of the smooth distortion for all patterns:
+                   rows, columns, then (rows, columns) proportional to g
+    terms        : (n_terms, imgX, imgY)   orthogonal polynomials for these
 
     lacbed_mask_i, lacbed_mask_j : used in correlation analysis (mode X).
     correlation_matrix           : (n_correlations, n_out).
@@ -264,19 +263,19 @@ class Cbed:
     lacbed_sim: NDArray[np.floating] | None = None  # simulation
     lacbed_expt_raw: NDArray[np.floating] | None = None  # experiment
     lacbed_expt: NDArray[np.floating] | None = None  # experiment, processed
-    # lacbed_grad gives gradient images for atomic coordinates
-    # shape [n_grad_vars, n_thickness, imgX, imgY, n_out]
-    lacbed_grad: NDArray[np.floating] | None = None
+    lacbed_fit: NDArray[np.floating] | None = None  # simulation, as compared
     lacbed_diff: NDArray[np.floating] | None = None  # difference sim:expt
-    lacbed_ref: NDArray[np.floating] | None = None  # reference used for sig
-    lacbed_sig: NDArray[np.floating] | None = None  # signature 
-    lacbed_mask: NDArray[np.floating] | None = None  # masks
+    lacbed_sig: NDArray[np.floating] | None = None  # signature
     lacbed_mask_i: NDArray[np.floating] | None = None  # masks for i
     lacbed_mask_j: NDArray[np.floating] | None = None  # masks for j
     correlation_matrix: NDArray[np.floating] | None = None  # correlations 
-    # figures of merit, one per image
-    diff_max: NDArray[np.floating] | None = None  # max difference ()
-    diff_mean: NDArray[np.floating] | None = None
+    # comparison
+    valid: NDArray[np.bool_] | None = None
+    weight: NDArray[np.floating] | None = None
+    distortion: NDArray[np.floating] | None = None
+    terms: NDArray[np.floating] | None = None
+    g_xy: NDArray[np.floating] | None = None  # g/rms(g) for each pattern
+    use_g_shift: bool = True
 
 
 # ----------------------------------------------------------------------------
@@ -331,6 +330,11 @@ class Cif:
     space_group_symop_operation_xyz = None
     symmetry_equiv_pos_as_xyz = None
     symmetry_space_group_name_h_m = None
+    symmetry_int_tables_number = None
+    space_group_name_h_m_full = None
+    space_group_name_hall = None
+    symmetry_space_group_name_hall = None
+    atom_site_site_symmetry_multiplicity = None
 
     def update_from_dict(self, data):
         for key, value in data.items():
@@ -359,7 +363,7 @@ class Crystal:
     symmetry_matrix : ndarray, shape (n_symops, 3, 3)
         Rotation part of each symmetry operation (fractional coordinates).
         symmetry_matrix[i] is the 3×3 matrix R_i for operation i.
-        Used by build_atom_ug_grad to rotate the movement vector v:
+        A movement v of the basis atom is, for the other atoms:
             R_i @ v  →  effective displacement direction for cell atom k.
 
     symmetry_vector : ndarray, shape (n_symops, 3)
@@ -373,9 +377,13 @@ class Crystal:
                                    microscope frame
     """
     space_group: str = ""
+    space_group_symbol: str = ""  # as written in felix.cif
     chemical_formula: str = ""
     lattice_type: str = ""
     space_group_number: int = 0
+    # groups of axes with the same length or angle, see px.cell_constraints
+    same_lengths: list | None = None
+    same_angles: list | None = None
     symmetry_matrix: NDArray[np.integer] | None = None
     symmetry_vector: NDArray[np.floating] | None = None
     cell_a: float = 0.0
@@ -394,7 +402,7 @@ class Crystal:
     norm_dir_m: NDArray[np.floating] | None = None
     t_mat_o2m: NDArray[np.floating] | None = None
     t_mat_c2o: NDArray[np.floating] | None = None
-    t_mat_cr2mr: NDArray[np.floating] | None = None
+    t_mat_cr2or: NDArray[np.floating] | None = None
     # kappa model
     n_points: int = 12000
     r_max: float = 12.0  # max radius to calculate electron density, Angstroms
@@ -416,7 +424,8 @@ class Basis:
     atom_position    : ndarray (n_atoms, 3)  fractional coords in CIF frame
     wyckoff          : list of str
     occupancy        : ndarray (n_atoms,)
-    mult_occ         : ndarray (n_atoms,)  multiplicity for shared-site bookkeeping
+    mult_occ         : ndarray (n_atoms,)  the same number for atoms that share
+                       a site (the index of the first one)
     u_aniso          : ndarray (n_atoms, 3, 3)  ADPs in CIF frame
     kappa            : ndarray (n_atoms,)
     pv               : ndarray (n_atoms,)
@@ -429,9 +438,13 @@ class Basis:
     oxno: NDArray[np.integer] | None = None
     atomic_number: NDArray[np.integer] | None = None
     wyckoff: list | None = None
+    type_symbol: list | None = None  # as written in felix.cif
     atom_position: NDArray[np.floating] | None = None
     occupancy: NDArray[np.floating] | None = None
     mult_occ: NDArray[np.integer] | None = None
+    site_occupancy: NDArray[np.floating] | None = None  # total for the site
+    site_share: NDArray[np.floating] | None = None  # initial occupancy
+    multiplicity: NDArray[np.integer] | None = None
     u_aniso: NDArray[np.floating] | None = None
     u_iso: NDArray[np.floating] | None = None
     B_iso: NDArray[np.floating] | None = None
@@ -459,14 +472,14 @@ class Cell:
 
     basis_atom_index : ndarray (n_atoms,) int
         basis_atom_index[k] = index of the basis atom (0…basis.n_atoms−1)
-        that generated cell atom k.  Used in build_atom_ug_grad to select
+        that generated cell atom k.  Used to select
         which cell atoms contribute to the gradient of a given refinement
         variable.
 
     symop_index : ndarray (n_atoms,) int
         symop_index[k] = index of the symmetry operation (row of
         xtal.symmetry_matrix) that generated cell atom k.  Used in
-        build_atom_ug_grad to look up the rotation matrix R_k.
+        to look up the rotation matrix R_k.
 
     All other attributes
     --------------------

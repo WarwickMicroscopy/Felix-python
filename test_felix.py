@@ -1,0 +1,506 @@
+# -*- coding: utf-8 -*-
+"""
+Tests for Felix, about one minute:   python -m pytest test_felix.py
+
+They use a made-up crystal and simulated 'experimental' data, so no input
+files are needed.
+"""
+import os
+import re
+import numpy as np
+import pytest
+from scipy.linalg import eig, solve
+
+import felixrefine as felix
+from pylix_modules import pylix as px
+from pylix_modules import pylix_class as pc
+from pylix_modules import pylix_dicts as fu
+from pylix_modules import simulate as sim
+
+CIF = """data_test
+_chemical_formula_sum 'O3 Sr Ti'
+_cell_length_a 3.95
+_cell_length_b 3.95
+_cell_length_c 4.05
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'P 4 m m'
+_space_group_IT_number 99
+loop_
+_space_group_symop_id
+_space_group_symop_operation_xyz
+1 '-x, y, z'
+2 'x, -y, z'
+3 '-y, -x, z'
+4 'y, x, z'
+5 'y, -x, z'
+6 '-y, x, z'
+7 '-x, -y, z'
+8 'x, y, z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_symmetry_multiplicity
+_atom_site_Wyckoff_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_B_iso_or_equiv
+Sr1 Sr2+ 1 a 0 0 0 0.7 0.6
+Ca1 CA2+ 1 a 0 0 0 0.3 0.6
+Ti1 Ti4+ 1 b 0.5 0.5 0.52 1 0.4
+O1 O2- 1 b 0.5 0.5 0.03 1 0.8
+O2 O2- 2 c 0.5 0 0.55 1 0.8
+"""
+INP = """
+write_flag = 0
+scatter_factor_method = 0
+absorption_method = 2
+min_reflection_pool = 150
+min_strong_beams = 70
+g_limit = 0.0
+incident_beam_direction = [1, 0, 0]
+x_direction = [0, 0, 1]
+normal = [1, 0, 0]
+initial_thickness = 500.0
+final_thickness = 0.0
+delta_thickness = 20.0
+debye_waller_constant = 0.0
+absorption_per = 10.0
+convergence_angle = 0.6
+accelerating_voltage_kv = 200.0
+image_radius = 18
+plot = 0
+image_processing = 0
+blur_radius = 0.0
+debug = 0
+refine_mode = 'S'
+refine_method = 1
+refinement_scale = -1.0
+correlation_type = 4
+atomic_sites = [0]
+precision = 0.0005
+"""
+HKL = "[0, 0, 1]\n[0, 0, -1]\n[0, 0, 2]\n[0, 1, 0]\n[0, 1, 1]\n[0, 2, 0]\n"
+
+
+@pytest.fixture
+def make(tmp_path):
+    """returns a function that prepares a calculation"""
+    def f(**changes):
+        (tmp_path / "felix.cif").write_text(CIF)
+        (tmp_path / "felix.hkl").write_text(HKL)
+        (tmp_path / "felix.inp").write_text(INP + "".join(
+            f"{key} = {value!r}\n" for key, value in changes.items()))
+        return felix.read_inputs(str(tmp_path))
+    return f
+
+
+def test_tables():
+    """atomic numbers and space group numbers are complete"""
+    assert list(fu.atomic_number_map.values()) == list(range(1, 104))
+    assert fu.atomic_number_map['Ca'] == 20 and fu.atomic_number_map['Sn'] == 50
+    assert set(fu.space_groups.values()) == set(range(1, 231))
+
+
+def test_scattering_factors():
+    """the parameterisations agree with each other"""
+    g = 2 * np.pi * np.array([0.2, 0.5, 1.0, 2.0])
+    for z in range(3, 99):
+        kirkland = px.f_kirkland(z, g).ravel()
+        assert np.allclose(px.f_lobato(z, g).ravel(), kirkland, rtol=0.12), z
+    xtal, rc = pc.Crystal(), pc.RunControl()
+    rc.plot = 0
+    for method in (4, 5):
+        rc.scatter_factor_method = method
+        for z in (8, 14, 22):
+            orbitals = px.orb(z)
+            basis = pc.Basis(atomic_number=[z], kappa=np.ones(1),
+                             pv=np.array([orbitals["pv"]]), atom_label=["x"])
+            f = px.f_kappa(xtal, basis, rc, g, 0)
+            assert np.allclose(f, px.f_kirkland(z, g).ravel(), rtol=0.04), z
+
+
+def test_absorption():
+    """f' for Sr, compared with the integral of Bird & King at 200 kV"""
+    s = np.array([0, .125, .25, .5])
+    f = px.f_thomas(4 * np.pi * s, 0.5, 38, 2.0845e8)
+    assert np.allclose(f, [0.2155, 0.2113, 0.2010, 0.1725], rtol=0.03)
+
+
+def test_symop_convert():
+    matrix, vector = px.symop_convert(["-y+1/2, x-y, z+0.25", "1/3+x, y, -Z"])
+    assert np.allclose(matrix[0], [[0, -1, 0], [1, -1, 0], [0, 0, 1]])
+    assert np.allclose(vector, [[0.5, 0, 0.25], [1/3, 0, 0]])
+    assert np.allclose(matrix[1], np.diag([1, 1, -1]))
+
+
+def crystal(a, b, c, alpha=90, beta=90, gamma=90):
+    xtal = pc.Crystal()
+    xtal.cell_a, xtal.cell_b, xtal.cell_c = a, b, c
+    xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma = np.radians(
+        [alpha, beta, gamma])
+    return xtal
+
+
+def symmetry(xtal, name, symops=None, atoms=((0.1, 0.2, 0.3),), mult=None,
+             number=None):
+    px.find_symmetry(xtal, [name] if name else [], number, None, symops,
+                     np.array(atoms), mult)
+    return px.cell_constraints(xtal)
+
+
+def test_all_space_groups():
+    """number of operations of all 230 space groups"""
+    order = {1: 1, 2: 2, 3: 2, 9: 4, 10: 4, 12: 8, 16: 4, 22: 16, 47: 8,
+             62: 8, 69: 32, 75: 4, 99: 8, 123: 16, 141: 32, 146: 9, 166: 36,
+             194: 24, 198: 12, 205: 24, 216: 96, 221: 48, 227: 192, 230: 96}
+    assert len(fu.hall_symbols) == 230
+    for number, symbol in enumerate(fu.hall_symbols, 1):
+        groups = [px.hall_operations(s) for s in symbol.split("|")]
+        if number in order:
+            assert len(groups[0]) == order[number], number
+
+
+@pytest.mark.parametrize("name, number", [
+    ("P n m a", 62), ("P b n m", 62), ("Pcmn", 62), ("Pcnm", 53),
+    ("P 21/n 21/m 21/a", 62), ("C m c e", 64), ("Cmca", 64), ("B b c m", 64),
+    ("P 2(1)/c", 14), ("P 1 1 21/b", 14), ("I 2/a", 15), ("F d -3 m Z", 227),
+    ("Fm3m", 225), ("H 3 2", 155), ("R -3 c :R", 167), ("F 4/m m m", 139),
+    ("P 3 1 2", 149), ("P 31 2 1", 152), ("P n -3 m (origin choice 2)", 224)])
+def test_names(name, number):
+    found, _ = px.tidy_symbol(name)
+    assert {x[0] for x in px.space_group_settings()[found]} == {number}
+
+
+def test_settings():
+    """operations from a name, and lattice parameters that can change"""
+    # the mirror plane is perpendicular to b in Pnma and to c in Pbnm
+    xtal = crystal(5.4, 5.5, 7.6)
+    assert symmetry(xtal, "P b n m") == ([[0], [1], [2]], [])
+    assert len(px.allowed_moves(xtal, [0.1, 0.2, 0.25])) == 2
+    assert px.allowed_moves(xtal, [0.1, 0.2, 0.25])[:, 2].tolist() == [0, 0]
+    # monoclinic, unique axis from the cell
+    assert symmetry(crystal(5, 6, 7, beta=100), "P21/n") == (
+        [[0], [1], [2]], [[1]])
+    assert symmetry(crystal(5, 6, 7, gamma=100), "P 1 1 21/n") == (
+        [[0], [1], [2]], [[2]])
+    assert symmetry(crystal(5, 5, 14, gamma=120), "R 3 c") == ([[0, 1], [2]], [])
+    assert symmetry(crystal(5, 5, 5, 60, 60, 60), "R 3 c") == (
+        [[0, 1, 2]], [[0, 1, 2]])
+    assert symmetry(crystal(5, 5, 5), "F d -3 m:2")[0] == [[0, 1, 2]]
+    # which origin: diamond has 8 atoms at 0,0,0 for origin 1
+    xtal = crystal(5.6, 5.6, 5.6)
+    symmetry(xtal, "F d -3 m", atoms=[(0, 0, 0)], mult=[8])
+    assert px.site_multiplicity(xtal.symmetry_matrix, xtal.symmetry_vector,
+                                np.zeros(3)) == 8
+    with pytest.raises(ValueError, match="two origins"):
+        symmetry(crystal(5.6, 5.6, 5.6), "F d -3 m")
+    with pytest.raises(ValueError, match="does not fit"):
+        symmetry(crystal(5, 6, 7), "P 4 m m")
+
+
+def test_symmetry_operations(capsys):
+    """operations without a name, and an incomplete list"""
+    xtal = crystal(5.4, 7.6, 5.5)
+    pnma = ["x,y,z", "-x+1/2,-y,z+1/2", "-x,y+1/2,-z", "x+1/2,-y+1/2,-z+1/2",
+            "-x,-y,-z", "x+1/2,y,-z+1/2", "x,-y+1/2,z", "-x+1/2,y+1/2,z+1/2"]
+    symmetry(xtal, None, pnma)
+    assert (xtal.space_group, xtal.space_group_number) == ("Pnma", 62)
+    symmetry(xtal, "P n m a", pnma[:5])
+    assert len(xtal.symmetry_matrix) == 8
+    capsys.readouterr()
+    symmetry(xtal, "P b c a", pnma)
+    assert "unusual setting" in capsys.readouterr().out
+    text = [px.xyz_string(m, v) for m, v in zip(xtal.symmetry_matrix,
+                                                xtal.symmetry_vector)]
+    matrix, vector = px.symop_convert(text)
+    assert np.allclose(matrix, xtal.symmetry_matrix)
+    assert np.allclose(vector, xtal.symmetry_vector)
+
+
+def test_write_cif(make, tmp_path):
+    """the refined structure can be read again, with its Wyckoff symbols"""
+    first = make(refine_mode='BC', atomic_sites=[0, 1, 2])
+    xtal, basis, rc = first[0], first[1], first[6]
+    rc.refined_variable_sigma = np.array([.0004, .0012, .013, .02])
+    rc.covariance = np.diag(rc.refined_variable_sigma**2)
+    basis.u_aniso[4] = np.diag([0.01, 0.02, 0.03])
+    make()
+    px.write_cif(tmp_path / "felix.cif", xtal, basis, rc)
+    text = (tmp_path / "felix.cif").read_text()
+    assert "Ti1 Ti4+ 1 b 0.50000 0.50000 0.5200(12)" in text
+    assert "0.700(13)" in text and "0.300(13)" in text
+    again = felix.read_inputs(str(tmp_path))
+    assert np.allclose(again[1].atom_position, basis.atom_position)
+    assert np.allclose(again[1].u_aniso, basis.u_aniso, atol=1e-5)
+    assert list(again[1].wyckoff) == ['a', 'a', 'b', 'b', 'c']
+
+
+def test_wyckoff_letters(make, tmp_path):
+    """Wyckoff letters from the table, for different settings"""
+    xtal = crystal(5.4, 7.6, 5.5)
+    symmetry(xtal, "P n m a")
+    atoms = [(.02, .25, .99), (0, 0, .5), (.5, .5, .5), (.1, .2, .3)]
+    assert px.wyckoff_letters(xtal, atoms) == ['c', 'b', 'a', 'd']
+    # the same crystal with other axes
+    xtal = crystal(5.5, 5.4, 7.6)
+    symmetry(xtal, "P b n m")
+    assert px.wyckoff_letters(xtal, [(.99, .02, .25), (.5, 0, 0), (0, 0, 0)]) \
+        == ['c', 'b', 'a']
+    # a C cell that is not in the table; coordinates with four decimals
+    xtal = crystal(5.6, 5.6, 4)
+    symmetry(xtal, "C 4 m m")
+    assert px.wyckoff_letters(xtal, [(0, 0, .1), (0, .5, .1), (.25, .25, 0)]) \
+        == ['a', 'b', 'c']
+    xtal = crystal(3, 3, 5, gamma=120)
+    symmetry(xtal, "P 63/m m c")
+    assert px.wyckoff_letters(xtal, [(.3333, .6667, .25), (.6667, .3333, .25),
+                                     (.17, .34, .1)]) == ['c', 'd', 'k']
+    # an origin that is not in the International Tables
+    xtal = crystal(5, 6, 7)
+    symmetry(xtal, None, ["x,y,z", "-x+1/4,-y,-z"])
+    assert px.wyckoff_letters(xtal, [(.125, 0, 0)]) == ['?']
+    # a .cif without letters
+    make()
+    text = (tmp_path / "felix.cif").read_text()
+    text = text.replace("_atom_site_Wyckoff_symbol\n", "")
+    for letter in "abc":
+        text = text.replace(f" {letter} 0", " 0")
+    (tmp_path / "felix.cif").write_text(text)
+    assert felix.read_inputs(str(tmp_path))[1].wyckoff == list("aabbc")
+
+
+def test_specific_changes(make):
+    """
+    The part of dI/dp that is specific to one variable, used as a mask, gives
+    the same step for it as least squares with all variables.
+    """
+    everything = make(refine_mode='BC', atomic_sites=[0, 1])
+    basis, cbed, rc = everything[1], everything[5], everything[6]
+    rng = np.random.default_rng(2)
+    d = rng.normal(size=(3, 20, 20, 1))  # two variables and thickness
+    d[1] += 5 * d[0]
+    difference = 0.3 * d[0] - 0.2 * d[1] + 0.1 * d[2]
+    flat = d.reshape(3, -1)
+    sim.specific_changes(cbed, basis, rc, d, None, flat @ flat.T)
+    mask = cbed.lacbed_sig.reshape(2, -1)
+    step = mask @ difference.ravel() / np.sum(mask**2, axis=1)
+    assert np.allclose(step, [0.3, -0.2])
+    assert np.all(rc.specific < 0.3)
+
+
+def test_symmetry_of_sites(make):
+    """coordinates and displacement parameters that are free to change"""
+    xtal, basis, cell, *_ = make()
+    assert np.allclose(px.allowed_moves(xtal, [0.5, 0.5, 0.1]), [[0, 0, 1]])
+    assert len(px.allowed_moves(xtal, [0.1, 0.2, 0.3])) == 3
+    assert np.allclose(px.allowed_moves(xtal, [0.2, 0.2, 0]),
+                       [[np.sqrt(.5), np.sqrt(.5), 0], [0, 0, 1]])
+    free = px.allowed_u(xtal, [0, 0, 0])
+    assert [k for k, _ in free] == [0, 2]
+    assert np.allclose(free[0][1], np.diag([1, 1, 0]))
+    assert len(px.allowed_u(xtal, [0.1, 0.2, 0.3])) == 6
+
+
+def test_shared_site(make):
+    """occupancies on a site keep their total, and the atoms move together"""
+    xtal, basis, cell, hkl, bloch, cbed, rc = make(
+        refine_mode='BC', atomic_sites=[0, 1, 2])
+    assert basis.mult_occ.tolist() == [0, 0, 2, 3, 4]
+    assert rc.refined_variable_type.tolist() == [20, 20, 21, 21]
+    rc.refined_variable = np.array([0.02, 0.5, 0.6, 1.0])
+    sim.update_variables(xtal, basis, rc)
+    assert np.allclose(basis.occupancy[:3], [0.4, 0.6, 1])
+    assert np.allclose(basis.atom_position[:2], [0, 0, 0.02])
+
+
+def test_supplied_inp_can_be_read():
+    """felix.inp has a lot of text, some of it with = signs"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'felix.inp')
+    settings = px.read_inp_file(path)
+    assert all(re.fullmatch(r'\w+', name) for name in settings)
+    assert {'refine_mode', 'atomic_sites', 'image_radius',
+            'incident_beam_direction', 'output_folder'} <= set(settings)
+
+
+def test_neutral(make):
+    """the last atom balances the charge of the others"""
+    xtal, basis, *_, rc = make(refine_mode='J', atomic_sites=[2, 3, 4],
+                               scatter_factor_method=4)
+    assert rc.atom_refine_flag == [2, 3] and rc.neutral_atom == 4
+    rc.refined_variable = np.array([1.0, 7.5])  # Ti 3+, O 1.5-
+    sim.update_variables(xtal, basis, rc)
+    number = np.array([.7, .3, 1, 1, 2])
+    charge = basis.atomic_number - basis.pc - basis.pv
+    assert np.isclose(number @ charge, 0)
+    assert np.allclose(charge[2:4], [3, -1.5])
+    assert np.isclose(charge[4], -0.75)  # Sr and Ca are neutral here
+
+
+@pytest.mark.parametrize("normal", [[1, 0, 0], [5, 1, 0]])
+def test_propagation(normal):
+    """the Chebyshev series gives the same answer as the eigenvalues"""
+    rng = np.random.default_rng(0)
+    n, thickness = 25, np.array([300., 900.])
+    u = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    potential = 0.002 * (u + u.conj().T) + 0.0001j * np.eye(n)
+    s_g = rng.uniform(-0.3, 0.3, (6, n))
+    s_g[:, 0] = 0
+    m = 1 / np.sqrt(1 + 0.05 * normal[1] * rng.uniform(-.2, .2, (6, n)))
+    m[:, 0] = 1
+    out = np.arange(5)
+    result = sim.propagate(potential, s_g, m, thickness, out)
+    for p in range(6):
+        a = potential * np.outer(m[p], m[p]) + np.diag(s_g[p] * m[p]**2)
+        gamma, vectors = eig(a)
+        start = solve(vectors, np.eye(n)[0] / m[p] + 0j)
+        psi = m[p][:, None] * (vectors @ (
+            start[:, None] * np.exp(1j * np.outer(gamma, thickness))))
+        assert np.allclose(result[:, p], np.abs(psi[out].T)**2, atol=2e-5)
+
+
+def test_symmetry_of_patterns(make):
+    """x is up in the image; the crystal has a mirror plane along x"""
+    everything = make()
+    sim.simulate(*everything)
+    bloch, cbed = everything[4], everything[5]
+    first = cbed.lacbed_sim[0, :, :, 0]
+    assert np.allclose(first, first[:, ::-1], atol=1e-4)
+    # 001 satisfies the Bragg condition below the centre
+    for j, side in ((1, -1), (2, 1)):
+        image = cbed.lacbed_sim[0, :, :, j]
+        half = image.shape[0] // 2
+        assert np.sign(image[:half].sum() - image[half:].sum()) == side
+
+
+def test_binning(make):
+    """a pattern with 2x2 binning is similar to the average of 4 pixels"""
+    a, b = make(), make(image_binning=2)
+    sim.simulate(*a)
+    sim.simulate(*b)
+    full = sim.bin_images(sim.processed_simulation(a[5], a[6], 0), 2)
+    binned = sim.processed_simulation(b[5], b[6], 0)
+    assert np.all(sim.zncc(full, binned) > 0.99)
+
+
+def test_missing_data(make):
+    """missing patterns and pixels without data are not counted"""
+    everything = make(refine_mode='C')
+    sim.simulate(*everything)
+    bloch, cbed, rc = everything[4:]
+    cbed.lacbed_expt_raw = np.copy(cbed.lacbed_sim[0])
+    cbed.lacbed_expt_raw[:, :, 3] = 0
+    cbed.lacbed_expt_raw[:8, :9] = 0
+    cbed.g_xy = np.zeros((bloch.n_out, 2))
+    sim.prepare_experiment(cbed, rc)
+    assert cbed.weight[3] == 0 and not cbed.valid[:8, :9].any()
+    assert sim.figure_of_merit(bloch, cbed, rc) < 1e-6
+
+
+def test_pattern_symmetry(make, monkeypatch):
+    """using the symmetry of the patterns changes nothing but the time"""
+    a = make(incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
+             x_direction=[1, 0, 0])
+    sim.simulate(*a)
+    n_pix = a[5].lacbed_sim.shape[1]
+    pixels = sim.pattern_symmetry(a[0], a[4], n_pix)[0]
+    assert len(pixels) < 0.6 * n_pix**2
+    fast = np.copy(a[5].lacbed_sim)
+    everything = np.arange(n_pix**2)
+    monkeypatch.setattr(sim, 'pattern_symmetry', lambda xtal, bloch, n: (
+        everything, everything,
+        np.tile(np.arange(bloch.n_out), (n**2, 1))))
+    sim.simulate(*a)
+    assert np.allclose(fast, a[5].lacbed_sim, atol=2e-5)
+
+
+def test_occupancy_sites(make):
+    """occupancies can be refined for some of the atoms only"""
+    *_, rc = make(refine_mode='CD', atomic_sites=[0, 1, 2, 3],
+                  occupancy_sites=[0, 1])
+    occupancy = np.array(rc.refined_variable_type) == 21
+    assert occupancy.sum() == 1  # Ca, and Sr has the rest
+    assert (~occupancy).sum() == 3
+
+
+def test_common_scale(make):
+    """with one scale for all patterns a wrong relative intensity counts"""
+    everything = make(refine_mode='C', common_scale=1)
+    sim.simulate(*everything)
+    bloch, cbed, rc = everything[4:]
+    cbed.g_xy = np.zeros((bloch.n_out, 2))
+    image = cbed.lacbed_sim[0]
+    background = np.arange(bloch.n_out)
+    cbed.lacbed_expt_raw = 700 * image + background
+    sim.prepare_experiment(cbed, rc)
+    assert np.isclose(sim.one_scale(cbed, image), 700)
+    assert sim.mismatch(cbed, rc, image).max() < 1e-6
+    cbed.lacbed_expt_raw = image * np.where(background == 2, 800, 700)
+    sim.prepare_experiment(cbed, rc)
+    assert sim.mismatch(cbed, rc, image)[2] > 0.004
+    rc.common_scale = 0
+    assert sim.mismatch(cbed, rc, image)[2] < 1e-6
+    # derivatives of the figure of merit agree with the equations
+    rc.common_scale = 1
+    other = np.roll(image, 1, axis=0)
+    _, vector = sim.normal_equations(cbed, rc, image, [other])
+    foms = [cbed.weight @ sim.mismatch(cbed, rc, image + d * other)
+            for d in (-1e-4, 1e-4)]
+    assert np.isclose((foms[0] - foms[1]) / 2e-4, vector.sum(axis=0)[0],
+                      rtol=1e-2)
+
+
+@pytest.mark.parametrize("method, common", [(0, 0), (1, 0), (1, 1)])
+def test_refinement(make, method, common):
+    """
+    recovers the occupancy, a coordinate and the thickness from patterns
+    with noise and a distortion
+    """
+    truth = make(refine_mode='BC', atomic_sites=[0, 2],
+                 initial_thickness=530.0, image_processing=1, blur_radius=0.7)
+    xtal, basis, cell, hkl, bloch, cbed, rc = truth
+    # the variables are z of Sr, z of Ti, occupancies of Sr and Ti
+    correct = np.array([0.0, 0.512, 0.55, 1.0])
+    rc.refined_variable = correct
+    sim.update_variables(xtal, basis, rc)
+    sim.simulate(*truth)
+    clean = sim.processed_simulation(cbed, rc, 0)
+    y, x = np.meshgrid(*[np.linspace(-1, 1, 36)] * 2, indexing='ij')
+    u = np.array([0.3 + 0.4 * x * y, 0.4 * y**2 - 0.2])
+    data = np.stack([sim.move(clean[:, :, j], u)
+                     for j in range(clean.shape[2])], axis=2)
+    data = np.random.default_rng(1).poisson(
+        np.maximum(data, 0) * 2e4 + 10).astype(float)
+
+    everything = make(refine_mode='BC', atomic_sites=[0, 2],
+                      initial_thickness=440.0, final_thickness=621.0,
+                      image_processing=1, blur_radius=0.7,
+                      refine_method=method, common_scale=common)
+    rc = everything[6]
+    sim.simulate(*everything)
+    everything[5].lacbed_expt_raw = data
+    sim.refine(*everything)
+    error = np.abs(rc.refined_variable - correct)
+    # one at a time stops early when variables are correlated, like the two
+    # coordinates here, so it can't be expected to be as accurate
+    assert np.all(error < ([0.005, 0.005, 0.06, 0.04] if method == 0
+                           else [0.0015, 0.0015, 0.03, 0.02]))
+    assert abs(rc.thickness[rc.best_t] - 530) < (11 if method == 0 else 4)
+
+
+def test_uij_is_a_tensor():
+    """isotropic displacements stay isotropic in a triclinic cell"""
+    xtal, cell, rc = pc.Crystal(), pc.Cell(), pc.RunControl()
+    xtal.cell_a, xtal.cell_b, xtal.cell_c = 5.0, 6.0, 7.0
+    xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma = 1.4, 1.8, 1.9
+    rc.incident_beam_direction = rc.normal = np.array([0., 0, 1])
+    rc.x_direction, rc.debug, rc.iter_count = np.array([1., 0, 0]), 0, 0
+    px.reference_frames(xtal, cell, rc)
+    cell.atom_position = np.zeros((1, 3))
+    cell.u_aniso = px.isotropic_u(xtal, 0.01)[None]
+    px.update_coordinates(xtal, cell)
+    assert np.allclose(cell.u_aniso_m[0], 0.01 * np.eye(3))
+    assert abs(np.linalg.det(xtal.t_mat_o2m) - 1) < 1e-9
