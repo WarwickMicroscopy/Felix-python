@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Tests for Felix, about one minute:   python -m pytest test_felix.py
+Tests for Felix, about three minutes:   python -m pytest test_felix.py
 
 They use a made-up crystal and simulated 'experimental' data, so no input
 files are needed.
@@ -9,7 +9,7 @@ import os
 import re
 import numpy as np
 import pytest
-from scipy.linalg import eig, solve
+from scipy.linalg import eig, expm, solve
 
 import felixrefine as felix
 from pylix_modules import pylix as px
@@ -399,6 +399,121 @@ def test_propagation(normal):
         assert np.allclose(result[:, p], np.abs(psi[out].T)**2, atol=2e-5)
 
 
+def test_thick_crystal():
+    """rounding errors do not grow with the thickness"""
+    rng = np.random.default_rng(1)
+    n = 20
+    u = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    potential = 0.002 * (u + u.conj().T) + 0.0006j * np.eye(n)
+    s_g = rng.uniform(-0.3, 0.3, (3, n))
+    s_g[:, 0] = 0
+    result = sim.propagate(potential, s_g, np.ones((3, n)),
+                           np.array([1990., 2000.]), np.arange(n))
+    for i, t in enumerate((1990., 2000.)):
+        for p in range(3):
+            psi = expm(1j * (potential + np.diag(s_g[p])) * t)[:, 0]
+            assert np.allclose(result[i, p], np.abs(psi)**2, atol=1e-5)
+
+
+def test_beams_for_each_part(make, monkeypatch):
+    """beams chosen for each part of the pattern are better than one list"""
+    zone = dict(incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
+                x_direction=[1, 0, 0], convergence_angle=0.9,
+                min_reflection_pool=300)
+    few, many = make(min_strong_beams=80, **zone), \
+        make(min_strong_beams=290, **zone)
+    for here in (few, many):
+        sim.simulate(*here)
+    beams = few[4].strong_beam_indices
+    assert len(beams) == sim.TILES**2
+    assert len(set(map(tuple, beams))) > 1
+    common = few[4].common_beams
+    assert all(np.array_equal(b[:len(common)], common) for b in beams)
+    correct = many[5].lacbed_sim
+    error = np.abs(few[5].lacbed_sim - correct).mean()
+    monkeypatch.setattr(sim, 'TILES', 1)
+    one_list = make(min_strong_beams=80, **zone)
+    sim.simulate(*one_list)
+    other = np.abs(one_list[5].lacbed_sim - correct).mean()
+    print(f"errors {error / correct.mean():.4f} {other / correct.mean():.4f}")
+    assert error < 0.5 * other
+    # equivalent pixels are in equivalent parts
+    for n_pix in (36, 54, 7):
+        part = sim.tile_numbers(n_pix).reshape(n_pix, n_pix)
+        assert np.all(part[::-1, ::-1] == sim.TILES**2 - 1 - part)
+
+
+def test_only_needed_pixels(make):
+    """leaving out pixels without data does not change the others"""
+    here = make()
+    sim.simulate(*here)
+    cbed = here[5]
+    everything = np.copy(cbed.lacbed_sim)
+    cbed.needed = np.zeros(everything.shape[1:3], bool)
+    cbed.needed[3:20, 10:31] = True
+    sim.simulate(*here)
+    assert np.allclose(cbed.lacbed_sim[:, cbed.needed],
+                       everything[:, cbed.needed], atol=1e-5)
+    assert not cbed.lacbed_sim[:, ~cbed.needed].any()
+
+
+def test_thickness_gradient(make):
+    """each pixel has the intensity for its own thickness, and it is refined"""
+    wedge = make(thickness_gradient=[30.0, -20.0])
+    sim.simulate(*wedge)
+    level = make()
+    position = sim.pixel_positions(36)
+    for pixel in ((0, 0), (0, 35), (20, 7)):
+        level[6].thickness = np.array([500 + np.dot(
+            [30, -20], position[:, pixel[0], pixel[1]])])
+        sim.simulate(*level)
+        assert np.allclose(wedge[5].lacbed_sim[0][pixel],
+                           level[5].lacbed_sim[0][pixel], atol=1e-4)
+    # up and right are positive
+    assert position[0, 0, 0] > 0 and position[1, 0, -1] > 0
+
+    settings = dict(refine_mode='HT', image_processing=1, blur_radius=0.7)
+    data = simulated_experiment(make, [0.6, 25, -15], noise=1e5, **settings)
+    here = make(initial_thickness=525.0, **settings)
+    sim.simulate(*here)
+    here[5].lacbed_expt_raw = data
+    sim.refine(*here)
+    rc = here[6]
+    assert np.allclose(rc.refined_variable[1:], [25, -15], atol=3)
+    assert abs(rc.refined_thickness - 530) < 2
+
+
+def test_fix_along_beam(make):
+    """coordinates and vibrations along the beam can be left out"""
+    def types(**changes):
+        rc = make(refine_mode='BE', atomic_sites=[0, 1, 2, 3, 4],
+                  **changes)[6]
+        return np.array(rc.refined_variable_type)
+    zone = dict(incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
+                x_direction=[1, 0, 0])
+    assert np.sum(types(**zone) == 20) == 3
+    fixed = types(fix_along_beam=1, **zone)
+    assert not np.any(fixed == 20) and not np.any(fixed == 25)
+    assert np.any(fixed == 23)
+    # z is at right angles to this beam
+    assert np.sum(types(fix_along_beam=1) == 20) == 3
+
+
+def test_limits_of_uij(make):
+    """U_ij can't become a tensor with negative vibrations"""
+    here = make(refine_mode='E', atomic_sites=[4])
+    basis, rc = here[1], here[6]
+    rc.refined_variable_type = np.array([23, 24, 26])
+    rc.atom_refine_flag = [4, 4, 4]
+    unit = np.eye(3)
+    rc.atom_refine_vec = [np.diag(unit[0]), np.diag(unit[1]),
+                          np.outer(unit[0], unit[1]) + np.outer(unit[1], unit[0])]
+    values = sim.within_limits(basis, rc, [0.01, 0.04, 0.5])
+    assert np.allclose(values, [0.01, 0.04, 0.99 * 0.02])
+    values = sim.within_limits(basis, rc, [0.01, 0.04, -0.015])
+    assert np.allclose(values, [0.01, 0.04, -0.015])
+
+
 def test_symmetry_of_patterns(make):
     """x is up in the image; the crystal has a mirror plane along x"""
     everything = make()
@@ -447,7 +562,7 @@ def test_pattern_symmetry(make, monkeypatch):
     assert len(pixels) < 0.6 * n_pix**2
     fast = np.copy(a[5].lacbed_sim)
     everything = np.arange(n_pix**2)
-    monkeypatch.setattr(sim, 'pattern_symmetry', lambda xtal, bloch, n: (
+    monkeypatch.setattr(sim, 'pattern_symmetry', lambda xtal, bloch, n, *_: (
         everything, everything,
         np.tile(np.arange(bloch.n_out), (n**2, 1))))
     sim.simulate(*a)
@@ -753,7 +868,8 @@ def test_structure_factor_refinement(make, tmp_path):
     assert amplitude.sum() == 5 and 0 < (~amplitude).sum() < 5
     change = np.where(amplitude, 0.05, 3.0) * np.resize([1, -1, 1], len(names))
     correct = rc.refined_variable + change
-    data = simulated_experiment(make, correct, **settings)
+    # with more noise the limits below are only 2-3 standard deviations
+    data = simulated_experiment(make, correct, noise=2e5, **settings)
     e = make(initial_thickness=533.0, output_folder=str(tmp_path / "out"),
              **settings)
     xtal, basis, cell, hkl, bloch, cbed, rc = e

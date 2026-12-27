@@ -26,6 +26,7 @@ Refine modes:
     Accelerating Voltage, I
     Proportion of valence electrons, J  (needs scatter_factor_method 4 or 5)
     Kappa, K  (needs scatter_factor_method 4 or 5)
+    Thickness gradient, T  (the specimen is a wedge, see thickness_gradient)
     Optimisation of beam pool, O
     Correlation analysis, X
 
@@ -61,7 +62,8 @@ image_binning: averages n x n pixels during a refinement (default 1 = none).
 weighting_flag: 0 = all patterns are equal, 1 = noisy patterns count less
 
 Strong beams: min_strong_beams beams are included fully and the rest of the pool as a
-    perturbation.  Don't use too few in order to save time (use image_binning):
+    perturbation.  They are chosen separately in each of 8 x 8 parts of the pattern.  Short
+    zone axes, e.g. <001> of a perovskite, need more, with a min_reflection_pool of 700.  Don't use too few in order to save time (use image_binning):
     it changes the refined values.  Check with refine_mode O
 accurate_beams: a larger number of beams, only used for the simulations
     that are compared with experiment; min_strong_beams is then used for the derivatives.
@@ -79,6 +81,11 @@ neutral: 1 = the crystal has no net charge (default).  In mode J the valence ele
 common_scale: 1 = one intensity scale for all patterns, so their relative intensities count.
     Only for patterns that were measured and processed together.  Gives more information
     about occupancies and charge.  0 = each pattern has its own scale (default)
+
+thickness_gradient: increase of the thickness from the centre to the top and right edges of the
+    patterns, Angstroms (default [0, 0]).  Refined by mode T.  Use patterns that were not averaged
+fix_along_beam: 1 = coordinates (and U_ij) along the beam are not refined, since they often have
+    no effect on patterns from one zone axis.  0 = refined (default)
 
 refine_stages: several refinements, each starts from the result of the one before,
     e.g. ['BDH', 'BCDH'].  Replaces refine_mode.  Shows if each stage is an improvement.  If a

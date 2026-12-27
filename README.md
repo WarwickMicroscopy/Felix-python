@@ -48,6 +48,8 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `absorption_scale` | Multiplies the Bird & King absorption, default 1 |
 | `atomic_sites = []` | All atoms. Mode C then only refines the occupancy of shared sites, unless `occupancy_sites` is given |
 | `no_of_ugs`, `ug_list` | Mode A: how many structure factors to refine, or which |
+| `thickness_gradient` | Increase of the thickness from the centre to the top and right edges of the patterns, Å. Refined by mode `T` |
+| `fix_along_beam` | 1 = don't refine coordinates and *U*<sub>ij</sub> along the beam, which often have no effect in one zone axis |
 | `pdf_report` | 1 = write the report (default), 0 = print the details on the screen |
 
 | Check | What it does | Time, compared with one refinement |
@@ -78,12 +80,15 @@ The screen only shows progress. `write_flag = 1` prints everything.
 
 1. **Beams.** The pool holds the `min_reflection_pool` reflections nearest the Bragg condition.
    `min_strong_beams` of them, chosen by how strongly they couple to the incident and output beams,
-   are included fully and the rest as a perturbation.
+   are included fully and the rest as a perturbation. The choice is made separately for each of 8 × 8
+   parts of the pattern. In a perovskite ⟨001⟩ zone this makes the error about 10 times smaller
+   than one choice for the whole pattern, with the same number of beams.
 2. **Structure factors** come from the atomic scattering factors, displacement parameters and
    occupancies, with the absorptive part of Bird & King.
 3. **Intensities.** The wave at the exit surface is exp(i**A**t) times the incident wave. This is
    calculated with a Chebyshev series rather than from the eigenvectors of **A**. It gives the same
-   result, all thicknesses at once, and is much faster.
+   result, all thicknesses at once, and is much faster. Each pixel can have its own thickness (a
+   wedge). Pixels without data are left out during a refinement.
 4. **Symmetry.** Pixels that are equivalent, because of the symmetry of the *model*, the beam
    direction and the surface normal, are only calculated once. This needs a mirror or axis that
    fits the grid of pixels, so `x_direction` should be along a mirror line.
@@ -238,7 +243,9 @@ The simulation, everything needed to compare it with experiment, and the least s
 | Function | What it does |
 |---|---|
 | `propagate` | Diffracted intensities, for all pixels and all thicknesses at once |
-| `choose_beams` | Chooses the strong beams, bloch.strong\_beam\_indices |
+| `tile_numbers` | The part of the pattern that each pixel belongs to [n\_pix\*\*2] |
+| `choose_beams` | Chooses the strong beams for each part of the pattern, a list bloch.strong\_beam\_indices |
+| `pixel_positions` | Up and right of each pixel of a pattern, -1 to 1 between the edges |
 | `beam_symmetries` | Crystal symmetry operations that change neither the beam direction nor the surface normal |
 | `pattern_symmetry` | Symmetry of the patterns, so that only some of the pixels are calculated |
 | `simulate` | Calculates cbed.lacbed\_sim [n\_thickness, n\_pix, n\_pix, n\_out] for the current values in xtal, basis and rc |
@@ -311,6 +318,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 |---|---|
 | `simulate_at` | Processed simulations at one point, for t and one step on each side |
 | `find_derivatives` | Derivatives of the patterns for all variables, one simulation for each |
+| `thickness_derivatives` | DI/dt from simulations for three thicknesses, and from this the derivatives for the thickness gradient, which need no simulations of their own |
 | `correct_derivatives` | Broyden's method: changes the derivatives as little as possible to agree with the change of the simulation that a step gave. scale has a typical change of each variable and of the thickness, here their uncertainties |
 | `misfit` | Figure of merit including the penalty for a distortion with coefficients shape, the simulation after the distortion, and the figure of merit of each pattern |
 | `equations` | `normal_equations` for the variables, thickness and distortion, with the penalty |
@@ -366,6 +374,8 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | Function | What it does |
 |---|---|
 | `set_up_variables` | Makes the list of variables for a refine mode: values, types, step sizes, and how each atom may move |
+| `along_beam` | True if the direction v (fractional coordinates) is that of the beam |
+| `vibrates_in_plane` | False if this component of U\_ij only changes the vibration along the beam |
 | `warn` | Prints a warning and keeps it for the report |
 
 **Symmetry and indices**

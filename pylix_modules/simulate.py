@@ -18,7 +18,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from scipy.constants import c, h, e, m_e, angstrom
-from scipy.ndimage import gaussian_filter, map_coordinates, sobel
+from scipy.ndimage import binary_dilation, gaussian_filter, map_coordinates, sobel
 from scipy.special import jv
 from skimage.filters import median
 from skimage.registration import phase_cross_correlation
@@ -43,7 +43,10 @@ two_colour = LinearSegmentedColormap.from_list(
 # ---------------------------------------------------------------------------
 # simulation
 # ---------------------------------------------------------------------------
-def propagate(potential, s_g, m, thickness, out):
+SLICE = 300.0  # Angstroms
+
+
+def propagate(potential, s_g, m, thickness, out, workers=None):
     """
     Diffracted intensities, for all pixels and all thicknesses at once.
 
@@ -60,28 +63,40 @@ def propagate(potential, s_g, m, thickness, out):
     m : (n_pixels, n_beams) correction for the inclination of the surface
     thickness : (n_thickness,), Angstroms
     out : indices of the output beams; beam 0 is the incident beam
+    workers : number of threads, 1 if this is already one of several
     returns intensities (n_thickness, n_pixels, n_out)
     """
+    thickness = np.asarray(thickness, dtype=float)
     diagonal = s_g * m**2
     lo, hi = diagonal.min(), diagonal.max()
-    centre = (lo + hi) / 2
-    # A lies within centre +/- radius
-    radius = (hi - lo) / 2 + np.linalg.norm(potential, 2) * (m**2).max()
-    x = radius * np.max(thickness)
-    n_terms = int(x + 6 * x**(1/3) + 12)
-    k = np.arange(n_terms)
-    coefficient = ((2 - (k == 0)) * 1j**(k % 4)
-                   * jv(k[None], radius * thickness[:, None])
-                   * np.exp(1j * centre * thickness[:, None]))
-    coefficient = coefficient.astype(np.complex64)
-    v_t = (potential.T / radius).astype(np.complex64)
+    # the mean absorption goes into the centre as well (this would be wrong for
+    # a tilted specimen, where V is multiplied by m)
     level = np.abs(m - 1).max() < 1e-7
+    centre = (lo + hi) / 2 + 1j * np.diag(potential).imag.mean() * level
+    # A lies within centre +/- radius
+    middle = potential - 1j * centre.imag * np.eye(len(potential))
+    radius = (hi - lo) / 2 + np.linalg.norm(middle, 2) * (m**2).max()
+    v_t = (middle.T / radius).astype(np.complex64)
+
+    def series(t):
+        """coefficients of the Chebyshev series [n_terms, len(t)]"""
+        x = radius * np.max(t)
+        k = np.arange(int(x + 6 * x**(1/3) + 12))
+        return ((2 - (k == 0)) * 1j**(k % 4) * jv(k[None], radius * t[:, None])
+                * np.exp(1j * centre * t[:, None])).astype(np.complex64)
+
+    # With absorption the terms get larger with thickness and nearly cancel,
+    # and with single precision the small differences between simulations are
+    # lost.  So a thick crystal is divided into slices.
+    n_slices = int(max(thickness.min() - 1e-6, 0) // SLICE)
+    last = series(thickness - n_slices * SLICE)
+    slice_ = series(np.array([SLICE]))[0] if n_slices else None
     # pixels are shared between the processor cores in groups
-    workers = max((os.cpu_count() or 2) // 2, 1)
+    workers = workers or max((os.cpu_count() or 2) // 2, 1)
     chunk = min(max(int(np.ceil(len(s_g) / workers)), 32), 384)
 
     def run(start):
-        d = ((diagonal[start:start+chunk] - centre) / radius
+        d = ((diagonal[start:start+chunk] - centre.real) / radius
              ).astype(np.float32)
         m_ = m[start:start+chunk].astype(np.float32)
 
@@ -90,37 +105,67 @@ def propagate(potential, s_g, m, thickness, out):
                 return psi @ v_t + d * psi
             return ((psi * m_) @ v_t) * m_ + d * psi
 
-        phi = np.empty((n_terms, len(d), len(out)), np.complex64)
+        def terms(psi):
+            """T_k(A) psi"""
+            yield psi
+            new = a_times(psi)
+            while True:
+                yield new
+                psi, new = new, 2 * a_times(new) - psi
+
         # both faces are inclined, the incident wave is divided by m
-        psi0 = np.zeros(d.shape, np.complex64)
-        psi0[:, 0] = 1 / m_[:, 0]
-        psi1 = a_times(psi0)
-        phi[0], phi[1] = psi0[:, out], psi1[:, out]
-        for j in range(2, n_terms):
-            psi0, psi1 = psi1, 2 * a_times(psi1) - psi0
-            phi[j] = psi1[:, out]
-        psi = np.tensordot(coefficient, phi, 1) * m_[:, out]
+        psi = np.zeros(d.shape, np.complex64)
+        psi[:, 0] = 1 / m_[:, 0]
+        for _ in range(n_slices):
+            psi = sum(c * term for c, term in zip(slice_, terms(psi)))
+        phi = np.empty((last.shape[1], len(d), len(out)), np.complex64)
+        for k, term in zip(range(len(phi)), terms(psi)):
+            phi[k] = term[:, out]
+        psi = np.tensordot(last, phi, 1) * m_[:, out]
         return psi.real**2 + psi.imag**2
 
+    starts = range(0, len(s_g), chunk)
+    if workers == 1:
+        return np.concatenate([run(start) for start in starts], axis=1)
     with threadpool_limits(1, "blas"), ThreadPoolExecutor(workers) as pool:
-        return np.concatenate(list(pool.map(run, range(0, len(s_g), chunk))),
-                              axis=1)
+        return np.concatenate(list(pool.map(run, starts)), axis=1)
+
+
+TILES = 8  # the pattern is divided into 8 x 8 parts, each with its own beams
+
+
+def tile_numbers(n_pix):
+    """
+    The part of the pattern that each pixel belongs to [n_pix**2].  The parts
+    are the same after a mirror, so equivalent pixels have equivalent beams.
+    """
+    k = np.arange(n_pix) * TILES // n_pix
+    k = np.minimum(k, k[::-1])
+    k = np.where(np.arange(n_pix) < n_pix / 2, k, TILES - 1 - k)
+    return (k[:, None] * TILES + k).ravel()
 
 
 def choose_beams(bloch, rc, number):
     """
-    Chooses the strong beams, bloch.strong_beam_indices.
+    Chooses the strong beams for each part of the pattern, a list
+    bloch.strong_beam_indices.
 
     They are the beams close to the Bragg condition that couple strongly to
     the incident beam or to the output beams.  (Coupling to the incident beam
     alone, |Ug/Sg|, misses beams that matter for weak and forbidden
     reflections: for GeSn [110] it converges to the wrong intensities.)
 
+    A D-LACBED pattern covers such a range of angles that a beam can be close
+    to the Bragg condition on one side and far from it on the other.  With one
+    list for the whole pattern several times more beams are needed for the
+    same accuracy.  The list of each part starts with bloch.common_beams: the
+    output beams and their equivalents.
+
     The choice is made once and kept during a refinement, otherwise the
     figure of merit would jump.
     """
     s_g = np.abs(bloch.s_g.reshape(-1, bloch.n_hkl))
-    closeness = np.mean(1 / np.maximum(s_g, 5e-3), axis=0)
+    tiles = tile_numbers(bloch.s_g.shape[0])
     u = np.abs(bloch.ug_matrix)
     # felix.hkl usually has only some of the equivalent reflections; include
     # all of the same length so that the choice has the symmetry of the crystal
@@ -128,14 +173,30 @@ def choose_beams(bloch, rc, number):
     similar = np.any((np.abs(size[:, None] - size[bloch.hkl_output]) < 1e-3) &
                      (np.abs(g_z[:, None] - g_z[bloch.hkl_output]) < 1e-3),
                      axis=1)
-    score = (u[:, 0] + u[:, similar].mean(axis=1)) * closeness
-    score[similar] = np.inf
+    bloch.common_beams = np.concatenate((bloch.hkl_output, np.setdiff1d(
+        np.flatnonzero(similar), bloch.hkl_output)))
+    coupling = u[:, 0] + u[:, similar].mean(axis=1)
     n = min(max(number, similar.sum()), bloch.n_hkl)
-    limit = np.sort(score)[::-1][n-1]
-    rest = np.setdiff1d(np.flatnonzero(score >= limit * (1 - 1e-3)),
-                        bloch.hkl_output)
-    bloch.strong_beam_indices = np.concatenate((bloch.hkl_output, rest))
-    bloch.n_beams = len(bloch.strong_beam_indices)
+    bloch.strong_beam_indices = []
+    for tile in range(TILES**2):
+        s_tile = s_g[tiles == tile]
+        if len(s_tile) == 0:  # fewer pixels than parts
+            bloch.strong_beam_indices.append(bloch.common_beams)
+            continue
+        score = coupling * np.mean(1 / np.maximum(s_tile, 5e-3), axis=0)
+        score[similar] = np.inf
+        limit = np.sort(score)[::-1][n-1]
+        rest = np.setdiff1d(np.flatnonzero(score >= limit * (1 - 1e-3)),
+                            bloch.common_beams)
+        bloch.strong_beam_indices.append(
+            np.concatenate((bloch.common_beams, rest)))
+    bloch.n_beams = max(map(len, bloch.strong_beam_indices))
+
+
+def pixel_positions(n_pix):
+    """up and right of each pixel of a pattern, -1 to 1 between the edges"""
+    k = (np.arange(n_pix) + 0.5) * 2 / n_pix - 1
+    return np.array(np.meshgrid(-k, k, indexing='ij'))
 
 
 def beam_symmetries(xtal, grid=True):
@@ -158,25 +219,27 @@ def beam_symmetries(xtal, grid=True):
     return found
 
 
-def pattern_symmetry(xtal, bloch, n_pix):
+def pattern_symmetry(xtal, bloch, n_pix, wanted=None, symmetric=True):
     """
     Symmetry of the patterns, so that only some of the pixels are calculated.
 
     A crystal symmetry operation R that changes neither the beam direction
-    nor the surface normal gives I[Rg](Rk) = I[g](k).  Returns
+    nor the surface normal gives I[Rg](Rk) = I[g](k).  wanted : the pixels
+    that are needed (default all).  symmetric = False: calculate all of them,
+    if the specimen does not have the symmetry of the crystal.  Returns
     pixels : the pixels to calculate, for the others there is an equivalent
-    find   : for each pixel, its equivalent in this list
-    beams  : for each pixel, the strong beam that takes the place of each
-             output beam [n_pixels, n_out]
+    find   : for each wanted pixel, its equivalent in this list
+    beams  : for each wanted pixel, the one of bloch.common_beams that takes
+             the place of each output beam [n_pixels, n_out]
     """
-    beams = bloch.strong_beam_indices
+    beams = bloch.common_beams
     index = np.arange(n_pix**2)
     best, which = np.copy(index), np.zeros(n_pix**2, dtype=int)
     outputs = [np.arange(bloch.n_out)]
     centred = np.stack(np.meshgrid(*[np.arange(n_pix) - (n_pix - 1) / 2] * 2),
                        axis=-1).reshape(-1, 2)  # k_x, k_y of each pixel
     lookup = {tuple(g): i for i, g in enumerate(bloch.hkl_indices[beams])}
-    for R, matrix in beam_symmetries(xtal)[1:]:
+    for R, matrix in beam_symmetries(xtal)[1:] if symmetric else []:
         # every beam must have its equivalent in the list
         turned = np.round(bloch.hkl_indices[beams] @ matrix).astype(int)
         new = [lookup.get(tuple(g), -1) for g in turned]
@@ -187,8 +250,10 @@ def pattern_symmetry(xtal, bloch, n_pix):
         moved = moved[:, 1] * n_pix + moved[:, 0]
         better = moved < best
         best[better], which[better] = moved[better], len(outputs) - 1
-    pixels, find = np.unique(best, return_inverse=True)
-    return pixels, find, np.array(outputs)[which]
+    if wanted is None:
+        wanted = index
+    pixels, find = np.unique(best[wanted], return_inverse=True)
+    return pixels, find, np.array(outputs)[which[wanted]]
 
 
 def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
@@ -236,7 +301,8 @@ def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
         mip = f_0 * h**2 / (2*np.pi * m_e * e * xtal.cell_volume * angstrom**2)
         print(f"  There are {cell.n_atoms} atoms in the unit cell")
         print(f"  Mean inner potential = {mip:.1f} Volts")
-        print(f"  Beam pool: {bloch.n_hkl} reflexions ({bloch.n_beams} strong beams)")
+        print(f"  Beam pool: {bloch.n_hkl} reflexions ({bloch.n_beams} strong beams "
+              "in each part of the pattern)")
         print(f"  Maximum |g| = {np.max(bloch.g_pool_mag)/(2*np.pi):.3f} 1/Å")
         if rc.plot > 0:
             plot_unit_cell(cell)
@@ -247,35 +313,70 @@ def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
                 print(f"U (microscope frame): {cell.u_aniso_m[i]}")
 
     # Bloch wave calculation
-    beams = bloch.strong_beam_indices
-    s_g = bloch.s_g.reshape(-1, bloch.n_hkl)[:, beams]
+    s_g = bloch.s_g.reshape(-1, bloch.n_hkl)
     k_dot_n = (bloch.tilted_k @ xtal.norm_dir_m).reshape(-1, 1)
-    m = 1.0 / np.sqrt(1.0 + bloch.g_dot_norm[beams] / k_dot_n)
     full = 2 * np.pi**2 * bloch.ug_matrix / bloch.big_k_mag
-    potential = full[np.ix_(beams, beams)]
-    # all other beams in the pool are weak, and included as a perturbation
-    # (Bethe potentials), using the mean Sg of the pattern
-    weak = np.setdiff1d(np.arange(bloch.n_hkl), beams)
-    s_weak = bloch.s_g.reshape(-1, bloch.n_hkl)[:, weak]
-    weak = weak[np.abs(s_weak).min(axis=0) > 0.01]
-    s_weak = bloch.s_g[..., weak].mean(axis=(0, 1))
-    potential = potential - (full[np.ix_(beams, weak)] / s_weak) \
-        @ full[np.ix_(weak, beams)]
-    # U_0 is already in K, but its absorption is not
-    np.fill_diagonal(potential, 1j * np.diag(potential).imag)
-    # symmetry: only calculate pixels that are different
-    pixels, find, equivalent = pattern_symmetry(xtal, bloch, n_pix)
+    # only calculate pixels that are compared with experiment (in the image x
+    # (rc.x_direction) is up and y is to the right) and different by symmetry
+    wanted = np.arange(n_pix**2)
+    if cbed.needed is not None and len(cbed.needed) == n_pix:
+        wanted = np.flatnonzero(cbed.needed[::-1].T)
+    wedge = np.any(rc.thickness_gradient)
+    pixels, find, equivalent = pattern_symmetry(xtal, bloch, n_pix, wanted,
+                                                not wedge)
+    extra = np.tensordot(rc.thickness_gradient, pixel_positions(n_pix), 1
+                         )[::-1].T.ravel()  # thickness, in a wedge
     needed, column = np.unique(equivalent, return_inverse=True)
-    intensity = propagate(potential, s_g[pixels], m[pixels], rc.thickness,
-                          needed)
-    intensity = intensity[:, find[:, None], column.reshape(equivalent.shape)]
-    # in the image x (rc.x_direction) is up and y is to the right
-    cbed.lacbed_sim = intensity.reshape(
+    intensity = np.empty((len(rc.thickness), len(pixels), len(needed)),
+                         np.float32)
+    tiles = tile_numbers(n_pix)
+
+    def calculate(tile):
+        """one part of the pattern, with its own beams"""
+        mine = np.flatnonzero(tiles[pixels] == tile)
+        beams = bloch.strong_beam_indices[tile]
+        m = 1.0 / np.sqrt(1.0 + bloch.g_dot_norm[beams] / k_dot_n[pixels[mine]])
+        # all other beams in the pool are weak, and included as a perturbation
+        # (Bethe potentials), using the mean Sg of this part
+        s_tile = s_g[tiles == tile]
+        others = np.ones(bloch.n_hkl, dtype=bool)
+        others[beams] = False
+        others &= np.abs(s_tile).min(axis=0) > 0.01
+        weak = np.flatnonzero(others)
+        potential = full[np.ix_(beams, beams)] - (
+            full[np.ix_(beams, weak)] / s_tile[:, weak].mean(axis=0)) \
+            @ full[np.ix_(weak, beams)]
+        # U_0 is already in K, but its absorption is not
+        np.fill_diagonal(potential, 1j * np.diag(potential).imag)
+        s = s_g[pixels[mine]][:, beams]
+        if not wedge:
+            intensity[:, mine] = propagate(potential, s, m, rc.thickness,
+                                           needed, workers=1)
+            return
+        # each pixel has its own thickness: cubic interpolation between four
+        # values that cover the small range in this part
+        own = extra[pixels[mine]]
+        low, high = own.min() - 0.01, own.max() + 0.01
+        node = np.linspace(low, high, 4)
+        several = propagate(potential, s, m, np.add.outer(
+            node, rc.thickness).ravel(), needed, workers=1)
+        intensity[:, mine] = sum(
+            np.prod([(own - b) / (a - b) for b in node if b != a], axis=0
+                    )[:, None] * part for a, part in
+            zip(node, several.reshape(4, len(rc.thickness), *several.shape[1:])))
+
+    workers = max((os.cpu_count() or 2) // 2, 1)
+    with threadpool_limits(1, "blas"), ThreadPoolExecutor(workers) as pool:
+        list(pool.map(calculate, np.unique(tiles[pixels])))
+    images = np.zeros((len(rc.thickness), n_pix**2, bloch.n_out))
+    images[:, wanted] = intensity[:, find[:, None],
+                                  column.reshape(equivalent.shape)]
+    cbed.lacbed_sim = images.reshape(
         len(rc.thickness), n_pix, n_pix, bloch.n_out
-        ).transpose(0, 2, 1, 3)[:, ::-1].astype(float)
+        ).transpose(0, 2, 1, 3)[:, ::-1]
     if first or rc.write_flag > 0:
         print(f"  Bloch wave calculation done in {time.time()-start:.1f} s, "
-              f"{1000*(time.time()-start)/n_pix**2:.2f} ms/pixel")
+              f"{1000*(time.time()-start)/len(pixels):.2f} ms/pixel")
     rc.iter_count += 1
 
 
@@ -397,6 +498,14 @@ def prepare_experiment(cbed, rc):
             sigma = noise_level(image, ok)
             cbed.weight[j] = max(1 - sigma**2 / image[ok].var(), 0.0)
     cbed.weight /= cbed.weight.sum()
+
+    # The simulation is only needed where some pattern has data, and around it
+    # for the blur, the distortion and the cubic interpolation.  (When the
+    # crystal is bent or tilted a large part can be empty.)
+    around = 6 + int(np.ceil(4 * rc.blur_radius + rc.max_shift
+                             / rc.image_binning))
+    cbed.needed = binary_dilation(cbed.valid.any(axis=2), iterations=around,
+                                  structure=np.ones((3, 3), dtype=bool))
     set_distortion_terms(cbed, rc)
 
 
@@ -416,7 +525,8 @@ def set_distortion_terms(cbed, rc):
     n = cbed.lacbed_expt.shape[0]
     x = (np.arange(n) + 0.5) * 2 / n - 1
     y, x = np.meshgrid(x, x, indexing='ij')
-    scale_refined = np.any(np.isin(rc.refined_variable_type // 10, (3, 4)))
+    scale_refined = np.any(np.isin(rc.refined_variable_type, (30, 31, 32, 33, 34, 35,
+                                                             40, 41)))
     poly = [x**i * y**(k-i) for k in range(4) for i in range(k+1)]
     q, _ = np.linalg.qr(np.array(poly).reshape(len(poly), -1).T)
     terms = q.T.reshape(-1, n, n) * n
@@ -810,6 +920,8 @@ variable_format = {
     32: ("Lattice parameter c", 4, " Å"), 33: ("Lattice alpha", 4, " rad"),
     34: ("Lattice beta", 4, " rad"), 35: ("Lattice gamma", 4, " rad"),
     40: ("Convergence angle", 4, " Å^-1"), 41: ("Accelerating voltage", 2, " kV"),
+    42: ("Thickness increase to the top edge", 1, " Å"),
+    43: ("Thickness increase to the right edge", 1, " Å"),
     50: ("Kappa", 3, ""), 51: ("Pv", 4, ""),
 }
 
@@ -868,6 +980,18 @@ def within_limits(basis, rc, variables):
         if np.count_nonzero(basis.mult_occ == s) > 1:
             values[k] *= min(1, basis.site_occupancy[s]
                              / max(values[k].sum(), 1e-30))
+    # a tensor U_ij with U12^2 > U11 U22 has a negative vibration somewhere
+    for i in np.flatnonzero(np.isin(rc.refined_variable_type, (26, 27, 28))):
+        a, b = ((0, 1), (0, 2), (1, 2))[rc.refined_variable_type[i] - 26]
+        atom = rc.atom_refine_flag[i]
+        size = np.diag(basis.u_aniso[atom]).copy()
+        for k in np.flatnonzero(np.isin(rc.refined_variable_type, (23, 24, 25))):
+            if rc.atom_refine_flag[k] == atom:
+                n = rc.refined_variable_type[k] - 23
+                size += (values[k] - basis.u_aniso[atom, n, n]) \
+                    * np.diag(rc.atom_refine_vec[k])
+        limit = 0.99 * np.sqrt(max(size[a] * size[b], 0))
+        values[i] = min(max(values[i], -limit), limit)
     return values
 
 
@@ -916,6 +1040,9 @@ def update_variables(xtal, basis, rc):
             # other components may have to follow, see px.allowed_u
             basis.u_aniso[j] += (value - basis.u_aniso[j, a, b]) \
                 * rc.atom_refine_vec[i]
+            if rc.same_b:  # atoms on the same site
+                basis.u_aniso[basis.mult_occ == basis.mult_occ[j]] = \
+                    basis.u_aniso[j]
         elif 30 <= typ <= 35:
             # the ones that have to be the same change too
             names, same = (("cell_a", "cell_b", "cell_c"), xtal.same_lengths) \
@@ -927,6 +1054,8 @@ def update_variables(xtal, basis, rc):
             rc.convergence_angle = value
         elif typ == 41:
             rc.accelerating_voltage_kv = value
+        elif typ in (42, 43):
+            rc.thickness_gradient[typ - 42] = value
         elif typ == 50:
             basis.kappa[j] = value
         elif typ == 51:
@@ -991,6 +1120,7 @@ def final_simulation(here, scan):
     rc.thickness = np.unique(np.append(near, rc.refined_thickness))
     rc.n_thickness = len(rc.thickness)
     prepare_experiment(cbed, rc)
+    cbed.needed = None
     if rc.best_distortion is not None:
         cbed.distortion = rc.best_distortion
     print("Final simulation, all pixels")
@@ -1030,11 +1160,14 @@ def find_derivatives(here, values, t, start):
     """
     dI/dp for all variables, one simulation for each.  start is the simulation
     for values and thickness t, with the same beams.  The last one, for the
-    thickness, is left empty.
+    thickness, and those for its gradient are left empty, see
+    thickness_derivatives.
     """
     basis, rc = here[1], here[6]
     raw = np.zeros((len(values) + 1, *start.shape))
     for i in range(len(values)):
+        if rc.refined_variable_type[i] in (42, 43):
+            continue
         # small steps, a line moves by a pixel if the angle changes by 1%
         d = rc.refined_variable_scale[i] * \
             (0.002 if rc.refined_variable_type[i] == 40 else 0.02)
@@ -1047,16 +1180,28 @@ def find_derivatives(here, values, t, start):
     return raw
 
 
+def thickness_derivatives(rc, raw, sims):
+    """
+    dI/dt from simulations for three thicknesses, and from this the derivatives
+    for the thickness gradient, which need no simulations of their own
+    """
+    raw[-1] = (sims[2] - sims[0]) / (2 * THICKNESS_STEP)
+    for i in np.flatnonzero(np.isin(rc.refined_variable_type, (42, 43))):
+        where = pixel_positions(raw.shape[1])[rc.refined_variable_type[i] - 42]
+        raw[i] = raw[-1] * where[:, :, None]
+
+
 def correct_derivatives(scale, raw, step, change):
     """
     Broyden's method: changes the derivatives as little as possible to agree
     with the change of the simulation that a step gave.  scale has a typical
     change of each variable and of the thickness, here their uncertainties.
+    A step much smaller than that says little about the derivatives.
     """
     scale = np.maximum(scale, 1e-12)
     step = step[:len(scale)]
     size = step / scale
-    raw += np.multiply.outer(size / scale / (size @ size + 1e-30),
+    raw += np.multiply.outer(size / scale / (size @ size + 0.01),
                              change - np.tensordot(step, raw, 1))
 
 
@@ -1185,10 +1330,10 @@ def refine_together(here, max_cycles=30):
     fom = sim_fom(*here, rc.refined_variable)
 
     two_sets = rc.accurate_beams > rc.min_strong_beams
-    few = bloch.strong_beam_indices
+    few, n_few = bloch.strong_beam_indices, bloch.n_beams
     if two_sets:
         choose_beams(bloch, rc, rc.accurate_beams)
-        print(f"  {len(few)} beams for derivatives and {bloch.n_beams} for "
+        print(f"  {n_few} beams for derivatives and {bloch.n_beams} for "
               "comparison with experiment")
     many = bloch.strong_beam_indices
 
@@ -1212,7 +1357,7 @@ def refine_together(here, max_cycles=30):
             start = evaluate(best, t, few)[1] if two_sets else sims[1]
             bloch.strong_beam_indices = few
             raw = find_derivatives(here, best, t, start)
-        raw[n_v] = (sims[2] - sims[0]) / (2*d_t)
+        thickness_derivatives(rc, raw, sims)
         latest = raw
         n_p = n_v + 1
         matrix, total, vector = equations(cbed, rc, moved, raw, shape,
@@ -1324,7 +1469,7 @@ def quick_refit(here, held=(), fresh=False, cycles=8):
         else np.copy(cbed.derivatives)
     damping, failed = 1e-3, 0
     for _ in range(cycles):
-        raw[n_v] = (sims[2] - sims[0]) / (2 * THICKNESS_STEP)
+        thickness_derivatives(rc, raw, sims)
         matrix, total, _ = equations(cbed, rc, moved, raw, shape)
         trial, step = limited_step(basis, rc, best, matrix, total, damping,
                                    held)
@@ -1631,7 +1776,7 @@ def plot_beam_pool(bloch):
     fig, ax = plt.subplots(figsize=(10, 10))
     ax.set_facecolor('black')
     size = np.full(len(g), 8)
-    size[bloch.strong_beam_indices] = 40
+    size[np.concatenate(bloch.strong_beam_indices)] = 40
     ax.scatter(g[:, 0], g[:, 1], s=size, c=g[:, 2], cmap='brg',
                norm=mcolors.Normalize(g[:, 2].min(), g[:, 2].max() + 1e-6))
     ax.annotate("Beam pool", xy=(5, 5), color='white',

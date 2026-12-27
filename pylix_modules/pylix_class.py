@@ -151,6 +151,8 @@ class RunControl:
     # these have default values, so felix.inp does not need them
     image_binning = 1  # n x n pixels are averaged during refinement
     accurate_beams = 0  # see simulate.refine_together
+    fix_along_beam = 0  # 1: coordinates along the beam are not refined
+    thickness_gradient = (0.0, 0.0)  # increase to the top and right edges, A
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 
@@ -251,7 +253,8 @@ class Bloch:
     g_dot_norm: NDArray[np.floating] | None = None
     s_g: NDArray[np.floating] | None = None
     n_beams: int = 0
-    strong_beam_indices: NDArray[np.integer] | None = None
+    strong_beam_indices: list | None = None  # for each part of the pattern
+    common_beams: NDArray[np.integer] | None = None  # output beams etc.
 
 
 # ----------------------------------------------------------------------------
@@ -273,6 +276,7 @@ class Cbed:
 
     valid        : (imgX, imgY, n_out) bool   pixels that are compared
     weight       : (n_out,)   contribution of each pattern, the sum is 1
+    needed       : (imgX, imgY) bool   pixels to simulate, None = all
     distortion   : coefficients of the smooth distortion for all patterns:
                    rows, columns, then (rows, columns) proportional to g
     terms        : (n_terms, imgX, imgY)   orthogonal polynomials for these
@@ -294,6 +298,7 @@ class Cbed:
     # comparison
     valid: NDArray[np.bool_] | None = None
     weight: NDArray[np.floating] | None = None
+    needed: NDArray[np.bool_] | None = None
     distortion: NDArray[np.floating] | None = None
     terms: NDArray[np.floating] | None = None
     g_xy: NDArray[np.floating] | None = None  # g/rms(g) for each pattern
