@@ -33,6 +33,7 @@ import numpy as np
 from pylix_modules import pylix as px  # most calculations found here
 from pylix_modules import simulate as sim  # simulation control and output
 from pylix_modules import strategy as st  # variables, stages and checks
+from pylix_modules import potential as pot  # structure factors and maps
 from pylix_modules import report  # the report, a .pdf
 from pylix_modules import pylix_dicts as fu  # dictionaries
 from pylix_modules import pylix_class as pc  # classes
@@ -185,7 +186,10 @@ def read_inputs(path):
     # crystal variables and basis variables extracted from cif
     cif, xtal, basis = read_crystal(path)
     px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
-    rc.update_from_dict(px.read_inp_file(os.path.join(path, 'felix.inp')))
+    settings = px.read_inp_file(os.path.join(path, 'felix.inp'))
+    rc.update_from_dict(settings)
+    if settings.get('refine_method', 1) != 1:
+        print("  refine_method 0 (parabolas) no longer exists, using least squares")
     rc.iter_count = 0  # initialise iteration count
     rc.warnings = []
 
@@ -304,6 +308,8 @@ if __name__ == '__main__':
         st.run_stages(everything)
         sim.save_structure(xtal, basis, rc)
         st.keep_result(rc)
+        if xtal.structure_factors:
+            pot.save_maps(everything)
         with st.unchanged(everything):
             st.run_checks(everything)
             checks = rc.check_results
@@ -313,13 +319,10 @@ if __name__ == '__main__':
         sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
         sim.print_LACBED(bloch, cbed, rc, 2)  # difference expt-sim
         sim.save_LACBED(xtal, bloch, cbed, rc)
-        if rc.refine_method == 1:
-            sim.print_LACBED(bloch, cbed, rc, 3)  # specific changes
+        sim.print_LACBED(bloch, cbed, rc, 3)  # specific changes
         if rc.pdf_report:
             report.write_report(everything, time.time() - start)
         if rc.plot > 0:
-            for i in range(rc.n_variables):
-                sim.plot_parameter(rc, i)
             if rc.scatter_factor_method > 3:
                 rc.plot = 5
                 px.electron_density(xtal, basis, rc)

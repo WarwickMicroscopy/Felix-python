@@ -58,7 +58,7 @@ CBED  (cbed)
 """
 import numpy as np
 from numpy.typing import NDArray
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 # ----------------------------------------------------------------------------
@@ -128,13 +128,12 @@ class RunControl:
 
     # refinement:
     refine_mode = 'S'
-    refine_method = None
-    refinement_scale = None
     weighting_flag = 0
     precision = None
     correlation_type = None
     atomic_sites = None
-    no_of_ugs = None
+    no_of_ugs = None  # mode A, how many structure factors
+    ug_list = []  # mode A, their indices instead
     same_b = 1  # atoms on a shared site have the same B_iso, 0 = separate
     common_scale = 0  # 1 = one intensity scale for all patterns
     neutral = 1  # the last of charge_sites balances the charge (refine mode J)
@@ -151,7 +150,7 @@ class RunControl:
     pdf_report = 1  # 0 = no report, print the details instead
     # these have default values, so felix.inp does not need them
     image_binning = 1  # n x n pixels are averaged during refinement
-    accurate_beams = 0  # refine_method 1, see simulate.refine_together
+    accurate_beams = 0  # see simulate.refine_together
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 
@@ -170,7 +169,7 @@ class RunControl:
     refined_variable_type: NDArray[np.integer] | None = None
     refined_variable_sigma: NDArray[np.floating] | None = None
     specific: NDArray[np.floating] | None = None  # see specific_changes
-    covariance: NDArray[np.floating] | None = None  # only refine_method 1
+    covariance: NDArray[np.floating] | None = None
     refined_variable_scale: NDArray[np.floating] | None = None
     refined_variable_fom: NDArray[np.floating] | None = None
     lacbed_fit_sigma: NDArray[np.floating] | None = None
@@ -195,6 +194,7 @@ class RunControl:
     atom_refine_flag: NDArray[np.integer] | None = None
     atom_refine_vec: NDArray[np.floating] | None = None
     n_variables: int = 0
+    structure_factor_names: list | None = None  # mode A
     best_fit: float = 0.0
     last_fit: float = 0.0
     best_var: NDArray[np.floating] | None = None
@@ -400,6 +400,7 @@ class Crystal:
                                    microscope frame
     """
     space_group: str = ""
+    structure_factors: list = field(default_factory=list)  # refined, mode A
     space_group_symbol: str = ""  # as written in felix.cif
     chemical_formula: str = ""
     lattice_type: str = ""

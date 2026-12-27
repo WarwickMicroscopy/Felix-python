@@ -10,6 +10,7 @@ from CifFile import CifFile
 import struct
 from pylix_modules import simulate as sim  # simulation control and output
 from pylix_modules import pylix_dicts as fu
+from pylix_modules import potential as pot
 import os
 import sys
 import shutil
@@ -793,7 +794,6 @@ def write_cif(filename, xtal, basis, rc):
     """
     Writes the refined structure.  Refinement does not change the symmetry of
     a site, so the Wyckoff symbols are those of the starting structure.
-    Uncertainties are only known for refine_method 1.
     """
     n = basis.n_atoms
     s_xyz, s_occ, s_b = np.zeros((n, 3)), np.zeros(n), np.zeros(n)
@@ -1276,15 +1276,48 @@ def hkl_make(xtal, hkl, bloch, rc):
     bloch.n_out = len(hkl_output)
 
 
+def structure_factors(xtal, basis, cell, rc, hkl, velocity=None):
+    """
+    Sum of the scattering factors of all atoms in the unit cell, in Angstroms,
+    for a list of indices [n, 3]: the elastic and the absorptive part.
+
+    The absorption of Bird & King needs the electron velocity, without it the
+    second part is zero.  The table is for isotropic B.  It comes from an
+    integral over the plane at right angles to the beam, so for an anisotropic
+    atom we use the mean of U in that plane.
+    """
+    g = hkl @ np.array([xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m])
+    g_mag, back = np.unique(np.round(np.linalg.norm(g, axis=1), 6),
+                            return_inverse=True)
+    elastic = np.zeros(len(g), dtype=np.complex128)
+    absorbed = np.zeros(len(g), dtype=np.complex128)
+    for i in range(basis.n_atoms):
+        f_g = scattering_factor(xtal, basis, rc, g_mag, i)
+        absorbing = {}  # f' for each different B
+        # The Structure Factor Equation
+        for k in np.flatnonzero(cell.basis_atom_index == i):
+            debye_waller = np.einsum('ij,jk,ik->i', g, cell.u_aniso_m[k], g)
+            wave = basis.occupancy[i] * np.exp(
+                -1j * (g @ cell.atom_coordinate[k]) - debye_waller / 2)
+            elastic += f_g[back] * wave
+            if rc.absorption_method == 2 and velocity:
+                # only vibrations at right angles to the beam count
+                b = round(4 * np.pi**2 * (cell.u_aniso_m[k, 0, 0]
+                                          + cell.u_aniso_m[k, 1, 1]), 8)
+                if b not in absorbing:
+                    absorbing[b] = rc.absorption_scale * f_thomas(
+                        g_mag, b, basis.atomic_number[i], velocity)
+                absorbed += absorbing[b][back] * wave
+    return elastic, absorbed
+
+
 def Fg_matrix(xtal, basis, cell, bloch, rc):
     """
     Makes the matrix of structure factors U[g-h] for all pairs of beams in
     the pool, bloch.ug_matrix, size [n_hkl, n_hkl].
 
     The same g-h occurs many times, so each different one is calculated once.
-    The table of absorptive scattering factors is for isotropic B.  They come
-    from an integral over the plane at right angles to the beam, so for an
-    anisotropic atom we use the mean of U in that plane.
+    Structure factors that are refined (mode A) replace the elastic part.
     """
     n = bloch.n_hkl
     index = bloch.hkl_indices.astype(np.int64)
@@ -1293,31 +1326,14 @@ def Fg_matrix(xtal, basis, cell, bloch, rc):
     code = ((diff[:, 0] * span) + diff[:, 1]) * span + diff[:, 2]
     _, first, inverse = np.unique(code, return_index=True, return_inverse=True)
     diff = diff[first]
-    g = diff @ np.array([xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m])
-    g_mag, back = np.unique(np.round(np.linalg.norm(g, axis=1), 6),
-                            return_inverse=True)
-
-    total = np.zeros(len(g), dtype=np.complex128)
-    for i in range(basis.n_atoms):
-        f_g = scattering_factor(xtal, basis, rc, g_mag, i).astype(complex)
-        if rc.absorption_method == 1:  # proportional model
-            f_g *= 1 + 0.01j * rc.absorption_per
-        absorbing = {}  # f + i f' for each different B
-        # The Structure Factor Equation
-        for k in np.flatnonzero(cell.basis_atom_index == i):
-            f_k = f_g
-            if rc.absorption_method == 2:  # Bird & King, Thomas
-                # only vibrations at right angles to the beam count
-                b = round(4 * np.pi**2 * (cell.u_aniso_m[k, 0, 0]
-                                          + cell.u_aniso_m[k, 1, 1]), 8)
-                if b not in absorbing:
-                    absorbing[b] = f_g + 1j * rc.absorption_scale * f_thomas(
-                        g_mag, b, basis.atomic_number[i],
-                        bloch.electron_velocity)
-                f_k = absorbing[b]
-            debye_waller = np.einsum('ij,jk,ik->i', g, cell.u_aniso_m[k], g)
-            total += basis.occupancy[i] * f_k[back] * np.exp(
-                -1j * (g @ cell.atom_coordinate[k]) - debye_waller / 2)
+    total, absorbed = structure_factors(xtal, basis, cell, rc, diff,
+                                        bloch.electron_velocity)
+    if xtal.structure_factors:
+        pot.apply_groups(xtal.structure_factors, diff, total,
+                         xtal.cell_volume / pot.VOLTS)
+    if rc.absorption_method == 1:  # proportional model
+        absorbed = 0.01 * rc.absorption_per * total
+    total = total + 1j * absorbed
 
     # Conversion factor from F_g to U_g
     total *= bloch.relativistic_correction / (np.pi * xtal.cell_volume)

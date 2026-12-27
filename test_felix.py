@@ -18,6 +18,7 @@ from pylix_modules import pylix_dicts as fu
 from pylix_modules import report
 from pylix_modules import simulate as sim
 from pylix_modules import strategy as st
+from pylix_modules import potential as pot
 
 CIF = """data_test
 _chemical_formula_sum 'O3 Sr Ti'
@@ -79,8 +80,6 @@ image_processing = 0
 blur_radius = 0.0
 debug = 0
 refine_mode = 'S'
-refine_method = 1
-refinement_scale = -1.0
 correlation_type = 4
 atomic_sites = [0]
 precision = 0.0005
@@ -491,8 +490,8 @@ def test_common_scale(make):
                       rtol=1e-2)
 
 
-@pytest.mark.parametrize("method, common", [(0, 0), (1, 0), (1, 1)])
-def test_refinement(make, method, common):
+@pytest.mark.parametrize("common", (0, 1))
+def test_refinement(make, common):
     """
     recovers the occupancy, a coordinate and the thickness from patterns
     with noise and a distortion
@@ -516,17 +515,14 @@ def test_refinement(make, method, common):
     everything = make(refine_mode='BC', atomic_sites=[0, 2],
                       initial_thickness=440.0, final_thickness=621.0,
                       image_processing=1, blur_radius=0.7,
-                      refine_method=method, common_scale=common)
+                      common_scale=common)
     rc = everything[6]
     sim.simulate(*everything)
     everything[5].lacbed_expt_raw = data
     sim.refine(*everything)
     error = np.abs(rc.refined_variable - correct)
-    # one at a time stops early when variables are correlated, like the two
-    # coordinates here, so it can't be expected to be as accurate
-    assert np.all(error < ([0.005, 0.005, 0.06, 0.04] if method == 0
-                           else [0.0015, 0.0015, 0.03, 0.02]))
-    assert abs(rc.thickness[rc.best_t] - 530) < (11 if method == 0 else 4)
+    assert np.all(error < [0.0015, 0.0015, 0.03, 0.02])
+    assert abs(rc.thickness[rc.best_t] - 530) < 4
 
 
 def test_uij_is_a_tensor():
@@ -654,6 +650,127 @@ def test_wrong_indices_are_found(make, monkeypatch, wrong):
     assert [r["used"] for r in rows] == ([False, True, False, False]
                                          if wrong else [True])
     assert min(r["misfit"] for r in rows) < 0.05
+
+
+def structure(number_or_name, cell, atoms):
+    """a crystal with these atoms, (atomic number, position, B)"""
+    xtal, basis, rc = crystal(*cell), pc.Basis(), pc.RunControl()
+    position = np.array([a[1] for a in atoms], dtype=float)
+    symmetry(xtal, number_or_name, atoms=position)
+    rc.incident_beam_direction = rc.normal = np.array([1., -1, 0])
+    rc.x_direction, rc.debug, rc.iter_count = np.array([0., 0, 1]), 0, 0
+    rc.scatter_factor_method = rc.plot = 0
+    px.reference_frames(xtal, pc.Cell(), rc)
+    n = basis.n_atoms = len(atoms)
+    basis.atomic_number = np.array([a[0] for a in atoms])
+    basis.atom_label = basis.atom_name = [f"X{k}" for k in range(n)]
+    basis.atom_position, basis.occupancy = position, np.ones(n)
+    basis.mult_occ = np.arange(n)
+    basis.u_aniso = np.array([px.isotropic_u(xtal, a[2] / (8 * np.pi**2))
+                              for a in atoms])
+    return xtal, basis, rc
+
+
+@pytest.mark.parametrize("name, cell", [
+    ("R 3 c", (5.15, 5.15, 13.86, 90, 90, 120)), ("P n m a", (5.4, 7.6, 5.4)),
+    ("P 41 21 2", (5, 5, 7)), ("P 21/c", (5, 6, 7, 90, 100, 90)),
+    ("F d -3 m:1", (5.4, 5.4, 5.4)), ("P 1", (4, 5, 6, 80, 95, 100))])
+def test_equivalent_structure_factors(name, cell):
+    """equivalent reflections, with phases, compared with the sum over atoms"""
+    xtal, basis, rc = structure(name, cell, [
+        (41, (0.02, 0.05, 0.03), 0.4), (8, (0.11, 0.33, 0.07), 0.7)])
+    hkl = pot.reflections(xtal, 2 * np.pi * 0.7)
+    v = pot.coefficients(xtal, basis, rc, hkl)
+    groups = pot.unique_groups(xtal, hkl)
+    found = [tuple(g) for group in groups for g in group.members]
+    assert len(found) == len(set(found))
+    # whatever is not in a group is forbidden
+    rest = [k for k, g in enumerate(hkl) if tuple(g) not in set(found)]
+    assert np.abs(v[rest]).max(initial=0) < 1e-6 * np.abs(v).max()
+    place = {tuple(g): x for g, x in zip(hkl, v)}
+    for group in groups:
+        value = place[group.hkl]
+        group.amplitude, group.phase = abs(value), np.degrees(np.angle(value))
+    assert np.allclose(pot.apply_groups(groups, hkl, np.zeros_like(v), 1), v,
+                       atol=1e-6 * np.abs(v).max())
+    # inversion, or a 2-fold axis or mirror for some, fixes the phases
+    if name in ("P 1", "P n m a", "P 21/c"):
+        assert all(g.fixed_phase == (name != "P 1") for g in groups)
+
+
+def test_potential_maps(tmp_path):
+    """the map in three dimensions and the projection are of the same thing"""
+    xtal, basis, rc = structure("R 3 c", (5.15, 5.15, 13.86, 90, 90, 120), [
+        (41, (0, 0, 0), 0.6), (8, (0.05, 0.34, 0.063), 0.8)])
+    hkl = pot.reflections(xtal, 2 * np.pi * 1.5)
+    v = pot.coefficients(xtal, basis, rc, hkl)
+    path = tmp_path / "map.xplor"
+    values = pot.write_xplor(path, xtal, hkl, v, "test")
+    assert np.argmax(values) == 0 and values.max() > 300  # Nb at 0, 0, 0
+    lines = path.read_text().split("\n")
+    n = values.shape
+    assert [int(x) for x in lines[3].split()] == [
+        x for k in n for x in (k, 0, k - 1)]
+    assert np.isclose(float(lines[7][:12]), values[0, 0, 0], rtol=1e-4)
+    # a point in the cell, by hand
+    r = np.array([5, 9, 21]) / n
+    assert np.isclose(np.sum(v * np.exp(2j * np.pi * hkl @ r)).real,
+                      values[5, 9, 21])
+    # mean of the map along the beam, a line of points
+    axes = np.array([xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m])
+    line = r + np.linspace(0, 1, 200, endpoint=False)[:, None] * [1, -1, 0]
+    mean = np.sum(v * np.exp(2j * np.pi * line @ hkl.T)).real / 200
+    x, y, _ = r @ axes
+    assert np.isclose(pot.projection(xtal, hkl, v, np.array([x]),
+                                     np.array([y]))[0], mean)
+    # Poisson: the density of a charge distribution exp(-g^2/4a) of one
+    # electron has V_g = -e/(eps0 g^2 volume)
+    g2 = np.sum((hkl @ np.array([xtal.ar_vec_m, xtal.br_vec_m,
+                                 xtal.cr_vec_m]))**2, axis=1)
+    one = -180.951 / g2  # e / eps0, volt Angstrom
+    assert np.allclose(pot.electron_density(xtal, hkl, one), 1, rtol=1e-4)
+
+
+def test_structure_factor_refinement(make, tmp_path):
+    """
+    recovers amplitudes and phases that are not those of the structure, and
+    leaves the pattern as it is if they are
+    """
+    settings = dict(refine_mode='A', no_of_ugs=5, image_processing=1,
+                    blur_radius=0.7, common_scale=1, refine_stages=[])
+    plain = make(**settings)
+    groups, plain[0].structure_factors = plain[0].structure_factors, []
+    sim.simulate(*plain)
+    before = np.copy(plain[4].ug_matrix)
+    plain[0].structure_factors = groups
+    sim.simulate(*plain)
+    assert np.allclose(plain[4].ug_matrix, before, atol=1e-7)
+
+    start = make(initial_thickness=530.0, **settings)
+    xtal, basis, rc = start[0], start[1], start[6]
+    names, _ = st.variable_names(basis, rc)
+    amplitude = rc.refined_variable_type == 10
+    assert amplitude.sum() == 5 and 0 < (~amplitude).sum() < 5
+    change = np.where(amplitude, 0.05, 3.0) * np.resize([1, -1, 1], len(names))
+    correct = rc.refined_variable + change
+    data = simulated_experiment(make, correct, **settings)
+    e = make(initial_thickness=533.0, output_folder=str(tmp_path / "out"),
+             **settings)
+    xtal, basis, cell, hkl, bloch, cbed, rc = e
+    sim.simulate(*e)
+    cbed.lacbed_expt_raw = data
+    st.run_stages(e)
+    error = np.abs(rc.best_var - correct)
+    assert np.all(error < 0.2 * np.abs(change)), (names, error)
+    assert np.all(error < 5 * rc.refined_variable_sigma)
+    rows = pot.save_maps(e)
+    files = os.listdir(tmp_path / "out" / os.listdir(tmp_path / "out")[0])
+    assert sum(f.endswith(".xplor") for f in files) == 3
+    x, y = np.meshgrid(np.linspace(0, 4, 9), np.linspace(0, 4, 8))
+    size = pot.map_uncertainty(e, rows, x, y)
+    everything, refined, model, _ = pot.all_reflections(e, rows)
+    image = pot.projection(xtal, everything, refined - model, x, y)
+    assert np.abs(image).max() > 5 * size.mean() > 0
 
 
 def test_total_occupancy(make, tmp_path, capsys):

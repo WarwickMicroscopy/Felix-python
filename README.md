@@ -47,6 +47,7 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `profile_variables` | For the check `'profile'`: which variables, numbered from 1 as in the report. Default: occupancies |
 | `absorption_scale` | Multiplies the Bird & King absorption, default 1 |
 | `atomic_sites = []` | All atoms. Mode C then only refines the occupancy of shared sites, unless `occupancy_sites` is given |
+| `no_of_ugs`, `ug_list` | Mode A: how many structure factors to refine, or which |
 | `pdf_report` | 1 = write the report (default), 0 = print the details on the screen |
 
 | Check | What it does | Time, compared with one refinement |
@@ -66,6 +67,9 @@ In `output_folder`, in a folder with the name of the material:
   of each pattern, correlations, checks, all patterns compared with experiment, the patterns that
   determine each variable, and the settings used
 * `*_refined.cif`: the refined structure, which can be used as the next `felix.cif`
+* mode A: `*_structure_factors.txt`, and three maps of the potential in the unit cell, `*.xplor`, which
+  [VESTA](https://jp-minerals.org/vesta/en/) can read: refined − model, refined − neutral atoms, model − neutral
+  atoms. The report has the same maps, projected along the beam
 * a folder of simulated patterns, `.bin` (float64) and `.png`
 
 The screen only shows progress. `write_flag = 1` prints everything.
@@ -86,7 +90,7 @@ The screen only shows progress. `write_flag = 1` prints everything.
 5. **Comparison.** The figure of merit is the mean over all patterns of (1 − correlation), 0 % is
    perfect. With `common_scale = 1` all patterns have the same intensity scale, so their relative
    intensities count too. One smooth distortion, the same for all patterns, is allowed at a cost.
-6. **Refinement** (`refine_method = 1`) is Levenberg–Marquardt least squares for all variables, the
+6. **Refinement** is Levenberg–Marquardt least squares for all variables, the
    thickness and the distortion together. The derivatives need one simulation for each variable,
    and are corrected after each step (Broyden) rather than calculated again.
 7. **Uncertainties** come from the scatter between patterns. Neighbouring pixels are not independent
@@ -102,6 +106,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/pylix.py` | Files, crystallography, scattering factors, structure factors |
 | `pylix_modules/simulate.py` | Simulation, comparison with experiment, refinement, plots |
 | `pylix_modules/strategy.py` | Choice of variables, stages, test of the indices, checks |
+| `pylix_modules/potential.py` | Refined structure factors, maps of the potential and electron density |
 | `pylix_modules/report.py` | The report |
 | `pylix_modules/pylix_class.py` | The classes that hold the data |
 | `pylix_modules/pylix_dicts.py` | Tables: elements, scattering factors, space groups, step sizes (`delta`) |
@@ -186,6 +191,7 @@ Calculations that do not depend on the experiment.
 | `reference_frames` | The orthogonal, crystal and microscope reference frames, and the reciprocal lattice |
 | `update_coordinates` | Positions and displacement tensors of all atoms in the microscope frame |
 | `hkl_make` | Makes the beam pool: reflections allowed by the lattice centring that are close to the Bragg condition, in order of \|g\| |
+| `structure_factors` | Sum of the scattering factors of all atoms in the unit cell, in Angstroms, for a list of indices [n, 3]: the elastic and the absorptive part |
 | `Fg_matrix` | Makes the matrix of structure factors U[g-h] for all pairs of beams in the pool, bloch.ug\_matrix, size [n\_hkl, n\_hkl] |
 | `deviation_parameter` | Deviation parameters (K^2 - \|K+g\|^2)/2K for all pixels of a pattern of n\_pix x n\_pix, bloch.s\_g, size [n\_pix, n\_pix, n\_hkl], and the wave vector of each pixel |
 
@@ -297,26 +303,20 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `sim_fom` | Simulation and figure of merit for an array of variables |
 | `refine` | One refinement of the variables in rc, ending with a simulation at the best point without binning |
 | `start_refinement` | Prepares the experiment and clears the record of the refinement |
-| `run_refinement` | Starts one of the two methods below, `refine_method` 0 or 1 |
 | `final_simulation` | Simulation of the refined structure with all pixels, for the refined thickness and the values in scan that are close to it |
 
-**One variable at a time, `refine_method = 0`**
-
-| Function | What it does |
-|---|---|
-| `refine_one_by_one` | Finds the minimum for each variable in turn with parabolas |
-| `minimise_variable` | One-dimensional minimum of variable i, from the best point so far |
-
-**All together by least squares, `refine_method = 1`**
+**Least squares**
 
 | Function | What it does |
 |---|---|
 | `simulate_at` | Processed simulations at one point, for t and one step on each side |
 | `find_derivatives` | Derivatives of the patterns for all variables, one simulation for each |
-| `correct_derivatives` | Broyden's method: changes the derivatives as little as possible to agree with the change of the simulation that a step gave |
+| `correct_derivatives` | Broyden's method: changes the derivatives as little as possible to agree with the change of the simulation that a step gave. scale has a typical change of each variable and of the thickness, here their uncertainties |
 | `misfit` | Figure of merit including the penalty for a distortion with coefficients shape, the simulation after the distortion, and the figure of merit of each pattern |
 | `equations` | `normal_equations` for the variables, thickness and distortion, with the penalty |
+| `pattern_parts` | Numbers of the parts of a pattern that count as separate measurements for the uncertainties, None = whole patterns |
 | `limited_step` | Least-squares step from the values in start. A variable at its limit that wants to go further is fixed and the others are calculated again without it |
+| `better_stretch` | The factor for the length of the next step. Least squares does not know the second derivatives of the patterns |
 | `refine_together` | Refines all variables, the thickness and the distortion together by least squares (Levenberg-Marquardt) on the difference between simulation and experiment, see normal\_equations |
 | `quick_refit` | Finds the best values again after something in the model or the data has changed a little, starting from the refined ones and using their derivatives |
 | `specific_changes` | The part of the change of the patterns, dI/dp, that is specific to each variable: what is left when everything that can be imitated by the other variables, thickness and distortion has been taken away |
@@ -352,7 +352,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `plot_beam_pool` | The beam pool, coloured by Laue zone; strong beams are larger |
 | `plot_thickness` | Figure of merit against thickness for all patterns |
 | `plot_progress` | Figure of merit after each cycle |
-| `plot_parameter` | Figure of merit against variable i |
 | `plot_charge_density` | Radial electron density of the core and valence shells |
 | `plot_f_e` | Electron scattering factors |
 | `plot_f_x` | Utility subroutine to plot x-ray scattering factors |
@@ -406,6 +405,30 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `run_checks` | Does the checks in rc.checks after the last stage |
 | `judge` | Warnings that follow from the checks |
 
+### `pylix_modules/potential.py`
+
+Refinement of structure factors (mode A), and the difference of the potential from that of the model and of neutral atoms.
+
+| Function | What it does |
+|---|---|
+| `Group` | A reflection and everything that is equivalent by symmetry |
+| `find_group` | The equivalents of reflection g. With an operation x' = Rx + t the structure factors are related by V[gR] = exp(2 pi i g.t) V[g], and since the potential is real V[-g] is the conjugate of V[g] |
+| `coefficients` | V\_g of the structure in basis, for a list of indices [n, 3], in volts |
+| `reflections` | All indices with \|g\| < limit (including 2 pi), without 000, in order of \|g\|. With zone = [u, v, w] only those at right angles to it |
+| `unique_groups` | Groups of equivalent reflections that contain the indices in hkl |
+| `choose_groups` | The structure factors to refine: rc.ug\_list, or the first rc.no\_of\_ugs in order of \|g\| of those at right angles to the beam |
+| `polar_axes` | Directions in which the origin can be anywhere, e.g. c in R3c |
+| `fix_origin` | In a polar crystal the whole structure can be moved without any effect, so one phase for each polar direction has to stay as it is |
+| `apply_groups` | Replaces the values v of the reflections hkl [n, 3] that are in groups. scale converts volts to the unit of v |
+| `independent_atoms` | The same structure with neutral, spherical atoms |
+| `compare` | Refined structure factors and those of the model, a list of dictionaries |
+| `all_reflections` | Structure factors for a map, [n, 3] indices and three lists: refined, model and neutral atoms |
+| `electron_density` | Structure factors of the electron density, electrons/A^3, for a change v of the potential in volts (Poisson's equation) |
+| `projection` | The mean along the beam at the points x, y (Angstroms, microscope frame) of a function with Fourier coefficients v |
+| `map_uncertainty` | Standard deviation of the projected difference map from the covariance of the refined amplitudes and phases |
+| `write_xplor` | A map of one unit cell with Fourier coefficients v, in the X-PLOR format that VESTA, Chimera, Coot and others read |
+| `save_maps` | Saves the table of structure factors and the maps, next to the refined structure |
+
 ### `pylix_modules/report.py`
 
 Makes the .pdf. Each page has its own function.
@@ -427,6 +450,8 @@ Makes the .pdf. Each page has its own function.
 | `checks_page` | Results of the checks |
 | `compare_pages` | Experiment, simulation and difference of all patterns |
 | `specific_pages` | For each variable, the patterns that say most about it |
+| `structure_factor_page` | Refined structure factors, compared with the model and neutral atoms |
+| `potential_pages` | Maps of the potential along the beam, and of the electron density |
 | `distortion_graph` | Size and direction of the distortion that all patterns share |
 | `settings_page` | The settings in felix.inp |
 | `write_report` | Writes \*\_report.pdf in the folder with the results |
@@ -455,5 +480,7 @@ Please repeat refinements made with these versions. The figure of merit does not
 * Before the `improvements` branch the Bird & King absorption fell off much too quickly with scattering angle:
   the table was read at *s* = *g*/2, but *g* in Felix includes a factor 2&pi;, so it has to be *s* = *g*/4&pi;. The
   tests compare it with a direct integration of the thermal diffuse scattering.
-* Before this version, least squares (`refine_method = 1`) could stop too early, by about one standard deviation,
+* Before this version, least squares could stop too early, by about one standard deviation,
   as the derivative for the convergence angle was not accurate enough.
+* The old method with one variable at a time (`refine_method = 0`, parabolas) has been removed. It needed more
+  simulations when variables are correlated and gave no uncertainties. An old `felix.inp` can still be used.
