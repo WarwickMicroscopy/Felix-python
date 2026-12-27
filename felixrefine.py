@@ -25,12 +25,15 @@ Dependencies:
 # %% modules and subroutines
 
 import os
+import sys
 import time
 import numpy as np
 
 # felix modules
 from pylix_modules import pylix as px  # most calculations found here
 from pylix_modules import simulate as sim  # simulation control and output
+from pylix_modules import strategy as st  # variables, stages and checks
+from pylix_modules import report  # the report, a .pdf
 from pylix_modules import pylix_dicts as fu  # dictionaries
 from pylix_modules import pylix_class as pc  # classes
 
@@ -161,159 +164,9 @@ def find_shared_sites(xtal, basis):
     basis.mult_occ = np.argmax(close, axis=1)  # index of the first one
     basis.site_share = np.copy(basis.occupancy)
     basis.site_occupancy = close @ basis.occupancy
-
-
-def set_up_variables(xtal, basis, rc):
-    """
-    Makes the list of variables to refine:
-    rc.refined_variable         values
-    rc.refined_variable_type    what kind of variable, as follows
-        10 A1 = Ug amplitude *** NOT YET IMPLEMENTED ***
-        11 A2 = Ug phase *** NOT YET IMPLEMENTED ***
-        20 B = atom coordinate
-        21 C = occupancy
-        22 D = isotropic atomic displacement parameters (ADPs)
-        23-28 E = anisotropic ADPs, U11 U22 U33 U12 U13 U23
-        30,31,32 F = lattice parameters
-        33,34,35 G = unit cell angles
-        40 H = convergence angle
-        41 I = accelerating voltage, kV
-        50 K = Kappa
-        51 J = valence electrons
-    rc.refined_variable_scale   initial step
-    rc.atom_refine_flag         the index of the atom in the .cif, -1 if none
-    rc.atom_refine_vec          how it changes, for coordinates and ADPs
-    """
-    modes = {'B': "Atomic Coordinates", 'C': "Occupancies",
-             'D': "Isotropic atomic displacement parameters",
-             'E': "Anisotropic atomic displacement parameters",
-             'J': "valence electron population", 'K': "Kappa",
-             'F': "Lattice Parameters", 'G': "Lattice Angles",
-             'H': "Convergence Angle", 'I': "Accelerating Voltage"}
-    mode = rc.refine_mode
-    if 'A' in mode:
-        raise ValueError("Structure factor refinement not yet implemented")
-    unknown = set(mode) - set(modes) - set('OX')
-    if unknown:
-        raise ValueError(f"Refine mode {unknown} in felix.inp not recognised")
-    for key, text in modes.items():
-        if key in mode:
-            print(f"Refining {text}, {key}")
-    if ('J' in mode or 'K' in mode) and rc.scatter_factor_method < 4:
-        raise ValueError("scatter_factor_method must be 4 or 5 for kappa refinement")
-    sites = list(dict.fromkeys(int(i) for i in np.ravel(rc.atomic_sites)))
-    if set(mode) & set('BCDEJK'):
-        for i in sites:
-            if not 0 <= i < basis.n_atoms:
-                raise ValueError(f"atomic_site {i} selected for refinement but does not exist")
-            print(f"  Refining basis atom {i}, {basis.atom_label[i]}")
-
-    occupied = sites if rc.occupancy_sites is None \
-        else [int(i) for i in np.ravel(rc.occupancy_sites)]
-    variables = []
-
-    def add(value, typ, atom=-1, vec=None):
-        variables.append((value, typ, atom, vec))
-
-    def one_for_each_site(what):
-        """leaves out atoms that share a site with another one in the list"""
-        done = set()
-        for i in sites:
-            if basis.mult_occ[i] in done:
-                print(f"  Shared site: not refining {what} of atom {i}")
-            else:
-                done.add(basis.mult_occ[i])
-                yield i
-
-    def free_occupancies():
-        """
-        The total for a site stays the same, so when all of the atoms on it
-        are in the list the one with the largest occupancy takes up the rest.
-        """
-        for i in occupied:
-            together = np.flatnonzero(basis.mult_occ == basis.mult_occ[i])
-            rest = together[np.argmax(basis.occupancy[together])]
-            if len(together) > 1 and i == rest and set(together) <= set(occupied):
-                print(f"  Atom {i}, {basis.atom_label[i]}, has the rest of the "
-                      "occupancy of its site")
-            else:
-                yield i
-
-    if 'B' in mode:
-        for i in one_for_each_site("coordinates"):
-            moves = px.allowed_moves(xtal, basis.atom_position[i])
-            if len(moves) == 0:
-                print(f"  Atom {i}, {basis.atom_label[i]}, has no free coordinates")
-            for v in moves:
-                add(basis.atom_position[i] @ v, 20, i, v)
-        # in polar space groups moving all atoms together changes nothing, so
-        # one of them has to stay where it is
-        if set(basis.mult_occ[sites]) == set(basis.mult_occ):
-            for axis in px.row_reduce(xtal.symmetry_matrix.mean(axis=0).T)[0]:
-                axis = axis / np.linalg.norm(axis)
-                overlap = [abs(v[3] @ axis) if v[1] == 20 else 0
-                           for v in variables]
-                k = int(np.argmax(overlap))
-                print(f"  Atom {variables[k][2]} fixes the origin along "
-                      f"{np.round(axis, 3)}")
-                del variables[k]
-    if 'C' in mode:
-        for i in (occupied if 'X' in mode else free_occupancies()):
-            add(basis.occupancy[i], 21, i)
-    if 'D' in mode:
-        for i in (one_for_each_site("B_iso") if rc.same_b else sites):
-            add(basis.B_iso[i], 22, i)
-    if 'E' in mode:
-        for i in sites:
-            for k, matrix in px.allowed_u(xtal, basis.atom_position[i]):
-                a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[k]
-                add(basis.u_aniso[i, a, b], 23 + k, i, matrix)
-    if 'F' in mode:
-        for axes in xtal.same_lengths:
-            add((xtal.cell_a, xtal.cell_b, xtal.cell_c)[axes[0]], 30 + axes[0])
-    if 'G' in mode:
-        if not xtal.same_angles:
-            raise ValueError("The unit cell angles are fixed by symmetry")
-        for axes in xtal.same_angles:
-            add((xtal.cell_alpha, xtal.cell_beta,
-                 xtal.cell_gamma)[axes[0]], 33 + axes[0])
-    if 'H' in mode:
-        add(rc.convergence_angle, 40)
-    if 'I' in mode:
-        add(rc.accelerating_voltage_kv, 41)
-    rc.neutral_atom = None
-    charged = sites if rc.charge_sites is None \
-        else [int(i) for i in np.ravel(rc.charge_sites)]
-    if 'J' in mode:
-        # a crystal has no net charge, so one atom has to balance the others
-        if rc.neutral:
-            rc.neutral_atom = charged[-1]
-            print(f"  The charge of atom {charged[-1]}, "
-                  f"{basis.atom_label[charged[-1]]}, balances the others")
-            basis.multiplicity = np.array([px.site_multiplicity(
-                xtal.symmetry_matrix, xtal.symmetry_vector, r)
-                for r in basis.atom_position])
-        for i in charged:
-            if i != rc.neutral_atom:
-                add(basis.pv[i], 51, i)
-    if 'K' in mode:
-        for i in charged:
-            add(basis.kappa[i], 50, i)
-
-    rc.n_variables = len(variables)
-    if rc.n_variables == 0 and 'O' not in mode:
-        raise ValueError("No refinement variables! Check refine_mode in felix.inp")
-    if 'X' in mode and rc.n_variables < 2:
-        raise ValueError(" ## Too few variables to correlate! ##")
-    print(f"Number of independent variables = {rc.n_variables}")
-    rc.refined_variable = np.array([v[0] for v in variables], dtype=float)
-    rc.refined_variable_type = np.array([v[1] for v in variables], dtype=int)
-    rc.atom_refine_flag = [v[2] for v in variables]
-    rc.atom_refine_vec = [v[3] for v in variables]
-    rc.refined_variable_scale = np.array([fu.delta[v[1]] for v in variables])
-    rc.refined_variable_sigma = np.zeros(rc.n_variables)
-    for i in range(rc.n_variables):
-        sim.print_current_var(xtal, basis, rc, i)
+    for i in np.flatnonzero(basis.site_occupancy > 1.001):
+        print(f"  ***The site of atom {i}, {basis.atom_label[i]}, has a total "
+              f"occupancy of {basis.site_occupancy[i]:.3f}***")
 
 
 def read_inputs(path):
@@ -334,6 +187,7 @@ def read_inputs(path):
     px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
     rc.update_from_dict(px.read_inp_file(os.path.join(path, 'felix.inp')))
     rc.iter_count = 0  # initialise iteration count
+    rc.warnings = []
 
     # thickness
     if rc.final_thickness > rc.initial_thickness + rc.delta_thickness \
@@ -393,7 +247,9 @@ def read_inputs(path):
     if 'S' in rc.refine_mode:
         print("Simulation only, S")
     else:
-        set_up_variables(xtal, basis, rc)
+        if rc.refine_stages and not set(rc.refine_mode) & set('OX'):
+            rc.refine_mode = rc.refine_stages[0]
+        st.set_up_variables(xtal, basis, rc)
         print(f"  Using {names[rc.correlation_type]}")
     print(f"{rc.n_thickness} thicknesses: "
           f"{', '.join(f'{t/10:g}' for t in rc.thickness)} nm")
@@ -404,6 +260,9 @@ def read_inputs(path):
 if __name__ == '__main__':
 
     start = time.time()
+    # so that progress can be followed in a log file
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(line_buffering=True)
     print("-----------------------------------------------------------------")
     print(f"felixrefine:  version {px.get_git()[:8]}")
     print("felixrefine:  https://github.com/WarwickMicroscopy/Felix-python")
@@ -431,20 +290,33 @@ if __name__ == '__main__':
         sim.save_LACBED(xtal, bloch, cbed, rc)
 
     else:
+        scan = np.copy(rc.thickness)
         # beam pool and list of patterns
         sim.simulate(*everything)
         sim.load_experiment(bloch, cbed, rc)
-        sim.print_LACBED(bloch, cbed, rc, 1)
         if rc.correlation_type == 6:
             px.read_mask(cbed, bloch, rc)
+        st.compare_symmetry(xtal, rc)
+        if rc.indexing_test:
+            print("Other ways to index the patterns:")
+            st.test_indexing(everything)
+        sim.print_LACBED(bloch, cbed, rc, 1)
+        st.run_stages(everything)
+        sim.save_structure(xtal, basis, rc)
+        st.keep_result(rc)
+        with st.unchanged(everything):
+            st.run_checks(everything)
+            checks = rc.check_results
+        rc.check_results = checks
         print("-------------------------------")
-        sim.refine(*everything)
+        sim.final_simulation(everything, scan)
         sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
         sim.print_LACBED(bloch, cbed, rc, 2)  # difference expt-sim
         sim.save_LACBED(xtal, bloch, cbed, rc)
-        sim.save_structure(xtal, basis, rc)
         if rc.refine_method == 1:
             sim.print_LACBED(bloch, cbed, rc, 3)  # specific changes
+        if rc.pdf_report:
+            report.write_report(everything, time.time() - start)
         if rc.plot > 0:
             for i in range(rc.n_variables):
                 sim.plot_parameter(rc, i)

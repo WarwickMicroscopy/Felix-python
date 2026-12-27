@@ -1,0 +1,194 @@
+# How to refine a structure with Felix
+
+This is a general procedure. Nothing in it depends on one material. The parts where you have to
+decide something are marked **You decide**.
+
+## What you need
+
+| Input | Where it comes from |
+|---|---|
+| Aligned patterns, their indices, lattice and symmetry | `dlacbed_process.py`, then `dlacbed_align.py` |
+| `felix.hkl`, `DM3_*` folder, and an outline `felix.inp` | `dlacbed_felix.py` |
+| Starting structure, `.cif` | **You**: from a database or X-ray refinement. All the elements that may be there must be in the list of atoms, also those that share a site |
+| Accelerating voltage | **You** |
+| Surface normal of the specimen | **You**. The default is the beam direction. It only matters for a tilted specimen |
+| Range of thickness to search | The outline has 30–200 nm. Change it if you know better |
+| Which atoms share a site, starting charges | **You**, only for occupancies and charge |
+
+## Step by step
+
+### 1. Make the input
+
+```
+python dlacbed_process.py
+python dlacbed_align.py
+python dlacbed_felix.py
+```
+
+All three read `d-lacbed.inp`; the last one needs `cif = ...` in it. Then check the lines marked
+`CHECK` in the new `felix.inp`.
+
+The symmetry found by `dlacbed_align.py` is used here. Equivalent patterns were averaged, so only
+one of each set goes into `felix.hkl`. The direction `x_direction` is put along a mirror line, so
+Felix can leave out equivalent pixels. Which pixels are equivalent is decided by Felix from the
+structure, not from the data, since the calculation has to have the symmetry of the model. The two
+should be the same. If not, there is a warning, and that is useful: either the space group in the
+`.cif` is wrong, the specimen was tilted, or the data were averaged with too much symmetry.
+
+### 2. Find the thickness, and test the indices
+
+```python
+refine_stages = ['BDH']
+indexing_test = 1
+checks        = []
+```
+
+The first simulation covers the whole range of thickness. Look at the graph of figure of merit and
+thickness in the report: there should be one clear minimum, not at the end of the range.
+
+The indices are only known to within the symmetry of the *lattice*, which can be higher than that of
+the crystal. For example the positions of the discs are the same for +*c* and −*c* of a polar
+crystal. `indexing_test` compares them and uses the better one. If the starting structure is too
+poor to decide, there is a warning.
+
+With good data and a good structure the figure of merit is 1–5 %. If it is over 20 %, stop and find
+out why before refining anything else: wrong zone axis, thickness range, voltage or structure.
+
+### 3. Structure with neutral atoms: `BDH`
+
+Coordinates, isotropic displacement parameters and the scale of the angles (`convergence_angle`).
+Always refine H; it is known very precisely from the patterns and errors in it affect everything
+else.
+
+### 4. Add one thing at a time
+
+Each stage adds something, and Felix tests if it was worth it by comparing the match of every
+pattern before and after.
+
+| Question | Stages | Other changes to `felix.inp` |
+|---|---|---|
+| Anisotropic displacements | `['BDH', 'BEH']` | |
+| Composition of a shared site | `['BDH', 'BCDH']` | `occupancy_sites` = the atoms on the site |
+| Vacancies on one site | `['BDH', 'BCDH']` | `occupancy_sites = [i]`, one atom, not the others on its site |
+| Charge transfer | `['BDH', 'BDHJ']` | `scatter_factor_method = 4`, `charge_sites`, and starting `_atom_site_pv` in the `.cif` |
+| Charge, and size of the atoms | `['BDH', 'BDHJ', 'BDHJK']` | as above |
+| All of these | `['BDH', 'BDHJ', 'BDHJK', 'BCDHJK']` | as above |
+
+**You decide** what makes sense for the material:
+
+* *Occupancy and B of the same atom* have a similar effect. A light element that replaces another
+  light one, or a small amount of anything, may be impossible to find.
+* *Occupancy and charge.* If the bonding is ignored, its effect may be explained by a false
+  composition. So refine charge before occupancy when both are possible.
+* *Charge* needs starting values: use the ionic model with some covalency, e.g. O with 7 valence
+  electrons (O⁻) and the rest from neutrality. The last atom in `charge_sites` balances the charge
+  of the others. An atom without valence electrons (Li⁺, Mg²⁺) can't be refined and needs a small
+  number such as 0.001, since 0 means a neutral atom.
+* `common_scale = 1` is needed for composition and charge. It is only right for patterns that were
+  processed together from one data set, as `dlacbed_process.py` does. The check `'model'` gives a
+  warning if it is wrong.
+
+### 5. Check the answer
+
+Add
+
+```python
+checks = ['patterns', 'model', 'beams', 'start', 'recover', 'profile']
+```
+
+`'patterns'`, `'model'` and `'beams'` are quick and worth doing every time. The others take about as
+long as the refinement, and are for the final result.
+
+What to look for in the report:
+
+| Sign | Meaning |
+|---|---|
+| *Improvement* less than twice its uncertainty, and only about half of the patterns better | The extra variables are not needed. Don't quote their values as a result |
+| *Specific* less than 10–20 % | The variable can be imitated by others. Look at the correlations: a combination may be known well |
+| *Effect of model* larger than the uncertainty | The real uncertainty is this one |
+| `'beams'` changes something by more than one σ | Increase `min_strong_beams`, `accurate_beams` and `min_reflection_pool` |
+| `'start'` gives another answer | There is more than one minimum, or it had not converged |
+| `'recover'` does not find the known answer | The data can't give this variable, however good the fit looks |
+| `'profile'` is flat | The same |
+
+### 6. Compare models, not only values
+
+A good fit and a small uncertainty do not show that the model is right. If another model is
+chemically possible (vacancies instead of a dopant, an atom on another site, another space group),
+put it in a second `felix.cif` and refine it in the same way. When both have the same figure of
+merit, the data can't tell which is right, and another zone axis or another method is needed.
+
+## An example of `felix.inp`
+
+This is for an oxide with a dopant (atom 3) that shares the site of atom 0, with charge transfer
+between atoms 1 and 2. The lines that change from one material to another are marked `#*`.
+
+```python
+incident_beam_direction = [1, -1, 0]                            #*
+x_direction             = [0, 0, 1]                             #*
+normal                  = [1, -1, 0]                            #*
+convergence_angle       = 0.93565                               #*
+image_radius            = 108                                   #*
+data_symmetry           = 2                                     #*
+accelerating_voltage_kv = 200.0                                 #*
+initial_thickness       = 700.0                                 #*
+final_thickness         = 1600.0                                #*
+delta_thickness         = 25.0
+
+scatter_factor_method   = 4      # 0 without charge
+absorption_method       = 2
+absorption_per          = 0.0
+min_reflection_pool     = 300
+min_strong_beams        = 110
+accurate_beams          = 160
+g_limit                 = 0.0
+debye_waller_constant   = 0.5
+
+image_processing        = 1
+blur_radius             = 1.0
+image_binning           = 2
+correlation_type        = 4
+distortion_sigma        = 1.0
+common_scale            = 1
+weighting_flag          = 1
+
+refine_method           = 1
+refine_mode             = 'BDH'
+refine_stages           = ['BDH', 'BDHJ', 'BDHJK', 'BCDHJK']    #*
+atomic_sites            = []
+occupancy_sites         = [0, 3]                                #*
+charge_sites            = [2, 1]                                #*
+refinement_scale        = -1.0
+precision               = -0.00005
+
+indexing_test           = 1
+checks                  = ['patterns', 'model', 'beams', 'start', 'recover', 'profile']
+
+output_folder           = ''
+write_flag              = 0
+plot                    = 0
+debug                   = 0
+```
+
+## What changes in each stage
+
+Felix does this by itself with `refine_stages`. To do it by hand, change these lines and use
+`*_refined.cif` as the next `felix.cif`, with its thickness and convergence angle.
+
+| Stage | `refine_mode` | `scatter_factor_method` | Thickness | Starting structure |
+|---|---|---|---|---|
+| indices and thickness | – | 0 | whole range | `.cif` |
+| 1 structure | `'BDH'` | 0, neutral atoms | from the search | `.cif` |
+| 2 charge | `'BDHJ'` | 4 | from stage 1 | stage 1, with starting charges |
+| 3 size of the atoms | `'BDHJK'` | 4 | from stage 2 | stage 2 |
+| 4 composition | `'BCDHJK'` | 4 | from stage 3 | stage 3 |
+| final simulation | – | 4 | refined | stage 4, `image_binning = 1` |
+
+## Limits
+
+* The handedness of a chiral crystal can't be found in this way, unless the handedness of the camera
+  image is known.
+* The absorption model only includes thermal diffuse scattering. Static displacements around a
+  dopant are absorbed in B.
+* One zone axis may not be enough. Variables that can't be separated in one zone often can in
+  another.

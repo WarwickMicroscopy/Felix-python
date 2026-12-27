@@ -1,0 +1,677 @@
+# -*- coding: utf-8 -*-
+"""
+The strategy of a refinement: which variables, in what order, and how far the
+answer can be trusted.
+
+set_up_variables  makes the list of variables for a refine_mode
+test_indexing     tries the other ways to index the experimental patterns
+run_stages        several refinements, each one starting from the last
+run_checks        tests of the result, see the dictionary CHECKS
+
+Nothing here is specific to one material.
+"""
+import copy
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from math import comb
+import numpy as np
+from pylix_modules import pylix as px
+from pylix_modules import pylix_dicts as fu
+from pylix_modules import simulate as sim
+
+
+def set_up_variables(xtal, basis, rc):
+    """
+    Makes the list of variables to refine:
+    rc.refined_variable         values
+    rc.refined_variable_type    what kind of variable, as follows
+        10 A1 = Ug amplitude *** NOT YET IMPLEMENTED ***
+        11 A2 = Ug phase *** NOT YET IMPLEMENTED ***
+        20 B = atom coordinate
+        21 C = occupancy
+        22 D = isotropic atomic displacement parameters (ADPs)
+        23-28 E = anisotropic ADPs, U11 U22 U33 U12 U13 U23
+        30,31,32 F = lattice parameters
+        33,34,35 G = unit cell angles
+        40 H = convergence angle
+        41 I = accelerating voltage, kV
+        50 K = Kappa
+        51 J = valence electrons
+    rc.refined_variable_scale   initial step
+    rc.atom_refine_flag         the index of the atom in the .cif, -1 if none
+    rc.atom_refine_vec          how it changes, for coordinates and ADPs
+    """
+    modes = {'B': "Atomic Coordinates", 'C': "Occupancies",
+             'D': "Isotropic atomic displacement parameters",
+             'E': "Anisotropic atomic displacement parameters",
+             'J': "valence electron population", 'K': "Kappa",
+             'F': "Lattice Parameters", 'G': "Lattice Angles",
+             'H': "Convergence Angle", 'I': "Accelerating Voltage"}
+    mode = rc.refine_mode
+    if 'A' in mode:
+        raise ValueError("Structure factor refinement not yet implemented")
+    unknown = set(mode) - set(modes) - set('OX')
+    if unknown:
+        raise ValueError(f"Refine mode {unknown} in felix.inp not recognised")
+    print("Refining " + ", ".join(text for key, text in modes.items()
+                                  if key in mode))
+    if ('J' in mode or 'K' in mode) and rc.scatter_factor_method < 4:
+        raise ValueError("scatter_factor_method must be 4 or 5 for kappa refinement")
+    if rc.atomic_sites is None or np.size(rc.atomic_sites) == 0:
+        rc.atomic_sites = list(range(basis.n_atoms))  # all of them
+        if rc.occupancy_sites is None:  # only if there is a choice of atom
+            rc.occupancy_sites = [i for i in range(basis.n_atoms) if
+                                  np.sum(basis.mult_occ == basis.mult_occ[i]) > 1]
+    sites = list(dict.fromkeys(int(i) for i in np.ravel(rc.atomic_sites)))
+    if set(mode) & set('BCDEJK'):
+        for i in sites:
+            if not 0 <= i < basis.n_atoms:
+                raise ValueError(f"atomic_site {i} selected for refinement but does not exist")
+
+    occupied = sites if rc.occupancy_sites is None \
+        else [int(i) for i in np.ravel(rc.occupancy_sites)]
+    variables = []
+
+    def add(value, typ, atom=-1, vec=None):
+        variables.append((value, typ, atom, vec))
+
+    def one_for_each_site(what):
+        """leaves out atoms that share a site with another one in the list"""
+        done = set()
+        for i in sites:
+            if basis.mult_occ[i] in done:
+                print(f"  Shared site: not refining {what} of atom {i}")
+            else:
+                done.add(basis.mult_occ[i])
+                yield i
+
+    def free_occupancies():
+        """
+        The total for a site stays the same, so when all of the atoms on it
+        are in the list the one with the largest occupancy takes up the rest.
+        """
+        for i in occupied:
+            together = np.flatnonzero(basis.mult_occ == basis.mult_occ[i])
+            rest = together[np.argmax(basis.occupancy[together])]
+            if len(together) > 1 and i == rest and set(together) <= set(occupied):
+                print(f"  Atom {i}, {basis.atom_label[i]}, has the rest of the "
+                      "occupancy of its site")
+            else:
+                yield i
+
+    if 'B' in mode:
+        for i in one_for_each_site("coordinates"):
+            moves = px.allowed_moves(xtal, basis.atom_position[i])
+            if len(moves) == 0:
+                print(f"  Atom {i}, {basis.atom_label[i]}, has no free coordinates")
+            for v in moves:
+                add(basis.atom_position[i] @ v, 20, i, v)
+        # in polar space groups moving all atoms together changes nothing, so
+        # one of them has to stay where it is
+        if set(basis.mult_occ[sites]) == set(basis.mult_occ):
+            for axis in px.row_reduce(xtal.symmetry_matrix.mean(axis=0).T)[0]:
+                axis = axis / np.linalg.norm(axis)
+                overlap = [abs(v[3] @ axis) if v[1] == 20 else 0
+                           for v in variables]
+                k = int(np.argmax(overlap))
+                print(f"  Atom {variables[k][2]} fixes the origin along "
+                      f"{np.round(axis, 3)}")
+                del variables[k]
+    if 'C' in mode:
+        for i in (occupied if 'X' in mode else free_occupancies()):
+            add(basis.occupancy[i], 21, i)
+    if 'D' in mode:
+        for i in (one_for_each_site("B_iso") if rc.same_b else sites):
+            add(basis.B_iso[i], 22, i)
+    if 'E' in mode:
+        for i in sites:
+            for k, matrix in px.allowed_u(xtal, basis.atom_position[i]):
+                a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[k]
+                add(basis.u_aniso[i, a, b], 23 + k, i, matrix)
+    if 'F' in mode:
+        for axes in xtal.same_lengths:
+            add((xtal.cell_a, xtal.cell_b, xtal.cell_c)[axes[0]], 30 + axes[0])
+    if 'G' in mode:
+        if not xtal.same_angles:
+            raise ValueError("The unit cell angles are fixed by symmetry")
+        for axes in xtal.same_angles:
+            add((xtal.cell_alpha, xtal.cell_beta,
+                 xtal.cell_gamma)[axes[0]], 33 + axes[0])
+    if 'H' in mode:
+        add(rc.convergence_angle, 40)
+    if 'I' in mode:
+        add(rc.accelerating_voltage_kv, 41)
+    rc.neutral_atom = None
+    charged = sites if rc.charge_sites is None \
+        else [int(i) for i in np.ravel(rc.charge_sites)]
+    if 'J' in mode:
+        # a crystal has no net charge, so one atom has to balance the others
+        if rc.neutral:
+            rc.neutral_atom = charged[-1]
+            print(f"  The charge of atom {charged[-1]}, "
+                  f"{basis.atom_label[charged[-1]]}, balances the others")
+            basis.multiplicity = np.array([px.site_multiplicity(
+                xtal.symmetry_matrix, xtal.symmetry_vector, r)
+                for r in basis.atom_position])
+        for i in charged:
+            if i != rc.neutral_atom:
+                add(basis.pv[i], 51, i)
+    if 'K' in mode:
+        for i in charged:
+            add(basis.kappa[i], 50, i)
+
+    rc.n_variables = len(variables)
+    if rc.n_variables == 0 and 'O' not in mode:
+        raise ValueError("No refinement variables! Check refine_mode in felix.inp")
+    if 'X' in mode and rc.n_variables < 2:
+        raise ValueError(" ## Too few variables to correlate! ##")
+    rc.refined_variable = np.array([v[0] for v in variables], dtype=float)
+    rc.refined_variable_type = np.array([v[1] for v in variables], dtype=int)
+    rc.atom_refine_flag = [v[2] for v in variables]
+    rc.atom_refine_vec = [v[3] for v in variables]
+    rc.refined_variable_scale = np.array([fu.delta[v[1]] for v in variables])
+    rc.refined_variable_sigma = np.zeros(rc.n_variables)
+    print(f"{rc.n_variables} variables: "
+          + ", ".join(variable_names(basis, rc)[0]))
+    if rc.write_flag > 0 or not rc.pdf_report:
+        for i in range(rc.n_variables):
+            sim.print_current_var(xtal, basis, rc, i)
+
+
+def warn(rc, text):
+    """prints a warning and keeps it for the report"""
+    print(f"  ***{text}***")
+    if text not in rc.warnings:
+        rc.warnings.append(text)
+
+
+# ---------------------------------------------------------------------------
+# indices of the experimental patterns
+# ---------------------------------------------------------------------------
+def compare_symmetry(xtal, rc):
+    """
+    The symmetry of the calculated patterns (from felix.cif, the beam direction
+    and the surface normal) should be the same as that found in the data.
+    """
+    n = len(sim.beam_symmetries(xtal, grid=False))
+    if rc.data_symmetry and n != rc.data_symmetry:
+        why = "the model is too symmetric (space group, or a tilted specimen?)" \
+            if n > rc.data_symmetry else "the data have been averaged with too " \
+            "much symmetry, or x_direction is not along a mirror line"
+        warn(rc, f"The data have {rc.data_symmetry} symmetry operations and the "
+             f"calculation {n}: {why}")
+    return n
+
+
+def possible_indexing(xtal, bloch):
+    """
+    The other ways to index the patterns.  The lattice often has more symmetry
+    than the crystal, e.g. +c and -c of a polar crystal.  Then the positions of
+    the discs can't tell them apart, only the intensities can.
+    Returns 2x2 matrices that turn (x, y), starting with the identity.
+    """
+    g = bloch.g_pool[bloch.hkl_output]
+    direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
+    crystal = [R[:2, :2] for R, _ in sim.beam_symmetries(xtal, grid=False)]
+    found = [np.eye(2)]
+    for swap in (np.eye(2), np.array([[0., 1.], [1., 0.]])):
+        for signs in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+            turn = np.diag(signs).astype(float) @ swap
+            turned = np.column_stack((g[:, :2] @ turn.T, g[:, 2]))
+            index = turned @ direct / (2 * np.pi)
+            if np.abs(index - np.round(index)).max() > 0.1:
+                continue  # not a symmetry of the lattice
+            if not any(np.allclose(turn, R @ other)
+                       for R in crystal for other in found):
+                found.append(turn)
+    return found
+
+
+def paired_difference(cbed, first, second):
+    """
+    Mean of first - second (figures of merit of each pattern) and its standard
+    error from the scatter between patterns.
+    """
+    w, d = cbed.weight, first - second
+    n = max(np.count_nonzero(w), 2)
+    mean = w @ d
+    return mean, np.sqrt(np.sum((w * (d - mean))**2) * n / (n - 1))
+
+
+def test_indexing(here):
+    """
+    Compares the starting simulation with the experiment for each possible
+    way to index the patterns, and uses the best if it is clearly better.
+    Needs cbed.lacbed_sim for a range of thickness.
+    """
+    xtal, bloch, cbed, rc = here[0], here[4], here[5], here[6]
+    present = np.count_nonzero(np.any(cbed.lacbed_expt_raw != 0, axis=(0, 1)))
+    rows, patterns = [], []
+    g = bloch.hkl_indices[bloch.hkl_output]
+    size = bloch.g_pool_mag[bloch.hkl_output]
+    order = np.argsort(size)
+    order = order[size[order] > 1e-6]
+    second = next((k for k in order if np.linalg.matrix_rank(
+        g[[order[0], k]]) == 2), order[0])
+    for turn in possible_indexing(xtal, bloch):
+        same = np.allclose(turn, np.eye(2))
+        n = present if same else sim.load_experiment(bloch, cbed, rc, turn, xtal)
+        new = sim.turned_indices(xtal, bloch.g_pool[bloch.hkl_output], turn)
+        name = "as given" if same else ", ".join(
+            f"{px.hkl_string(g[k])} becomes {px.hkl_string(new[k])}"
+            for k in dict.fromkeys((int(order[0]), int(second))))
+        if n < 0.8 * present:
+            print(f"  {name}: not tried, too few patterns ({n})")
+            continue
+        cbed.distortion = None
+        sim.start_refinement(here)
+        fom = sim.figure_of_merit(bloch, cbed, rc)
+        rows.append(dict(name=name, turn=turn, misfit=fom,
+                         thickness=rc.thickness[rc.best_t], used=False))
+        patterns.append(rc.fom_array[rc.best_t])
+        print(f"  Indices {name}: figure of merit {100*fom:.2f}%, "
+              f"{rc.thickness[rc.best_t]/10:.0f} nm")
+    best = int(np.argmin([row["misfit"] for row in rows]))
+    ranked = np.argsort([row["misfit"] for row in rows])
+    if len(rows) > 1:
+        gain, error = paired_difference(cbed, patterns[ranked[1]],
+                                        patterns[ranked[0]])
+        if gain < 2 * error:
+            warn(rc, "The starting structure can't tell which indexing is right. "
+                 "The indices are used as given; try again with a better model")
+            best = 0
+        elif best:
+            warn(rc, f"The patterns have been indexed again: {rows[best]['name']}")
+    rows[best]["used"] = True
+    if best:
+        sim.load_experiment(bloch, cbed, rc, rows[best]["turn"], xtal)
+    else:
+        sim.load_experiment(bloch, cbed, rc)
+    cbed.distortion = None
+    rc.indexing = rows
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# stages
+# ---------------------------------------------------------------------------
+@dataclass
+class Stage:
+    """The result of one refinement."""
+    mode: str
+    note: str = ""
+    labels: list = field(default_factory=list)
+    keys: list = field(default_factory=list)  # (type, atom, number)
+    values: np.ndarray | None = None
+    sigma: np.ndarray | None = None
+    thickness: float = 0.0
+    thickness_sigma: float = 0.0
+    misfit: float = 0.0
+    patterns: np.ndarray | None = None
+    gain: float | None = None  # compared with the stage before
+    gain_error: float = 0.0
+    better: int = 0  # number of patterns that match better
+    log: list = field(default_factory=list)
+    simulations: int = 0
+    seconds: float = 0.0
+
+
+def variable_names(basis, rc):
+    """
+    Short names for all the variables, and keys that identify them in
+    different stages: (type, atom, number).
+    """
+    names, keys = [], []
+    for i in range(rc.n_variables):
+        typ, atom = int(rc.refined_variable_type[i]), rc.atom_refine_flag[i]
+        name = {20: "", 21: "occupancy", 22: "B", 30: "a", 31: "b", 32: "c",
+                33: "alpha", 34: "beta", 35: "gamma", 40: "convergence angle",
+                41: "voltage", 50: "kappa", 51: "valence"}.get(typ)
+        if typ == 20:
+            v = rc.atom_refine_vec[i]
+            axis = np.flatnonzero(np.abs(v) > 1e-6)
+            name = "".join("xyz"[k] for k in axis)
+        elif name is None:
+            name = "U" + ("11", "22", "33", "12", "13", "23")[typ - 23]
+        number = sum(k[:2] == (typ, atom) for k in keys)
+        keys.append((typ, atom, number))
+        names.append(f"{basis.atom_label[atom]} {name}" if atom >= 0 else name)
+    return names, keys
+
+
+def run_stages(here):
+    """
+    Refines the modes in rc.refine_stages one after the other, or just
+    rc.refine_mode.  Each stage starts from the result of the one before, and
+    the improvement of each pattern shows if the extra variables are needed.
+
+    With several stages, the ones before the first that refines charge (J, K)
+    use neutral atoms, to have something to compare the charge with.
+    """
+    xtal, basis, cell, hkl, bloch, cbed, rc = here
+    modes = list(rc.refine_stages) or [rc.refine_mode]
+    method = rc.scatter_factor_method
+    charged = [bool(set(mode) & set("JK")) for mode in modes]
+    results = rc.stages = []
+    for n, mode in enumerate(modes):
+        start, count = time.time(), rc.iter_count
+        neutral = method > 3 and any(charged) and not any(charged[:n+1])
+        rc.scatter_factor_method = 0 if neutral else method
+        rc.refine_mode = mode
+        stage = Stage(mode, note="neutral atoms" if neutral else "")
+        print("-------------------------------")
+        print(f"Stage {n+1} of {len(modes)}: {mode}  {stage.note}")
+        if n:
+            rc.thickness = np.array([rc.refined_thickness])
+            rc.n_thickness = 1
+            bloch.strong_beam_indices = None  # choose for this structure
+            basis.B_iso = px.equivalent_b(xtal, basis.u_aniso)
+            set_up_variables(xtal, basis, rc)
+        sim.start_refinement(here)
+        sim.run_refinement(here)
+        if rc.refine_method == 0:  # what the other method keeps by itself
+            sim.sim_fom(*here, rc.best_var)
+            rc.fit_log.pop(), rc.param_log.pop()
+            rc.pattern_fom = rc.fom_array[rc.best_t]
+            rc.refined_thickness = float(rc.thickness[rc.best_t])
+        stage.labels, stage.keys = variable_names(basis, rc)
+        stage.values = np.copy(rc.best_var)
+        stage.sigma = np.copy(rc.refined_variable_sigma)
+        stage.thickness = rc.refined_thickness
+        stage.thickness_sigma = rc.thickness_sigma
+        stage.misfit, stage.patterns = rc.best_fit, np.copy(rc.pattern_fom)
+        stage.log = list(rc.fit_log)
+        stage.simulations = rc.iter_count - count
+        stage.seconds = time.time() - start
+        text = f"Stage {n+1}: figure of merit {100*stage.misfit:.3f}%"
+        if n:
+            last = results[-1]
+            stage.gain, stage.gain_error = paired_difference(
+                cbed, last.patterns, stage.patterns)
+            present = cbed.weight > 0
+            stage.better = int(np.sum((stage.patterns < last.patterns)[present]))
+            text += (f", improved by {100*stage.gain:.3f} +/- "
+                     f"{100*stage.gain_error:.3f}%, {stage.better} of "
+                     f"{present.sum()} patterns are better")
+            extra = [k for k in stage.keys if k not in last.keys]
+            # the chance that this many patterns are better by accident
+            n_p = int(present.sum())
+            chance = sum(comb(n_p, k) for k in
+                         range(stage.better, n_p + 1)) / 2**n_p
+            if extra and stage.gain < 2 * stage.gain_error and chance > 0.02:
+                warn(rc, f"The extra variables of stage {n+1} ({mode}) don't "
+                     "improve the fit significantly")
+        print(text)
+        results.append(stage)
+    if len(modes) > 1:
+        rc.scatter_factor_method = method
+    limits(rc, basis)
+    return results
+
+
+def limits(rc, basis):
+    """warnings about the values of the variables after the last stage"""
+    names, _ = variable_names(basis, rc)
+    typical = {22: (0.05, 3.0), 50: (0.8, 1.2)}
+    for i, name in enumerate(names):
+        value, typ = rc.best_var[i], rc.refined_variable_type[i]
+        low, high = typical.get(typ, (-np.inf, np.inf))
+        if not low <= value <= high:
+            warn(rc, f"{name} = {value:.3g} is not a likely value")
+        if any(sim.variable_check(value + d, typ)[0] == value
+               for d in (-1e-4, 1e-4)):
+            warn(rc, f"{name} = {value:.3g} is at the end of its range")
+        if rc.specific is not None and rc.specific[i] < 0.1:
+            warn(rc, f"{name}: only {100*rc.specific[i]:.0f}% of its effect is "
+                 "different from that of the other variables together")
+
+
+# ---------------------------------------------------------------------------
+# checks
+# ---------------------------------------------------------------------------
+@contextmanager
+def unchanged(here):
+    """everything has its old value again afterwards"""
+    xtal, basis, cell, hkl, bloch, cbed, rc = here
+    saved = [copy.deepcopy(vars(x)) if x is xtal or x is basis
+             else dict(vars(x)) for x in here]
+    lists = {k: list(v) for k, v in vars(rc).items()
+             if k in ("fit_log", "param_log") and v is not None}
+    try:
+        yield
+    finally:
+        warnings = rc.warnings
+        for x, old in zip(here, saved):
+            vars(x).clear()
+            vars(x).update(old)
+        for k, v in lists.items():
+            setattr(rc, k, v)
+        rc.warnings = warnings
+
+
+def more_beams(here, factor):
+    """uses a larger pool and more strong beams"""
+    bloch, rc = here[4], here[6]
+    rc.min_strong_beams = int(factor * max(rc.min_strong_beams,
+                                           rc.accurate_beams))
+    rc.accurate_beams = 0
+    rc.min_reflection_pool = int(factor * max(rc.min_reflection_pool,
+                                              rc.min_strong_beams))
+    bloch.hkl_indices = bloch.strong_beam_indices = None
+
+
+def simulated_data(here):
+    """
+    Makes experimental data from the refined structure: more beams, the same
+    noise, background, distortion and missing pixels as the real data.
+    """
+    cbed, rc = here[5], here[6]
+    n = rc.image_binning
+    with unchanged(here):
+        more_beams(here, 1.4)
+        shape = np.zeros(0) if rc.best_distortion is None \
+            else rc.best_distortion
+        clean = sim.apply_distortion(cbed, rc, sim.simulate_at(
+            here, rc.best_var, rc.refined_thickness)[1], shape)
+        data = np.zeros_like(cbed.lacbed_expt)
+        random = np.random.default_rng(1)
+        common = sim.one_scale(cbed, clean) if rc.common_scale else None
+        for j in np.flatnonzero(cbed.weight):
+            ok, real = cbed.valid[:, :, j], cbed.lacbed_expt[:, :, j]
+            s = clean[:, :, j]
+            a = np.polyfit(s[ok], real[ok], 1)[0] if common is None else common
+            new = a * s + real[ok].mean() - a * s[ok].mean()
+            new += random.normal(0, sim.noise_level(real, ok), new.shape)
+            data[:, :, j] = np.where(real == 0, 0, np.where(new == 0, 1e-6, new))
+        full = np.repeat(np.repeat(data, n, axis=0), n, axis=1)
+        full[cbed.lacbed_expt_raw == 0] = 0
+    return full
+
+
+def away(here, seed):
+    """
+    A different starting point: every variable 5 sigma (at least a tenth of the
+    usual step) from the refined value, up or down, and 3 nm of thickness.
+    """
+    basis, rc = here[1], here[6]
+    size = np.maximum(5 * rc.refined_variable_sigma,
+                      0.1 * rc.refined_variable_scale)
+    size = np.minimum(size, 3 * rc.refined_variable_scale)
+    signs = np.random.default_rng(seed).choice([-1, 1], len(size))
+    return sim.within_limits(basis, rc, rc.best_var + signs * size)
+
+
+def full_refit(here, start):
+    """a complete refinement from other values"""
+    rc = here[6]
+    rc.refined_variable = np.array(start)
+    rc.thickness = np.array([rc.refined_thickness + 30.0])
+    rc.n_thickness = 1
+    sim.start_refinement(here)
+    sim.run_refinement(here)
+    return rc.best_var, rc.refined_thickness, rc.best_fit, rc.pattern_fom
+
+
+def check_patterns(here):
+    """leaves out a quarter of the patterns in turn"""
+    cbed, rc = here[5], here[6]
+    used = np.flatnonzero(cbed.weight)
+    for part in range(4):
+        with unchanged(here):
+            weight = np.copy(cbed.weight)
+            weight[used[part::4]] = 0
+            cbed.weight = weight / weight.sum()
+            yield (f"without patterns {part+1}, {part+5}, ...",
+                   *sim.quick_refit(here))
+
+
+OWN_SCALE = "a separate scale for each pattern"
+
+
+def check_model(here):
+    """changes what is assumed to be known: absorption, blur, tables, scale"""
+    basis, xtal, cbed, rc = here[1], here[0], here[5], here[6]
+    changes = []
+    if rc.absorption_method == 2:
+        changes += [(f"absorption {100*x:+.0f}%", dict(absorption_scale=(1 + x)
+                     * rc.absorption_scale)) for x in (-0.1, 0.1)]
+    if rc.image_processing:
+        changes += [(f"blur {x:+.1f} pixels", dict(blur_radius=max(
+            rc.blur_radius + x, 0))) for x in (-0.2, 0.2)]
+    if rc.common_scale:
+        changes += [(OWN_SCALE, dict(common_scale=0))]
+    other = {0: 1, 1: 0, 2: 0, 3: 0, 4: 5, 5: 4}[rc.scatter_factor_method]
+    names = ("Kirkland", "Lobato", "Peng", "Doyle & Turner", "Coppens", "Bunge")
+    changes += [(f"scattering factors of {names[other]}",
+                 dict(scatter_factor_method=other))]
+    for name, new in changes:
+        with unchanged(here):
+            for key, value in new.items():
+                setattr(rc, key, value)
+            try:
+                yield (name, *sim.quick_refit(
+                    here, fresh="blur_radius" in new))
+            except (ValueError, KeyError) as error:
+                print(f"  {name}: not possible, {error}")
+
+
+def check_beams(here):
+    """1.5 times as many beams"""
+    with unchanged(here):
+        more_beams(here, 1.5)
+        result = sim.quick_refit(here)
+        yield (f"{here[4].n_beams} strong beams", *result)
+
+
+def check_start(here):
+    """the whole refinement again, from a different starting point"""
+    with unchanged(here):
+        yield ("different start", *full_refit(here, away(here, 1)))
+
+
+def check_recover(here):
+    """
+    Simulated data, with known values (the refined ones), refined from a
+    different starting point.  Shows if the method can find the right answer.
+    """
+    cbed, rc = here[5], here[6]
+    data = simulated_data(here)
+    with unchanged(here):
+        start = away(here, 2)
+        cbed.lacbed_expt_raw = data
+        yield ("simulated data", *full_refit(here, start))
+
+
+def check_profile(here):
+    """
+    Keeps one variable at different values while the others are refined.  The
+    range over which the misfit hardly changes is what the data allow.
+    """
+    rc = here[6]
+    chosen = [int(i) - 1 for i in rc.profile_variables]
+    if not chosen:
+        chosen = list(np.flatnonzero(rc.refined_variable_type == 21)) \
+            or [int(np.argmin(rc.specific))]
+    names, _ = variable_names(here[1], rc)
+    for i in chosen:
+        for k in (-4, -2, 2, 4):
+            with unchanged(here):
+                values = np.copy(rc.best_var)
+                values[i] += k * rc.refined_variable_sigma[i]
+                rc.best_var = sim.within_limits(here[1], rc, values)
+                if rc.best_var[i] != values[i]:
+                    continue
+                yield (f"{names[i]} = {values[i]:.4g}",
+                       *sim.quick_refit(here, held=[i]))
+
+
+CHECKS = {'patterns': check_patterns, 'model': check_model,
+          'beams': check_beams, 'start': check_start,
+          'recover': check_recover, 'profile': check_profile}
+
+
+def keep_result(rc):
+    """the values after the last stage, to compare the checks with"""
+    rc.best_var_final = np.copy(rc.best_var)
+    rc.sigma_final = np.copy(rc.refined_variable_sigma)
+    rc.misfit_final = rc.best_fit
+
+
+def run_checks(here):
+    """
+    Does the checks in rc.checks after the last stage.  Each gives values of
+    the variables, which are kept with the misfit in the list rc.check_results.
+    """
+    cbed, rc = here[5], here[6]
+    unknown = set(rc.checks) - set(CHECKS)
+    if unknown:
+        raise ValueError(f"checks {sorted(unknown)} in felix.inp not known, "
+                         f"they are {list(CHECKS)}")
+    rc.check_results = []
+    if not rc.checks:
+        return []
+    if rc.refine_method != 1:
+        warn(rc, "The checks need refine_method 1")
+        return []
+    reference = np.copy(rc.pattern_fom)
+    for kind in rc.checks:
+        print("-------------------------------")
+        print(f"Check '{kind}': {' '.join(CHECKS[kind].__doc__.split())}")
+        for name, values, t, fom, patterns in CHECKS[kind](here):
+            change = (values - rc.best_var_final) \
+                / np.maximum(rc.sigma_final, 1e-30)
+            gain, error = paired_difference(cbed, patterns, reference)
+            rc.check_results.append(dict(
+                kind=kind, name=name, values=np.copy(values), thickness=t,
+                misfit=fom, worse=gain, error=error, change=change))
+            worst = int(np.argmax(np.abs(change)))
+            print(f"  {name}: figure of merit {100*fom:.3f}%, largest change "
+                  f"{change[worst]:+.1f} sigma, "
+                  f"{variable_names(here[1], rc)[0][worst]}")
+    judge(here)
+    return rc.check_results
+
+
+def judge(here):
+    """warnings that follow from the checks"""
+    rc = here[6]
+    names, _ = variable_names(here[1], rc)
+    limit = {'patterns': 3, 'model': 2, 'beams': 1, 'start': 1, 'recover': 3}
+    text = {'patterns': "depends on which patterns are used",
+            'model': "changes with {}",
+            'beams': "needs more beams",
+            'start': "depends on the starting point",
+            'recover': "is not found correctly from simulated data"}
+    for row in rc.check_results:
+        for i in np.flatnonzero(np.abs(row["change"])
+                                > limit.get(row["kind"], np.inf)):
+            warn(rc, f"{names[i]} {text[row['kind']].format(row['name'])} "
+                 f"({row['change'][i]:+.1f} sigma)")
+        if row["name"] == OWN_SCALE:  # always better, but not by this much
+            if row["misfit"] < 0.7 * rc.misfit_final:
+                warn(rc, "The patterns are not on the same intensity scale: "
+                     "use common_scale = 0")
+        elif row["kind"] == "model" and row["worse"] < -max(
+                3 * row["error"], 0.02 * rc.misfit_final):
+            warn(rc, f"The fit is better with {row['name']}")

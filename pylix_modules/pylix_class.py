@@ -141,6 +141,14 @@ class RunControl:
     charge_sites = None  # atoms for modes J and K, None = atomic_sites
     occupancy_sites = None  # atoms for mode C, None = atomic_sites
     output_folder = ''  # for results; '' is the folder with felix.inp
+    # refinement strategy, see strategy.py
+    refine_stages = []  # refine modes, one after the other; [] = refine_mode only
+    checks = []  # tests of the result
+    profile_variables = []  # for the check 'profile', numbers from 1
+    indexing_test = 0  # 1 = try the other ways to index the patterns
+    data_symmetry = 0  # number of symmetry operations of the data, 0 = unknown
+    absorption_scale = 1.0  # multiplies the Bird & King absorption
+    pdf_report = 1  # 0 = no report, print the details instead
     # these have default values, so felix.inp does not need them
     image_binning = 1  # n x n pixels are averaged during refinement
     accurate_beams = 0  # refine_method 1, see simulate.refine_together
@@ -171,6 +179,19 @@ class RunControl:
     refined_thickness: float = 0.0
     neutral_atom: int | None = None  # balances the charge of the others
     best_distortion: NDArray[np.floating] | None = None
+    thickness_sigma: float = 0.0
+    correlation: NDArray[np.floating] | None = None  # between variables
+    pattern_fom: NDArray[np.floating] | None = None  # of each pattern
+    blur_fitted: bool = False
+    # for the report, see strategy.py
+    stages: list | None = None
+    thickness_scan: tuple | None = None  # thickness, figure of merit
+    check_results: list | None = None
+    indexing: list | None = None
+    warnings: list | None = None
+    best_var_final: NDArray[np.floating] | None = None
+    sigma_final: NDArray[np.floating] | None = None
+    misfit_final: float = 0.0
     atom_refine_flag: NDArray[np.integer] | None = None
     atom_refine_vec: NDArray[np.floating] | None = None
     n_variables: int = 0
@@ -266,6 +287,7 @@ class Cbed:
     lacbed_fit: NDArray[np.floating] | None = None  # simulation, as compared
     lacbed_diff: NDArray[np.floating] | None = None  # difference sim:expt
     lacbed_sig: NDArray[np.floating] | None = None  # signature
+    derivatives: NDArray[np.floating] | None = None  # dI/dp, dI/dt
     lacbed_mask_i: NDArray[np.floating] | None = None  # masks for i
     lacbed_mask_j: NDArray[np.floating] | None = None  # masks for j
     correlation_matrix: NDArray[np.floating] | None = None  # correlations 
@@ -283,6 +305,7 @@ class Cbed:
 @dataclass
 class Cif:
     # basis:
+    """What was read from felix.cif, one attribute for each item."""
     atom_site_b_iso_or_equiv = None
     atom_site_aniso_label = None
     atom_site_aniso_type_symbol = None
