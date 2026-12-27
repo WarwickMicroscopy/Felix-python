@@ -15,7 +15,9 @@ import felixrefine as felix
 from pylix_modules import pylix as px
 from pylix_modules import pylix_class as pc
 from pylix_modules import pylix_dicts as fu
+from pylix_modules import report
 from pylix_modules import simulate as sim
+from pylix_modules import strategy as st
 
 CIF = """data_test
 _chemical_formula_sum 'O3 Sr Ti'
@@ -128,6 +130,42 @@ def test_absorption():
     s = np.array([0, .125, .25, .5])
     f = px.f_thomas(4 * np.pi * s, 0.5, 38, 2.0845e8)
     assert np.allclose(f, [0.2155, 0.2113, 0.2010, 0.1725], rtol=0.03)
+
+
+def test_absorption_integral():
+    """
+    f' = (2h/mv) times the integral of f(s/2+s') f(s/2-s') (1 - exp(-2B(s'^2
+    - s^2/4))) over all s', done numerically without the table of Thomas
+    """
+    r = np.concatenate([[0], np.geomspace(1e-3, 12, 400)])
+    r, dr = (r[1:] + r[:-1]) / 2, np.diff(r)
+    angle = (np.arange(60) + 0.5) * np.pi / 60
+    x, y = np.outer(r, np.cos(angle)), np.outer(r, np.sin(angle))
+    v = 2.0845e8
+    for z, b in ((8, 0.7), (22, 0.4), (41, 0.45), (79, 0.6)):
+        for s in (0, 0.25, 0.5, 1.0):
+            f1, f2 = [px.f_kirkland(z, 4 * np.pi * np.hypot(s/2 + a, y).ravel())
+                      .reshape(x.shape) for a in (x, -x)]
+            integral = np.sum(f1 * f2 * (r * dr)[:, None] * (1 - np.exp(
+                -2 * b * (r[:, None]**2 - s**2 / 4)))) * 2 * np.pi / 60
+            f = 2 * 6.62607e-34 / (9.10938e-31 * v) * 1e10 * integral
+            assert np.isclose(px.f_thomas(np.array([4 * np.pi * s]), b, z, v)[0],
+                              f, rtol=0.03), (z, s)
+
+
+def test_absorption_of_anisotropic_atoms(make):
+    """only vibrations at right angles to the beam matter for absorption"""
+    def absorption(along, across):
+        xtal, basis, cell, hkl, bloch, cbed, rc = e = make()
+        # the beam is along x.  Not O2, two atoms turned by 90 degrees
+        basis.u_aniso[:4] = np.diag([along, across, across])
+        sim.simulate(*e)
+        zone = bloch.hkl_indices[:, 0] == 0
+        u = bloch.ug_matrix[np.ix_(zone, zone)]
+        return np.linalg.norm(u - u.conj().T)
+    first = absorption(0.005, 0.005)
+    assert np.isclose(absorption(0.010, 0.005), first, rtol=1e-3)
+    assert absorption(0.005, 0.010) > 1.15 * first
 
 
 def test_symop_convert():
@@ -504,3 +542,138 @@ def test_uij_is_a_tensor():
     px.update_coordinates(xtal, cell)
     assert np.allclose(cell.u_aniso_m[0], 0.01 * np.eye(3))
     assert abs(np.linalg.det(xtal.t_mat_o2m) - 1) < 1e-9
+
+
+def simulated_experiment(make, correct, noise=2e4, **changes):
+    """patterns with noise, for the values correct of the variables"""
+    truth = make(initial_thickness=530.0, **changes)
+    xtal, basis, cell, hkl, bloch, cbed, rc = truth
+    rc.refined_variable = np.array(correct)
+    sim.update_variables(xtal, basis, rc)
+    sim.simulate(*truth)
+    return np.random.default_rng(1).poisson(np.maximum(
+        sim.processed_simulation(cbed, rc, 0), 0) * noise + 10).astype(float)
+
+
+SETTINGS = dict(refine_mode='BCH', atomic_sites=[0, 2], image_processing=1,
+                blur_radius=0.7, common_scale=1)
+
+
+def test_derivatives_of_the_figure_of_merit(make):
+    """
+    agree with numerical ones, away from the minimum.  (With large steps the
+    one for the convergence angle can have the wrong sign.)
+    """
+    data = simulated_experiment(make, [0, 0.512, 0.6, 1, 0.6], **SETTINGS)
+    here = make(initial_thickness=533.0, **SETTINGS)
+    cbed, rc = here[5:]
+    sim.simulate(*here)
+    cbed.lacbed_expt_raw = data
+    sim.start_refinement(here)
+    cbed.distortion = shape = np.zeros_like(cbed.distortion)
+    values = np.array([0.001, 0.513, 0.62, 0.98, 0.601])
+
+    def cost(x):
+        s = sim.simulate_at(here, x, 533.0)
+        return sim.misfit(cbed, rc, s[1], shape), s
+    (_, moved, _), sims = cost(values)
+    raw = sim.find_derivatives(here, values, 533.0, sims[1])
+    total = sim.equations(cbed, rc, moved, raw, shape)[1]
+    for i, d in enumerate((1e-4, 1e-4, 1e-3, -1e-3, 1e-4)):
+        x = np.copy(values)
+        x[i] += d
+        y = 2 * values - x
+        if np.any(sim.within_limits(here[1], rc, y) != y):
+            continue
+        slope = (cost(x)[0][0] - cost(y)[0][0]) / (2 * d)
+        assert np.isclose(-total[i], slope, rtol=0.05), i
+
+
+def test_stages_checks_and_report(make, tmp_path, monkeypatch):
+    """a whole refinement as in felixrefine.py, with every check"""
+    correct = [0, 0.512, 0.6, 0.6]
+    settings = {**SETTINGS, 'occupancy_sites': [0, 1], 'atomic_sites': [0, 2]}
+    data = simulated_experiment(make, correct, **settings)
+    e = make(initial_thickness=440.0, final_thickness=621.0, plot=0,
+             refine_stages=['BH', 'BCH'], checks=list(st.CHECKS),
+             data_symmetry=1, output_folder=str(tmp_path / "out"), **settings)
+    xtal, basis, cell, hkl, bloch, cbed, rc = e
+    monkeypatch.chdir(tmp_path)
+    scan = np.copy(rc.thickness)
+    sim.simulate(*e)
+    cbed.lacbed_expt_raw = data
+    first, last = st.run_stages(e)
+    assert len(first.keys) + 1 == len(last.keys)
+    assert last.gain > 2 * last.gain_error and last.better >= 5
+    st.keep_result(rc)
+    k = list(rc.refined_variable_type).index(21)
+    occupancy = np.copy(basis.occupancy)
+    assert abs(occupancy[1] - 0.4) < 0.03 or abs(occupancy[1] - 0.6) < 0.03
+    with st.unchanged(e):
+        results = st.run_checks(e)
+    assert np.array_equal(basis.occupancy, occupancy)
+    assert {r["kind"] for r in results} == set(st.CHECKS)
+    for r in results:
+        if r["kind"] == "start":  # finds the same answer
+            assert np.all(np.abs(r["change"]) < 1), r
+        if r["kind"] == "profile":
+            assert r["worse"] > 0 and abs(r["change"][k]) > 1.5
+    # the data were made with 70 beams and are not the same with 105
+    assert any("needs more beams" in text for text in rc.warnings)
+    rc.check_results = results
+    st.compare_symmetry(xtal, rc)  # there are mirrors in this crystal
+    assert any("symmetry" in text for text in rc.warnings)
+    sim.final_simulation(e, scan)
+    path = report.write_report(e, 1.0)
+    assert open(path, "rb").read(4) == b"%PDF" and os.path.getsize(path) > 5e4
+
+
+@pytest.mark.parametrize("wrong", (False, True))
+def test_wrong_indices_are_found(make, monkeypatch, wrong):
+    """the sign of l of a polar crystal can only come from the intensities"""
+    data = simulated_experiment(make, [0.512, 0.6], refine_mode='BH',
+                                atomic_sites=[2])
+    e = make(refine_mode='BH', atomic_sites=[2], initial_thickness=450.0,
+             final_thickness=600.0)
+    xtal, basis, cell, hkl, bloch, cbed, rc = e
+    sim.simulate(*e)
+    images = {}
+    for j, g in enumerate(bloch.hkl_indices[bloch.hkl_output]):
+        for sign in (1, -1):  # the crystal has a mirror, k = -k
+            image = data[:, :, j] if sign == 1 else data[:, ::-1, j]
+            h, k, l = int(g[0]), sign * int(g[1]), int(g[2])
+            if wrong:  # l is up in the images
+                image, l = image[::-1], -l
+            images.setdefault((h, k, l), image)
+    monkeypatch.setattr(sim, "find_experiment", lambda rc: {g: g for g in images})
+    monkeypatch.setattr(px, "read_dm3", lambda g, *_: images[g])
+    sim.load_experiment(bloch, cbed, rc)
+    rows = st.test_indexing(e)
+    # a and c are nearly the same, so they could also be the other way round
+    # (the right ones don't have enough patterns for the others)
+    assert [r["used"] for r in rows] == ([False, True, False, False]
+                                         if wrong else [True])
+    assert min(r["misfit"] for r in rows) < 0.05
+
+
+def test_total_occupancy(make, tmp_path, capsys):
+    """more than one atom on a site gives a warning"""
+    make()
+    assert "total occupancy" not in capsys.readouterr().out
+    text = (tmp_path / "felix.cif").read_text()
+    (tmp_path / "felix.cif").write_text(text.replace("0 0 0 0.3 0.6", "0 0 0 0.35 0.6"))
+    felix.read_inputs(str(tmp_path))
+    assert "total occupancy of 1.05" in capsys.readouterr().out
+
+
+def test_readme_lists_every_function():
+    folder = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(folder, "README.md"), encoding="utf-8") as f:
+        readme = f.read()
+    files = ["felixrefine.py"] + [os.path.join("pylix_modules", f) for f in os.listdir(
+        os.path.join(folder, "pylix_modules")) if f.endswith(".py")]
+    for name in files:
+        with open(os.path.join(folder, name), encoding="utf-8") as f:
+            for found in re.findall(r"^(?:def|class) (\w+)", f.read(), re.M):
+                assert f"`{found}`" in readme, f"{found} in {name}"
+

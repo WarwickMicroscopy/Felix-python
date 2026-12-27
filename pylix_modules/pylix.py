@@ -830,8 +830,8 @@ def write_cif(filename, xtal, basis, rc):
     cell = [xtal.cell_a, xtal.cell_b, xtal.cell_c, *np.degrees(
         [xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma])]
     unit = isotropic_u(xtal, 1.0)
-    u_eq = np.trace(basis.u_aniso @ np.linalg.inv(unit), axis1=1, axis2=2) / 3
-    b_iso = 8 * np.pi**2 * u_eq
+    b_iso = equivalent_b(xtal, basis.u_aniso)
+    u_eq = b_iso / (8 * np.pi**2)
     extra = rc.scatter_factor_method > 3
     known = basis.wyckoff is not None and len(basis.wyckoff) == n
     lines = ["data_felix", "_audit_creation_method 'Felix, Bloch wave refinement'",
@@ -960,6 +960,12 @@ def isotropic_u(xtal, u_iso):
     """
     unit = xtal.t_mat_cr2or / np.linalg.norm(xtal.t_mat_cr2or, axis=0)
     return u_iso * (unit.T @ unit)
+
+
+def equivalent_b(xtal, u):
+    """equivalent isotropic B for a set of tensors U_ij, size [n, 3, 3]"""
+    inverse = np.linalg.inv(isotropic_u(xtal, 1.0))
+    return 8 * np.pi**2 * np.trace(u @ inverse, axis1=1, axis2=2) / 3
 
 
 def row_reduce(matrix):
@@ -1168,6 +1174,7 @@ def reference_frames(xtal, cell, rc):
 
 def update_coordinates(xtal, cell):
     # put the crystal in the micrcoscope reference frame, in Å
+    """positions and displacement tensors of all atoms in the microscope frame"""
     cell.atom_coordinate = (cell.atom_position[:, 0, np.newaxis]*xtal.a_vec_m +
                             cell.atom_position[:, 1, np.newaxis]*xtal.b_vec_m +
                             cell.atom_position[:, 2, np.newaxis]*xtal.c_vec_m)
@@ -1275,7 +1282,9 @@ def Fg_matrix(xtal, basis, cell, bloch, rc):
     the pool, bloch.ug_matrix, size [n_hkl, n_hkl].
 
     The same g-h occurs many times, so each different one is calculated once.
-    Absorption uses the equivalent isotropic B of each atom, as the tables do.
+    The table of absorptive scattering factors is for isotropic B.  They come
+    from an integral over the plane at right angles to the beam, so for an
+    anisotropic atom we use the mean of U in that plane.
     """
     n = bloch.n_hkl
     index = bloch.hkl_indices.astype(np.int64)
@@ -1293,19 +1302,22 @@ def Fg_matrix(xtal, basis, cell, bloch, rc):
         f_g = scattering_factor(xtal, basis, rc, g_mag, i).astype(complex)
         if rc.absorption_method == 1:  # proportional model
             f_g *= 1 + 0.01j * rc.absorption_per
-        elif rc.absorption_method == 2:  # Bird & King, Thomas
-            members = cell.basis_atom_index == i
-            u_eq = np.trace(cell.u_aniso_m[members][0]) / 3
-            f_g = f_g + 1j * f_thomas(g_mag, 8 * np.pi**2 * u_eq,
-                                      basis.atomic_number[i],
-                                      bloch.electron_velocity)
+        absorbing = {}  # f + i f' for each different B
         # The Structure Factor Equation
-        site = np.zeros(len(g), dtype=np.complex128)
         for k in np.flatnonzero(cell.basis_atom_index == i):
+            f_k = f_g
+            if rc.absorption_method == 2:  # Bird & King, Thomas
+                # only vibrations at right angles to the beam count
+                b = round(4 * np.pi**2 * (cell.u_aniso_m[k, 0, 0]
+                                          + cell.u_aniso_m[k, 1, 1]), 8)
+                if b not in absorbing:
+                    absorbing[b] = f_g + 1j * rc.absorption_scale * f_thomas(
+                        g_mag, b, basis.atomic_number[i],
+                        bloch.electron_velocity)
+                f_k = absorbing[b]
             debye_waller = np.einsum('ij,jk,ik->i', g, cell.u_aniso_m[k], g)
-            site += np.exp(-1j * (g @ cell.atom_coordinate[k])
-                           - debye_waller / 2)
-        total += f_g[back] * site * basis.occupancy[i]
+            total += basis.occupancy[i] * f_k[back] * np.exp(
+                -1j * (g @ cell.atom_coordinate[k]) - debye_waller / 2)
 
     # Conversion factor from F_g to U_g
     total *= bloch.relativistic_correction / (np.pi * xtal.cell_volume)
@@ -1448,6 +1460,7 @@ def f_peng(z, g_pool_mag):
 
 
 def electron_configuration(Z):
+    """shells and numbers of electrons of a neutral atom"""
     occ = {}
     remaining = Z
 
@@ -1481,6 +1494,7 @@ def electron_configuration(Z):
 
 def core_valence(occ, Z):
     # only include occupied orbitals
+    """divides the electrons of an atom into core and valence shells"""
     orbitals = [o for o in occ if occ[o] > 0]
     max_n = max(int(o[0]) for o in orbitals)
 
@@ -1501,6 +1515,7 @@ def core_valence(occ, Z):
 
 def orb(Z):
     # gives lists of orbitals, core and valence, pc and pv
+    """the core and valence orbitals of an element, for the kappa formalism"""
     occ = electron_configuration(Z)
     core, valence = core_valence(occ, Z)
     pc = sum(occ[o] for o in core)
@@ -1856,6 +1871,7 @@ def read_dm3(file_path, x, debug):
 
 def get_git():
     # Search PATH first (works on Linux, macOS, and Windows when PATH is correct)
+    """the version of the code, the git commit"""
     git_exe = shutil.which('git')
 
     # If not on PATH, try common install locations per platform

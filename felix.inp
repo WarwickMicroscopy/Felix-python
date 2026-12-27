@@ -76,6 +76,27 @@ common_scale: 1 = one intensity scale for all patterns, so their relative intens
     Only for patterns that were measured and processed together.  Gives more information
     about occupancies and charge.  0 = each pattern has its own scale (default)
 
+refine_stages: several refinements, each starts from the result of the one before,
+    e.g. ['BDH', 'BCDH'].  Replaces refine_mode.  Shows if each stage is an improvement.  If a
+    later stage refines charge (J, K) the ones before use neutral atoms, for comparison
+indexing_test: 1 = also try the other ways to index the patterns that the lattice allows,
+    e.g. +c and -c of a polar crystal, and use the best.  0 = use the indices as given (default)
+data_symmetry: number of symmetry operations found in the data by dlacbed_align.py.  Gives a
+    warning if the calculation is different.  0 = unknown (default)
+checks: tests of the result, any of
+    'patterns'  leave out a quarter of the patterns, four times
+    'model'     change absorption, blur, scattering factors and intensity scale
+    'beams'     more beams
+    'start'     start from another point
+    'recover'   refine simulated data, to see if it gives the known answer
+    'profile'   keep a variable at different values.  profile_variables = the numbers of
+                the variables, from 1 as in the report (default: the occupancies)
+    e.g. ['patterns', 'model', 'beams'].  [] = none (default)
+absorption_scale: multiplies the Bird & King absorption (default 1)
+An empty list [] for atomic_sites means all atoms.  Mode C then only uses shared sites
+pdf_report: 1 = *_report.pdf with all details of the refinement (default), 0 = on the screen
+    See docs/refinement_guide.md for the way to use all this
+
 output_folder: where results are saved, e.g. 'D:/results'.  '' = the folder with felix.inp
     After a refinement this includes the refined structure, *_refined.cif
 

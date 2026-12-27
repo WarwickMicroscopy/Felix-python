@@ -1,0 +1,535 @@
+# -*- coding: utf-8 -*-
+"""
+The report of a refinement, a .pdf with
+
+- the result, its uncertainties, and warnings
+- the stages of the refinement, and whether each one was an improvement
+- progress, thickness, and the match of each pattern
+- correlations between the variables
+- the checks (see strategy.py)
+- experiment, simulation and difference for every pattern
+- the part of the patterns that determines each variable
+- the settings that were used
+
+write_report is called at the end by felixrefine.py.
+"""
+import os
+import textwrap
+import time
+import numpy as np
+from matplotlib.backends.backend_pdf import PdfPages
+from matplotlib.colors import LinearSegmentedColormap
+from matplotlib.figure import Figure
+from matplotlib.ticker import FormatStrFormatter, LogLocator, NullFormatter
+from pylix_modules import pylix as px
+from pylix_modules import simulate as sim
+from pylix_modules import strategy as st
+
+INK, GREY, LINE = '#191919', '#666666', '#d9d9d9'
+BLUE, ORANGE, RED = '#257de0', '#f47230', '#dc3c3d'
+blues = LinearSegmentedColormap.from_list(
+    'blues', ['#eaf3fe', '#9dc8f7', '#338ced', '#1757ac', '#0e3d7e'])
+diverging = LinearSegmentedColormap.from_list(
+    'diverging', ['#0f4a96', '#6aabf1', '#efefef', '#f08c8c', '#a81f20'])
+A4 = (8.27, 11.69)
+
+
+class Pages:
+    """text and tables that run from one page to the next"""
+
+    def __init__(self, pdf):
+        self.pdf, self.fig, self.y = pdf, None, 0.0
+
+    def new(self, title):
+        self.close()
+        self.title = title
+        self.fig = Figure(figsize=A4)
+        self.fig.text(0.08, 0.95, title, size=16, color=INK, weight='bold')
+        self.y = 0.92
+
+    def close(self):
+        if self.fig is not None:
+            self.pdf.savefig(self.fig)
+            self.fig = None
+
+    def space(self, height):
+        """starts a new page if there is less than this, a fraction of a page"""
+        if self.y - height < 0.05:
+            title = self.title.removesuffix(', continued') + ', continued'
+            self.new(title)
+
+    def text(self, text, size=9, color=INK, weight='normal', gap=0.0):
+        self.y -= gap
+        for part in str(text).split('\n'):
+            for line in textwrap.wrap(part, int(860 / size)) or ['']:
+                self.space(0.02)
+                self.fig.text(0.08, self.y, line, size=size, color=color,
+                              weight=weight, va='top')
+                self.y -= 0.00195 * size
+        self.y -= 0.004
+
+    def heading(self, text):
+        self.space(0.10)
+        self.text(text, 11, weight='bold', gap=0.012)
+
+    def table(self, header, rows, widths, size=8):
+        """widths are fractions of the page; numbers are on the right"""
+        left = 0.08 + np.concatenate(([0], np.cumsum(widths)[:-1]))
+
+        def line(items, y, **style):
+            for k, item in enumerate(items):
+                right = k > 0 and not isinstance(item, Left)
+                self.fig.text(left[k] + (widths[k] - 0.012 if right else 0), y,
+                              str(item), size=size, va='top',
+                              ha='right' if right else 'left', **style)
+
+        def head():
+            line(header, self.y, color=GREY)
+            self.y -= 0.0165
+            self.rule()
+        self.space(0.05)
+        head()
+        for row in rows:
+            page = self.fig
+            self.space(0.02)
+            if self.fig is not page:
+                head()
+            line(row, self.y, color=INK)
+            self.y -= 0.0155
+        self.y -= 0.008
+
+    def rule(self):
+        ax = self.fig.add_axes([0.08, self.y + 0.002, 0.84, 0.0005])
+        ax.axhline(0, color=LINE, linewidth=0.8)
+        ax.axis('off')
+
+    def axes(self, height, left=0.14, width=0.78, below=0.05):
+        """a graph below the text so far"""
+        self.space(height + below)
+        self.y -= height
+        ax = self.fig.add_axes([left, self.y, width, height])
+        self.y -= below
+        tidy(ax)
+        return ax
+
+
+class Left(str):
+    """a word in a table that is on the left of its column"""
+
+
+def tidy(ax):
+    """thin grey axes"""
+    for side in ('top', 'right'):
+        ax.spines[side].set_visible(False)
+    for side in ('left', 'bottom'):
+        ax.spines[side].set_color(LINE)
+    ax.tick_params(labelsize=8, colors=GREY, length=3)
+    ax.grid(True, color='#eeeeee', linewidth=0.6)
+    ax.set_axisbelow(True)
+
+
+def digits(sigma):
+    """number of decimals for a value with this uncertainty"""
+    return int(np.clip(1 - np.floor(np.log10(max(sigma, 1e-9))), 0, 6))
+
+
+def number(value, sigma):
+    """a value with the decimals that its uncertainty allows"""
+    return f"{value:.{digits(sigma) if sigma > 0 else 4}f}"
+
+
+def summary(page, here, seconds):
+    """first page: structure, variables, warnings"""
+    xtal, basis, cell, hkl, bloch, cbed, rc = here
+    page.new(f"{xtal.chemical_formula}: refinement report")
+    page.text(f"{time.strftime('%d %B %Y, %H:%M')}.  Felix {px.get_git()[:8]}.  "
+              f"{seconds/60:.1f} minutes, {rc.iter_count} simulations.", 8, GREY)
+    page.text(rc.path, 8, GREY)
+    n_patterns = np.count_nonzero(cbed.weight)
+    page.table(("Figure of merit, thickness", ""), [
+        ("Figure of merit as refined, mean of all patterns",
+         f"{100*rc.misfit_final:.3f} %"),
+        ("The same with all pixels", f"{100*rc.best_fit:.3f} %"),
+        ("Thickness", f"{rc.refined_thickness/10:.2f} +/- "
+         f"{rc.thickness_sigma/10:.2f} nm" if rc.refine_method else
+         f"{rc.refined_thickness/10:.1f} nm"),
+        ("Patterns", n_patterns),
+        ("Space group", f"{xtal.space_group}, number {xtal.space_group_number}"),
+        ("Beam direction, x direction", f"{px_vector(rc.incident_beam_direction)}, "
+         f"{px_vector(rc.x_direction)}"),
+        ("Remaining distortion", f"{np.linalg.norm(rc.best_distortion):.2f} pixels"
+         if rc.best_distortion is not None else "none")], (0.45, 0.39))
+
+    page.heading("Refined variables")
+    names, _ = st.variable_names(basis, rc)
+    results = rc.check_results or []
+    model = [r["change"] for r in results if r["kind"] in ("model", "beams")]
+    rows = []
+    for i, name in enumerate(names):
+        s = rc.sigma_final[i]
+        rows.append((i + 1, Left(name), number(rc.best_var_final[i], s),
+                     number(s, s) if s > 0 else "-",
+                     f"{100*rc.specific[i]:.0f} %" if rc.specific is not None else "-",
+                     number(np.abs(model)[:, i].max() * s, s) if model else "-"))
+    page.table(("", Left("variable"), "value", "uncertainty", "specific",
+                "effect of model"), rows, (0.05, 0.25, 0.14, 0.14, 0.11, 0.15))
+    page.text("Uncertainty: one standard deviation, from the scatter between "
+              "patterns. It does not include errors of the model; 'effect of "
+              "model' is the largest change found by the checks 'model' and "
+              "'beams'. Specific: the part of the effect of a variable that "
+              "can't be imitated by the others.", 8, GREY)
+
+    page.heading("Structure")
+    extra = rc.scatter_factor_method > 3
+    b = px.equivalent_b(xtal, basis.u_aniso)
+    rows = []
+    for j in range(basis.n_atoms):
+        r = basis.atom_position[j]
+        row = [basis.atom_label[j], *(f"{x:.5f}" for x in r),
+               f"{basis.occupancy[j]:.3f}", f"{b[j]:.3f}"]
+        if extra:
+            charge = basis.atomic_number[j] - basis.pc[j] - basis.pv[j]
+            row += [f"{basis.pv[j]:.3f}", f"{basis.kappa[j]:.3f}", f"{charge:+.2f}"]
+        rows.append(row)
+    page.table(("atom", "x", "y", "z", "occupancy", "B") +
+               (("valence", "kappa", "charge") if extra else ()), rows,
+               (0.08,) + (0.095,) * (8 if extra else 5))
+
+    page.heading("Please look at")
+    for text in rc.warnings or ["Nothing: no problems were found."]:
+        page.text("-  " + text, 9)
+
+
+def px_vector(v):
+    """a vector of indices as text, [1 -1 0]"""
+    return "[" + " ".join(f"{x:g}" for x in v) + "]"
+
+
+def stages_page(page, here):
+    """what each stage achieved, and the values after each"""
+    rc = here[6]
+    page.new("Stages")
+    if rc.indexing:
+        page.heading("Indices of the patterns")
+        page.table(("indices", "figure of merit", "thickness", ""), [
+            (r["name"], f"{100*r['misfit']:.2f} %", f"{r['thickness']/10:.0f} nm",
+             "used" if r["used"] else "") for r in rc.indexing],
+            (0.42, 0.16, 0.14, 0.1))
+    rows = []
+    for n, s in enumerate(rc.stages):
+        rows.append((n + 1, Left(s.mode), Left(s.note), len(s.values),
+                     f"{100*s.misfit:.3f} %", "" if s.gain is None else
+                     f"{100*s.gain:.3f} +/- {100*s.gain_error:.3f} %",
+                     "" if s.gain is None else
+                     f"{s.better} of {np.count_nonzero(here[5].weight)}",
+                     s.simulations, f"{s.seconds:.0f} s"))
+    page.heading("Improvement")
+    page.table(("", Left("mode"), Left(""), "variables", "figure of merit",
+                "improvement", "patterns better", "simulations", "time"), rows,
+               (0.03, 0.09, 0.11, 0.08, 0.12, 0.16, 0.13, 0.09, 0.06), 7.5)
+    page.text("An improvement less than twice its uncertainty is not "
+              "significant, unless nearly all patterns are better: the extra "
+              "variables are then not needed.", 8, GREY)
+    if len(rc.stages) > 1:
+        keys, labels = [], {}
+        for s in rc.stages:
+            for key, label in zip(s.keys, s.labels):
+                labels[key] = label
+                keys += [] if key in keys else [key]
+        rows = [["thickness (nm)"] + [f"{s.thickness/10:.1f}" for s in rc.stages]]
+        for key in keys:
+            row = [labels[key]]
+            for s in rc.stages:
+                k = s.keys.index(key) if key in s.keys else None
+                row.append("" if k is None else
+                           px.with_uncertainty(s.values[k], s.sigma[k], 4))
+            rows.append(row)
+        page.heading("Values after each stage")
+        width = min(0.6 / len(rc.stages), 0.14)
+        page.table(["variable"] + [f"{n+1}: {s.mode}" for n, s in
+                                   enumerate(rc.stages)], rows,
+                   [0.22] + [width] * len(rc.stages))
+    page.space(0.32)
+    page.heading("Figure of merit after each cycle")
+    page.y -= 0.01
+    ax = page.axes(0.17)
+    start = 0
+    for n, s in enumerate(rc.stages):
+        x = np.arange(start, start + len(s.log))
+        ax.plot(x, 100 * np.array(s.log), 'o-', color=BLUE, markersize=4,
+                linewidth=1.5)
+        if n:
+            ax.axvline(start - 0.5, color=LINE, linewidth=0.8)
+        ax.annotate(f"{n+1}: {s.mode}", (start - 0.4, 1.02), size=8, color=INK,
+                    xycoords=('data', 'axes fraction'))
+        start += len(s.log)
+    logs = np.concatenate([s.log for s in rc.stages])
+    if logs.max() > 5 * logs.min():
+        ax.set_yscale('log')
+        # 1, 2, 5, 10 rather than powers of ten
+        ax.yaxis.set_major_locator(LogLocator(subs=(1, 2, 3, 5)))
+        ax.yaxis.set_major_formatter(FormatStrFormatter('%g'))
+        ax.yaxis.set_minor_formatter(NullFormatter())
+    ax.set_xlabel("cycle", size=8, color=GREY)
+    ax.set_ylabel("%", size=8, color=GREY)
+    if rc.thickness_scan is not None:
+        page.space(0.27)
+        page.heading("Figure of merit and thickness, first comparison")
+        ax = page.axes(0.17)
+        t, fom = rc.thickness_scan
+        ax.plot(t / 10, 100 * fom, 'o-', color=BLUE, markersize=4, linewidth=1.5)
+        ax.set_xlabel("nm", size=8, color=GREY)
+        ax.set_ylabel("%", size=8, color=GREY)
+
+
+def pattern_scales(cbed):
+    """scale of each pattern, experiment/simulation, relative to the mean"""
+    scale = np.full(len(cbed.weight), np.nan)
+    for j in np.flatnonzero(cbed.weight):
+        ok = cbed.valid[:, :, j]
+        scale[j] = np.polyfit(cbed.lacbed_fit[:, :, j][ok],
+                              cbed.lacbed_expt[:, :, j][ok], 1)[0]
+    return scale / sim.one_scale(cbed, cbed.lacbed_fit)
+
+
+def patterns_page(page, here):
+    """figure of merit and scale of each pattern, on the reciprocal lattice"""
+    bloch, cbed, rc = here[4:]
+    page.new("Match of each pattern")
+    g = bloch.g_pool[bloch.hkl_output] / (2 * np.pi)
+    foms = 100 * rc.fom_array[rc.best_t]
+    used = cbed.weight > 0
+    scale = pattern_scales(cbed)
+    spread = max(np.nanmax(np.abs(scale - 1)), 0.05)
+    for k, (title, value, colours, limits_) in enumerate((
+            ("Figure of merit, %", foms, blues, (0, foms[used].max())),
+            ("Intensity, experiment/simulation", scale, diverging,
+             (1 - spread, 1 + spread)))):
+        ax = page.fig.add_axes([0.08 + 0.45 * k, 0.55, 0.38, 0.34])
+        # x is up and y to the right, as in the patterns
+        dots = ax.scatter(g[used, 1], g[used, 0], c=value[used], s=110,
+                          cmap=colours, vmin=limits_[0], vmax=limits_[1],
+                          edgecolors=GREY, linewidths=0.5)
+        ax.set_aspect('equal', adjustable='datalim')
+        ax.set_title(title, size=9, color=INK, loc='left')
+        tidy(ax)
+        ax.set_xlabel("1/\u00c5", size=8, color=GREY)
+        bar = page.fig.colorbar(dots, ax=ax, orientation='horizontal',
+                                fraction=0.04, pad=0.12)
+        bar.outline.set_visible(False)
+        bar.ax.tick_params(labelsize=8, colors=GREY)
+    page.y = 0.5
+    order = [j for j in np.argsort(-foms) if used[j]]
+    indices = bloch.hkl_indices[bloch.hkl_output]
+    page.heading("Worst first")
+    half = (len(order) + 1) // 2
+    cells = [(" ".join(map(str, indices[j])), f"{foms[j]:.2f}",
+              f"{scale[j]:.2f}", f"{100*cbed.weight[j]:.1f}") for j in order]
+    cells += [("",) * 4] * (2 * half - len(order))
+    page.table((Left("h k l"), "merit, %", "intensity", "weight, %",
+                Left("    h k l"), "merit, %", "intensity", "weight, %"),
+               [a + (Left(4*" " + b[0]),) + b[1:] for a, b in
+                zip(cells[:half], cells[half:])],
+               (0.11, 0.09, 0.09, 0.09, 0.15, 0.09, 0.09, 0.09), 7.5)
+    page.text("Intensity: scale of the experiment divided by that of the "
+              "simulation. With one scale for all patterns (common_scale = 1) "
+              "values far from 1 show a wrong structure factor; without it "
+              "they are ignored in the refinement.", 8, GREY)
+
+
+def matrix_picture(ax, values, columns, rows, limit, text):
+    """a table coloured by value, with numbers"""
+    ax.imshow(values, cmap=diverging, vmin=-limit, vmax=limit, aspect='auto')
+    ax.grid(False)
+    ax.set_xticks(range(len(columns)), columns, rotation=90)
+    ax.set_yticks(range(len(rows)), rows)
+    ax.tick_params(labelsize=7, colors=INK, length=0)
+    for (i, j), x in np.ndenumerate(values):
+        ax.text(j, i, text.format(x), ha='center', va='center', size=6.5,
+                color='white' if abs(x) > 0.65 * limit else INK)
+    for side in ax.spines.values():
+        side.set_visible(False)
+
+
+def correlation_page(page, here):
+    """correlations between the variables"""
+    rc = here[6]
+    names, _ = st.variable_names(here[1], rc)
+    page.new("Correlations between the variables")
+    n = len(names)
+    height = min(0.03 * n + 0.05, 0.6)
+    page.y -= height
+    ax = page.fig.add_axes([0.24, page.y, 0.68, height])
+    matrix_picture(ax, rc.correlation, names, names, 1.0, "{:.2f}")
+    page.y -= 0.17
+    pairs = [(abs(rc.correlation[i, j]), i, j) for i in range(n)
+             for j in range(i) if abs(rc.correlation[i, j]) > 0.9]
+    if pairs:
+        page.text("Pairs above 0.9 can hardly be told apart: only a combination "
+                  "of the two is well determined.", 9)
+        for _, i, j in sorted(pairs, reverse=True):
+            page.text(f"{names[i]} and {names[j]}: {rc.correlation[i, j]:.2f}", 9)
+
+
+def checks_page(page, here):
+    """results of the checks"""
+    rc = here[6]
+    names, _ = st.variable_names(here[1], rc)
+    page.new("Checks")
+    for kind in dict.fromkeys(r["kind"] for r in rc.check_results):
+        page.text(f"{kind}: {' '.join(st.CHECKS[kind].__doc__.split())}", 8)
+    rows = rc.check_results
+    page.table(("check", "figure of merit", "worse by", "thickness"), [
+        (r["name"], f"{100*r['misfit']:.3f} %",
+         f"{100*r['worse']:+.3f} +/- {100*r['error']:.3f} %",
+         f"{r['thickness']/10:.2f} nm") for r in rows], (0.38, 0.15, 0.2, 0.11))
+    page.text("Changes of the variables, in units of their uncertainty", 10,
+              weight='bold', gap=0.01)
+    others = [r for r in rows if r["kind"] != "profile"]
+    if others:
+        height = 0.022 * len(others)
+        page.space(height + 0.16)
+        page.y -= height
+        ax = page.fig.add_axes([0.32, page.y, 0.60, height])
+        matrix_picture(ax, np.array([r["change"] for r in others]), names,
+                       [r["name"] for r in others], 3.0, "{:+.1f}")
+        page.y -= 0.17
+    profiles = [r for r in rows if r["kind"] == "profile"]
+    for name in dict.fromkeys(r["name"].split(" = ")[0] for r in profiles):
+        points = [(float(r["name"].split(" = ")[1]), r["worse"], r["error"])
+                  for r in profiles if r["name"].startswith(name + " = ")]
+        i = names.index(name)
+        points = np.array(sorted(points + [(rc.best_var_final[i], 0.0, 0.0)]))
+        page.space(0.27)
+        page.text(f"{name}: change of the figure of merit when it is kept at "
+                  "other values and the rest is refined", 9, GREY)
+        ax = page.axes(0.18)
+        ax.errorbar(points[:, 0], 100 * points[:, 1], 100 * points[:, 2],
+                    fmt='o-', color=BLUE, markersize=5, linewidth=1.5,
+                    elinewidth=1)
+        ax.set_xlabel(name, size=8, color=GREY)
+        ax.set_ylabel("%", size=8, color=GREY)
+
+
+def compare_pages(pdf, here):
+    """experiment, simulation and difference of all patterns"""
+    bloch, cbed, rc = here[4:]
+    used = np.flatnonzero(cbed.weight)
+    foms = rc.fom_array[rc.best_t]
+    per_page, across = 16, 2
+    for first in range(0, len(used), per_page):
+        fig = Figure(figsize=A4)
+        fig.text(0.06, 0.96, "Experiment, simulation, difference", size=16,
+                 weight='bold', color=INK)
+        fig.text(0.06, 0.945, "The first two on the same scale. Difference: "
+                 "+/- one standard deviation of the pattern, red = experiment "
+                 "is brighter", size=8, color=GREY)
+        for k, j in enumerate(used[first:first + per_page]):
+            row, column = divmod(k, across)
+            ok = cbed.valid[:, :, j]
+            a, b = cbed.lacbed_expt[:, :, j], cbed.lacbed_fit[:, :, j]
+            slope, offset = np.polyfit(b[ok], a[ok], 1)
+            low, high = np.percentile(a[ok], (0.5, 99.5))
+            g = "".join(f" {x}" for x in bloch.hkl_indices[bloch.hkl_output[j]])
+            fig.text(0.06 + 0.46 * column, 0.93 - 0.113 * row,
+                     f"{g}   {100*foms[j]:.2f} %", size=7.5, color=INK, va='top')
+            for m, (image, style) in enumerate((
+                    (np.where(a == 0, low, a), dict(cmap='gray', vmin=low, vmax=high)),
+                    (slope * b + offset, dict(cmap='gray', vmin=low, vmax=high)),
+                    (cbed.lacbed_diff[:, :, j], dict(cmap=diverging, vmin=-1, vmax=1)))):
+                ax = fig.add_axes([0.06 + 0.46 * column + 0.143 * m,
+                                   0.82 - 0.113 * row, 0.138, 0.0976])
+                ax.imshow(image, **style)
+                ax.axis('off')
+        pdf.savefig(fig, dpi=150)
+
+
+def specific_pages(pdf, here):
+    """for each variable, the patterns that say most about it"""
+    bloch, cbed, rc = here[4:]
+    names, _ = st.variable_names(here[1], rc)
+    per_page, across = 9, 6
+    for first in range(0, len(names), per_page):
+        fig = Figure(figsize=A4)
+        fig.text(0.06, 0.96, "Where the information is", size=16,
+                 weight='bold', color=INK)
+        fig.text(0.06, 0.945, "The change of the patterns that is specific to "
+                 "each variable, in the patterns where it is largest", size=8,
+                 color=GREY)
+        for row, i in enumerate(range(first, min(first + per_page, len(names)))):
+            weight = np.sqrt(np.sum(cbed.lacbed_sig[i]**2, axis=(0, 1)))
+            y = 0.925 - 0.1 * row
+            fig.text(0.06, y, f"{names[i]}: {100*rc.specific[i]:.0f} % specific",
+                     size=8, color=INK, va='top')
+            for k, j in enumerate(np.argsort(-weight * (cbed.weight > 0))[:across]):
+                image = cbed.lacbed_sig[i, :, :, j]
+                size = np.percentile(np.abs(image), 99.5) + 1e-30
+                ax = fig.add_axes([0.06 + 0.15 * k, y - 0.092, 0.11, 0.0778])
+                ax.imshow(image, cmap=diverging, vmin=-size, vmax=size)
+                ax.axis('off')
+                g = " ".join(map(str, bloch.hkl_indices[bloch.hkl_output[j]]))
+                ax.text(0.03, 0.03, g, transform=ax.transAxes, size=6.5,
+                        color=INK, bbox=dict(facecolor='white', alpha=0.8,
+                                             pad=1, linewidth=0))
+        pdf.savefig(fig, dpi=150)
+
+
+def distortion_graph(page, here):
+    """size and direction of the distortion that all patterns share"""
+    cbed, rc = here[5], here[6]
+    if rc.best_distortion is None:
+        return
+    u = sim.displacement(cbed, rc.best_distortion, 0)
+    n = u.shape[1]
+    page.space(0.42)
+    page.heading("Distortion")
+    page.text("Displacement between experiment and simulation, for the 000 "
+              f"pattern. The longest arrow is {np.hypot(*u).max():.2f} pixels.",
+              8, GREY)
+    page.y -= 0.28
+    ax = page.fig.add_axes([0.12, page.y, 0.40, 0.28])
+    step = max(n // 14, 1)
+    k = np.arange(step // 2, n, step)
+    ax.quiver(k, k, u[1][np.ix_(k, k)], u[0][np.ix_(k, k)], color=BLUE,
+              angles='xy')
+    ax.set_aspect('equal')
+    ax.set_xlim(0, n), ax.set_ylim(n, 0)
+    tidy(ax)
+
+
+def settings_page(page, rc):
+    """the settings in felix.inp"""
+    page.new("Settings in felix.inp")
+    settings = px.read_inp_file(os.path.join(rc.path, 'felix.inp'))
+    for name, value in settings.items():
+        page.text(f"{name} = {value!r}", 8)
+
+
+def write_report(here, seconds):
+    """writes *_report.pdf in the folder with the results"""
+    xtal, rc = here[0], here[6]
+    name, folder = sim.output_names(xtal, rc)
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{name}_report.pdf")
+    try:
+        with PdfPages(path) as pdf:
+            page = Pages(pdf)
+            summary(page, here, seconds)
+            stages_page(page, here)
+            patterns_page(page, here)
+            if rc.correlation is not None and rc.n_variables > 1:
+                correlation_page(page, here)
+            distortion_graph(page, here)
+            if rc.check_results:
+                checks_page(page, here)
+            page.close()
+            compare_pages(pdf, here)
+            if rc.refine_method == 1:
+                specific_pages(pdf, here)
+            settings_page(page, rc)
+            page.close()
+    except PermissionError:
+        print(f"***{path} is open in another program, no report written***")
+        return None
+    print(f"Report saved in {path}")
+    return path
