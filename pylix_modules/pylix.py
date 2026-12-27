@@ -35,7 +35,8 @@ def read_inp_file(filename):
         with open(filename, 'r') as file:
             for line in file:
                 line = line.strip()
-                if not line or '=' not in line:
+                # a setting starts with its name and =, the rest is text
+                if not re.match(r'\w+\s*=', line):
                     continue
 
                 # Split the line into variable name and value

@@ -5,6 +5,8 @@ Tests for Felix, about one minute:   python -m pytest test_felix.py
 They use a made-up crystal and simulated 'experimental' data, so no input
 files are needed.
 """
+import os
+import re
 import numpy as np
 import pytest
 from scipy.linalg import eig, solve
@@ -313,6 +315,15 @@ def test_shared_site(make):
     sim.update_variables(xtal, basis, rc)
     assert np.allclose(basis.occupancy[:3], [0.4, 0.6, 1])
     assert np.allclose(basis.atom_position[:2], [0, 0, 0.02])
+
+
+def test_supplied_inp_can_be_read():
+    """felix.inp has a lot of text, some of it with = signs"""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'felix.inp')
+    settings = px.read_inp_file(path)
+    assert all(re.fullmatch(r'\w+', name) for name in settings)
+    assert {'refine_mode', 'atomic_sites', 'image_radius',
+            'incident_beam_direction', 'output_folder'} <= set(settings)
 
 
 def test_neutral(make):
