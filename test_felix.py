@@ -543,6 +543,41 @@ def test_largest_step(make):
     assert longest[0] > longest[1] > longest[2]
 
 
+def test_refit_with_an_undetermined_variable(make):
+    """
+    a variable with a very large uncertainty is kept, the others change, and
+    a refit that finds nothing better is reported
+    """
+    settings = dict(refine_mode='BDH', atomic_sites=[2], image_processing=1,
+                    blur_radius=0.7, common_scale=1)
+    data = simulated_experiment(make, [0.515, 0.5, 0.6], **settings)
+    here = make(initial_thickness=535.0, **settings)
+    cbed, rc = here[5:]
+    sim.simulate(*here)
+    cbed.lacbed_expt_raw = data
+    sim.start_refinement(here)
+    sim.refine_together(here)
+    before = np.copy(rc.best_var)
+    assert np.allclose(before, [0.515, 0.5, 0.6], atol=0.02)
+    assert sim.undetermined(rc, rc.refined_variable_sigma) == []
+    rc.absorption_scale = 1.3
+    values, *_ = sim.quick_refit(here)
+    assert not rc.refit_failed and np.all(values != before)
+    rc.refined_variable_sigma[0] = 1.0
+    assert sim.undetermined(rc, rc.refined_variable_sigma) == [0]
+    values, *_ = sim.quick_refit(here)
+    assert not rc.refit_failed
+    assert values[0] == before[0] and np.all(values[1:] != before[1:])
+    # from a wrong angle, with derivatives of the wrong sign
+    rc.absorption_scale = 1.0
+    rc.best_var = start = before + [0, 0, 0.003]
+    values, *_ = sim.quick_refit(here, cycles=1)
+    assert not rc.refit_failed and abs(values[2] - before[2]) < 0.001
+    cbed.derivatives = -cbed.derivatives
+    values, *_ = sim.quick_refit(here, cycles=1)
+    assert rc.refit_failed and np.array_equal(values, start)
+
+
 def test_symmetry_of_patterns(make):
     """x is up in the image; the crystal has a mirror plane along x"""
     everything = make()

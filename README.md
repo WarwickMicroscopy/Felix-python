@@ -339,6 +339,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `limited_step` | Least-squares step from the values in start. A variable at its limit that wants to go further is fixed and the others are calculated again without it |
 | `better_stretch` | The factor for the length of the next step. Least squares does not know the second derivatives of the patterns |
 | `refine_together` | Refines all variables, the thickness and the distortion together by least squares (Levenberg-Marquardt) on the difference between simulation and experiment, see normal\_equations |
+| `undetermined` | Variables that the derivatives say nothing about: the uncertainty is more than the largest step |
 | `quick_refit` | Finds the best values again after something in the model or the data has changed a little, starting from the refined ones and using their derivatives |
 | `specific_changes` | The part of the change of the patterns, dI/dp, that is specific to each variable: what is left when everything that can be imitated by the other variables, thickness and distortion has been taken away |
 

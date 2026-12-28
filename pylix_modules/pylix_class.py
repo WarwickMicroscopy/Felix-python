@@ -184,6 +184,7 @@ class RunControl:
     correlation: NDArray[np.floating] | None = None  # between variables
     pattern_fom: NDArray[np.floating] | None = None  # of each pattern
     blur_fitted: bool = False
+    refit_failed: bool = False  # see quick_refit
     # for the report, see strategy.py
     stages: list | None = None
     # thickness, figure of merit [n_thickness, n_out], at the start and end

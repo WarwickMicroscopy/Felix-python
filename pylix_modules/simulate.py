@@ -1433,10 +1433,10 @@ def refine_together(here, max_cycles=30):
         rc.covariance = covariance = inverse @ (spread.T @ spread) @ inverse \
             * n_g / max(n_g - 1, 1)
         sigma = np.sqrt(np.diag(covariance))
-        accepted = False
+        accepted, held = False, []
         for _ in range(6):
             trial, step = limited_step(basis, rc, best, matrix, total, damping,
-                                       stretch=stretch)
+                                       held, stretch)
             t_new = max(t + step[n_v], 2*d_t)
             shape_new = shape + step[n_p:]
             # Nothing more to gain.  The figure of merit is not enough: when
@@ -1455,6 +1455,7 @@ def refine_together(here, max_cycles=30):
                 break
             print(f"  {rc.iter_count:3d}: figure of merit "
                   f"{100*result[0]:.3f}%, not better")
+            held = undetermined(rc, sigma)
             if stretch > 1:  # too far
                 stretch = 1.0
                 continue
@@ -1521,6 +1522,17 @@ def refine_together(here, max_cycles=30):
         plot_progress(rc)
 
 
+def undetermined(rc, sigma):
+    """
+    Variables that the derivatives say nothing about: the uncertainty is more
+    than the largest step.  This is usually an atom on or close to a symmetric
+    position, where a move in either direction gives the same change.  A step
+    can then make the fit much worse, although least squares predicts nothing.
+    """
+    return list(np.flatnonzero(sigma[:rc.n_variables] > LARGEST_STEP
+                               * np.abs(rc.refined_variable_scale)))
+
+
 def quick_refit(here, held=(), fresh=False, cycles=8):
     """
     Finds the best values again after something in the model or the data has
@@ -1529,6 +1541,8 @@ def quick_refit(here, held=(), fresh=False, cycles=8):
 
     held  : variables (indices) that keep the value they have in rc.best_var
     fresh : calculate the derivatives again, needed if the blur is different
+    Variables that are undetermined do not change either.  rc.refit_failed is
+    True if no better values were found although there should be some.
     Returns values, thickness, figure of merit, that of each pattern
     """
     basis, cbed, rc = here[1], here[5], here[6]
@@ -1541,6 +1555,7 @@ def quick_refit(here, held=(), fresh=False, cycles=8):
     raw = find_derivatives(here, best, t, sims[1]) if fresh \
         else np.copy(cbed.derivatives)
     damping, failed = 1e-3, 0
+    start, held = fom, {*held, *undetermined(rc, rc.refined_variable_sigma)}
     for _ in range(cycles):
         thickness_derivatives(rc, raw, sims)
         matrix, total, _ = equations(cbed, rc, moved, raw, shape)
@@ -1562,6 +1577,7 @@ def quick_refit(here, held=(), fresh=False, cycles=8):
             damping, failed = max(damping * 30, 1e-2), failed + 1
         if small or failed == 3:
             break
+    rc.refit_failed = bool(fom == start and not small)
     return best, t, fom, foms
 
 
