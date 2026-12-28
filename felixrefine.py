@@ -27,6 +27,7 @@ Dependencies:
 import os
 import sys
 import time
+import traceback
 import numpy as np
 
 # felix modules
@@ -261,6 +262,42 @@ def read_inputs(path):
     return xtal, basis, cell, hkl, bloch, cbed, rc
 
 
+class Log:
+    """
+    Everything that is printed also goes to *_log.txt, next to the results, as
+    it happens.  Text from before the name is known is kept until then.
+    """
+
+    def __init__(self, stream):
+        self.stream, self.file, self.text = stream, None, ""
+
+    def write(self, text):
+        self.stream.write(text)
+        if self.file is None:
+            self.text += text
+        else:
+            self.file.write(text)
+            self.file.flush()
+
+    def flush(self):
+        self.stream.flush()
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def open(self, xtal, rc):
+        name, folder = sim.output_names(xtal, rc)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{name}_log.txt")
+        self.file = open(path, "w", encoding="utf-8")
+        self.file.write(self.text)
+        print(f"Log file: {path}")
+
+    def close(self):
+        if self.file is not None:
+            self.file.close()
+
+
 # ---------------------------------------------------------------------------
 if __name__ == '__main__':
 
@@ -268,67 +305,78 @@ if __name__ == '__main__':
     # so that progress can be followed in a log file
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(line_buffering=True)
-    print("-----------------------------------------------------------------")
-    print(f"felixrefine:  version {px.get_git()[:8]}")
-    print("felixrefine:  https://github.com/WarwickMicroscopy/Felix-python")
-    print("-----------------------------------------------------------------")
-    xtal, basis, cell, hkl, bloch, cbed, rc = read_inputs(os.getcwd())
-    everything = (xtal, basis, cell, hkl, bloch, cbed, rc)
-    print("-------------------------------")
-
-    if 'O' in rc.refine_mode:
-        print("*** Beam pool optimisation ***")
-        sim.optimise_pool(*everything)
-
-    elif 'S' in rc.refine_mode or 'X' in rc.refine_mode:
-        print("Baseline simulation:")
-        rc.image_binning = 1
-        sim.simulate(*everything)
-        # print_LACBED has options 0=sim, 1=expt, 2=difference
-        sim.print_LACBED(bloch, cbed, rc, 0)
-        if 'X' in rc.refine_mode:
-            print("*** Correlation analysis ***")
-            sim.correlations(*everything)
-            sim.print_LACBED(bloch, cbed, rc, 3)  # signature
-            if rc.plot > 0:
-                sim.plot_correlation(rc, bloch, basis, cbed)
-        sim.save_LACBED(xtal, bloch, cbed, rc)
-
-    else:
-        scan = np.copy(rc.thickness)
-        # beam pool and list of patterns
-        sim.simulate(*everything)
-        sim.load_experiment(bloch, cbed, rc)
-        if rc.correlation_type == 6:
-            px.read_mask(cbed, bloch, rc)
-        st.compare_symmetry(xtal, rc)
-        if rc.indexing_test:
-            print("Other ways to index the patterns:")
-            st.test_indexing(everything)
-        sim.print_LACBED(bloch, cbed, rc, 1)
-        st.run_stages(everything)
-        sim.save_structure(xtal, basis, rc)
-        st.keep_result(rc)
-        if xtal.structure_factors:
-            pot.save_maps(everything)
-        with st.unchanged(everything):
-            st.run_checks(everything)
-            checks = rc.check_results
-        rc.check_results = checks
+    sys.stdout = log = Log(sys.stdout)
+    try:
+        print("-----------------------------------------------------------------")
+        print(f"felixrefine:  version {px.get_git()[:8]}")
+        print("felixrefine:  https://github.com/WarwickMicroscopy/Felix-python")
+        print("-----------------------------------------------------------------")
+        xtal, basis, cell, hkl, bloch, cbed, rc = read_inputs(os.getcwd())
+        log.open(xtal, rc)
+        everything = (xtal, basis, cell, hkl, bloch, cbed, rc)
         print("-------------------------------")
-        sim.final_simulation(everything, scan)
-        sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
-        sim.print_LACBED(bloch, cbed, rc, 2)  # difference expt-sim
-        sim.save_LACBED(xtal, bloch, cbed, rc)
-        sim.print_LACBED(bloch, cbed, rc, 3)  # specific changes
-        if rc.pdf_report:
-            report.write_report(everything, time.time() - start)
-        if rc.plot > 0:
-            if rc.scatter_factor_method > 3:
-                rc.plot = 5
-                px.electron_density(xtal, basis, rc)
 
-    print("-----------------------------------------------------------------")
-    print(f"Total time {time.time() - start:.1f} s")
-    print("-----------------------------------------------------------------")
-    print("|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||")
+        if 'O' in rc.refine_mode:
+            print("*** Beam pool optimisation ***")
+            sim.optimise_pool(*everything)
+
+        elif 'S' in rc.refine_mode or 'X' in rc.refine_mode:
+            print("Baseline simulation:")
+            rc.image_binning = 1
+            sim.simulate(*everything)
+            # print_LACBED has options 0=sim, 1=expt, 2=difference
+            sim.print_LACBED(bloch, cbed, rc, 0)
+            if 'X' in rc.refine_mode:
+                print("*** Correlation analysis ***")
+                sim.correlations(*everything)
+                sim.print_LACBED(bloch, cbed, rc, 3)  # signature
+                if rc.plot > 0:
+                    sim.plot_correlation(rc, bloch, basis, cbed)
+            sim.save_LACBED(xtal, bloch, cbed, rc)
+
+        else:
+            scan = np.copy(rc.thickness)
+            # beam pool and list of patterns
+            sim.simulate(*everything)
+            sim.load_experiment(bloch, cbed, rc)
+            if rc.correlation_type == 6:
+                px.read_mask(cbed, bloch, rc)
+            st.compare_symmetry(xtal, rc)
+            if rc.indexing_test:
+                print("Other ways to index the patterns:")
+                st.test_indexing(everything)
+            sim.print_LACBED(bloch, cbed, rc, 1)
+            st.run_stages(everything)
+            sim.save_structure(xtal, basis, rc)
+            st.keep_result(rc)
+            if xtal.structure_factors:
+                pot.save_maps(everything)
+            with st.unchanged(everything):
+                st.run_checks(everything)
+                checks = rc.check_results
+            rc.check_results = checks
+            print("-------------------------------")
+            sim.compare_thickness(everything, scan)
+            sim.final_simulation(everything, scan)
+            sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
+            sim.print_LACBED(bloch, cbed, rc, 2)  # difference expt-sim
+            sim.save_LACBED(xtal, bloch, cbed, rc)
+            sim.print_LACBED(bloch, cbed, rc, 3)  # specific changes
+            if rc.pdf_report:
+                report.write_report(everything, time.time() - start)
+            if rc.plot > 0:
+                if rc.scatter_factor_method > 3:
+                    rc.plot = 5
+                    px.electron_density(xtal, basis, rc)
+
+        print("-----------------------------------------------------------------")
+        print(f"Total time {time.time() - start:.1f} s")
+        print("-----------------------------------------------------------------")
+        print("|||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||")
+    except BaseException:  # the reason also goes to the log file
+        if log.file is not None:
+            traceback.print_exc(file=log.file)
+        raise
+    finally:
+        sys.stdout = log.stream
+        log.close()

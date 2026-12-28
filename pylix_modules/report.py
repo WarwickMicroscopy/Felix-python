@@ -272,14 +272,19 @@ def stages_page(page, here):
         ax.yaxis.set_minor_formatter(NullFormatter())
     ax.set_xlabel("cycle", size=8, color=GREY)
     ax.set_ylabel("%", size=8, color=GREY)
-    if rc.thickness_scan is not None:
-        page.space(0.27)
-        page.heading("Figure of merit and thickness, first comparison")
-        ax = page.axes(0.17)
-        t, fom = rc.thickness_scan
-        ax.plot(t / 10, 100 * fom, 'o-', color=BLUE, markersize=4, linewidth=1.5)
-        ax.set_xlabel("nm", size=8, color=GREY)
-        ax.set_ylabel("%", size=8, color=GREY)
+
+
+def thickness_page(page, here):
+    """figure of merit against thickness, all patterns and the average"""
+    bloch, cbed, rc = here[4:]
+    page.new("Figure of merit and thickness")
+    for title, scan in (("Refined structure", rc.thickness_final),
+                        ("First comparison, before the refinement",
+                         rc.thickness_scan)):
+        if scan is not None:
+            page.heading(title)
+            ax = page.axes(0.36, width=0.58, below=0.055)
+            sim.draw_thickness(ax, bloch, cbed, scan, 0.4)
 
 
 def pattern_scales(cbed):
@@ -624,6 +629,8 @@ def write_report(here, seconds):
             page = Pages(pdf)
             summary(page, here, seconds)
             stages_page(page, here)
+            if rc.thickness_scan or rc.thickness_final:
+                thickness_page(page, here)
             patterns_page(page, here)
             if rc.correlation is not None and rc.n_variables > 1:
                 correlation_page(page, here)

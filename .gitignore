@@ -1,2 +1,4 @@
 __pycache__/
 *.py[cod]
+# results of the example
+/LiNbO3/

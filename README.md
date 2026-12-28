@@ -17,6 +17,12 @@ How to do a refinement, step by step, is in **[docs/refinement_guide.md](docs/re
    folder `DM3_{size}x{size}`, all in one working folder.
 3. Go to that folder and run `python <path to Felix>/felixrefine.py`.
 
+To try it, run `python felixrefine.py` in this folder. It has an example, LiNbO<sub>3</sub> along
+[1 -1 0]: `felix.cif`, `felix.hkl`, `felix.inp`, and 63 experimental patterns in `DM3_168x168`. Coordinates,
+*B* factors of Nb and O, and the convergence angle are refined in about a minute. The result should be a
+thickness of 120.3 nm and a figure of merit of 4.0 % in the final simulation. Results are in the folder `LiNbO3`. The
+example has `plot = 2`: started from a command line it waits until each graph is closed, use `plot = 0` to avoid this.
+
 `dlacbed_felix.py`, one of the D-LACBED data processing scripts, makes all of these files from the
 aligned patterns and a `.cif`.
 
@@ -68,13 +74,17 @@ In `output_folder`, in a folder with the name of the material:
 * `*_report.pdf`: the result with uncertainties, warnings, the improvement of each stage, the match
   of each pattern, correlations, checks, all patterns compared with experiment, the patterns that
   determine each variable, and the settings used
+* `*_log.txt`: everything that is printed on the screen, written as it happens. After each cycle it has the
+  figure of merit, the improvement, the thickness, and the value, uncertainty and change of each variable
+* `*_thickness.png` and `.txt`: figure of merit against thickness for the refined structure, for every
+  pattern and the average. The report has this graph too, and the one from before the refinement
 * `*_refined.cif`: the refined structure, which can be used as the next `felix.cif`
 * mode A: `*_structure_factors.txt`, and three maps of the potential in the unit cell, `*.xplor`, which
   [VESTA](https://jp-minerals.org/vesta/en/) can read: refined − model, refined − neutral atoms, model − neutral
   atoms. The report has the same maps, projected along the beam
 * a folder of simulated patterns, `.bin` (float64) and `.png`
 
-The screen only shows progress. `write_flag = 1` prints everything.
+`plot = 1` also shows graphs on the screen, `plot = 2` more of them. `write_flag = 1` prints more details.
 
 ## How it works
 
@@ -116,7 +126,8 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/pylix_class.py` | The classes that hold the data |
 | `pylix_modules/pylix_dicts.py` | Tables: elements, scattering factors, space groups, step sizes (`delta`) |
 | `pylix_modules/Wyckoff.csv` | Wyckoff positions. An unchanged file from [spglib](https://github.com/spglib/spglib), licence in `Wyckoff_LICENSE.txt` |
-| `felix.cif`, `felix.hkl`, `felix.inp` | An example of the input. `felix.inp` explains all settings |
+| `felix.cif`, `felix.hkl`, `felix.inp` | Input for the example, LiNbO<sub>3</sub>. `felix.inp` explains all settings |
+| `DM3_168x168/` | Experimental patterns for the example |
 | `docs/refinement_guide.md` | How to do a refinement |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
 
@@ -134,6 +145,7 @@ The main program. It reads the input, then does one of
 | `displacement_parameters` | Thermal displacement parameters. We use the tensor U\_ij for all atoms, basis.u\_aniso. (Needs the reference frames.) |
 | `find_shared_sites` | Atoms within 0.05 Angstroms of each other (partial occupancy) share a site and get the same number in basis.mult\_occ |
 | `read_inputs` | Reads felix.cif, felix.hkl and felix.inp from a folder and prepares everything for a simulation |
+| `Log` | Everything that is printed also goes to \*\_log.txt, next to the results, as it happens |
 
 ### `pylix_modules/pylix.py`
 
@@ -297,7 +309,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 | Function | What it does |
 |---|---|
 | `variable_message` | Text that describes a type of variable |
-| `details` | Text with the values of the variables, but only if there is no report or write\_flag is on |
+| `print_values` | The variables, with their uncertainty and change since the last cycle |
 | `print_current_var` | Prints a variable, with its uncertainty if there is one |
 | `variable_check` | Keeps variable x of type t within its limits. Returns the value, and False if it had to be changed |
 | `within_limits` | The nearest allowed values, including the total occupancy of a site |
@@ -310,6 +322,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `sim_fom` | Simulation and figure of merit for an array of variables |
 | `refine` | One refinement of the variables in rc, ending with a simulation at the best point without binning |
 | `start_refinement` | Prepares the experiment and clears the record of the refinement |
+| `compare_thickness` | Figure of merit of every pattern against thickness, for the refined structure and the thicknesses in scan (20 nm on each side of the refined one if there are fewer than four) |
 | `final_simulation` | Simulation of the refined structure with all pixels, for the refined thickness and the values in scan that are close to it |
 
 **Least squares**
@@ -358,7 +371,8 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `print_sig_pattern` | Signature (dI/dp) of variable i, pattern j |
 | `plot_unit_cell` | Drawing of the unit cell seen along the beam |
 | `plot_beam_pool` | The beam pool, coloured by Laue zone; strong beams are larger |
-| `plot_thickness` | Figure of merit against thickness for all patterns |
+| `draw_thickness` | Figure of merit against thickness, a line for each pattern and red points for the average. scan: thickness, figure of merit [n\_thickness, n\_out] |
+| `plot_thickness` | Window with draw\_thickness, for the last simulation if there is no scan |
 | `plot_progress` | Figure of merit after each cycle |
 | `plot_charge_density` | Radial electron density of the core and valence shells |
 | `plot_f_e` | Electron scattering factors |
@@ -453,6 +467,7 @@ Makes the .pdf. Each page has its own function.
 | `summary` | First page: structure, variables, warnings |
 | `px_vector` | A vector of indices as text, [1 -1 0] |
 | `stages_page` | What each stage achieved, and the values after each |
+| `thickness_page` | Figure of merit against thickness, all patterns and the average |
 | `pattern_scales` | Scale of each pattern, experiment/simulation, relative to the mean |
 | `patterns_page` | Figure of merit and scale of each pattern, on the reciprocal lattice |
 | `matrix_picture` | A table coloured by value, with numbers if there is space |
