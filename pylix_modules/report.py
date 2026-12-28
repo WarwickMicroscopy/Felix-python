@@ -283,7 +283,7 @@ def thickness_page(page, here):
                          rc.thickness_scan)):
         if scan is not None:
             page.heading(title)
-            ax = page.axes(0.36, width=0.58, below=0.055)
+            ax = page.axes(0.33, width=0.58, below=0.055)
             sim.draw_thickness(ax, bloch, cbed, scan, 0.4)
 
 
