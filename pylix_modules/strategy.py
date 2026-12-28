@@ -695,6 +695,9 @@ def run_checks(here):
             print(f"  {name}: figure of merit {100*fom:.3f}%, largest change "
                   f"{change[worst]:+.1f} sigma, "
                   f"{variable_names(here[1], rc)[0][worst]}")
+            if rc.refit_failed:
+                warn(rc, f"Check '{name}' found no better values, so it does "
+                     "not show how much the variables depend on this")
     judge(here)
     return rc.check_results
 
