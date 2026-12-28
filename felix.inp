@@ -150,23 +150,23 @@ byte_size                 = 2
 Debye_model               = 0     
 
 # Beam selection criteria
-min_reflection_pool       = 240
-min_strong_beams          = 140
+min_reflection_pool       = 250
+min_strong_beams          = 90
 min_weak_beams            = 0
 g_limit                   = 0.0
 
 # Crystal settings
-incident_beam_direction   = [1, 1, 0]
-x_direction               = [1, -1, -2]
-normal                    = [1, 1, 0]
-initial_thickness         = 800.0
-final_thickness           = 1261.0
-delta_thickness           = 20.0
+incident_beam_direction   = [1, -1, 0]
+x_direction               = [0, 0, -1]
+normal                    = [1, -1, 0]
+initial_thickness         = 1000.0
+final_thickness           = 1401.0
+delta_thickness           = 25.0
 debye_waller_constant     = 0.0
 absorption_per            = 10.0
 
 # Microscope settings
-convergence_angle         = 0.754
+convergence_angle         = 0.725
 accelerating_voltage_kv   = 200.0
 acceptance_angle          = 0.0
 
@@ -180,12 +180,12 @@ print_flag                = 0
 debug                     = 0
 
 # Refinement specific flags
-refine_mode               = 'C'
+refine_mode               = 'BDH'
 correlation_type          = 4
 distortion_sigma          = 1.0
 max_shift                 = 5.0
-atomic_sites              = [0]
-precision                 = 0.0005
+atomic_sites              = [1, 2]
+precision                 = -0.00002
 weighting_flag            = 0
 no_of_ugs                 = 40
 accurate_beams            = 0

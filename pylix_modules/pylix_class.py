@@ -186,7 +186,9 @@ class RunControl:
     blur_fitted: bool = False
     # for the report, see strategy.py
     stages: list | None = None
-    thickness_scan: tuple | None = None  # thickness, figure of merit
+    # thickness, figure of merit [n_thickness, n_out], at the start and end
+    thickness_scan: tuple | None = None
+    thickness_final: tuple | None = None
     check_results: list | None = None
     indexing: list | None = None
     warnings: list | None = None

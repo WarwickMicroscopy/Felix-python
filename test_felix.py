@@ -7,6 +7,7 @@ files are needed.
 """
 import os
 import re
+import sys
 import numpy as np
 import pytest
 from scipy.linalg import eig, expm, solve
@@ -514,6 +515,34 @@ def test_limits_of_uij(make):
     assert np.allclose(values, [0.01, 0.04, -0.015])
 
 
+def test_largest_step(make):
+    """
+    an atom on a symmetric position has no first-order effect, and the noise
+    in its derivative must not give an enormous step
+    """
+    here = make(refine_mode='B', atomic_sites=[2])
+    basis, rc = here[1], here[6]
+    rc.refined_variable_type = np.array([20, 40])
+    rc.refined_variable_scale = np.array([0.0005, 0.05])
+    rc.atom_refine_flag, rc.atom_refine_vec = [2, -1], [np.eye(3)[2], None]
+    # variables: the coordinate, the angle; thickness; four of the distortion
+    matrix = np.diag([1e-6, 100., 1., 1., 1., 1., 1.])
+    matrix[0, 1] = matrix[1, 0] = 0.005
+    total = np.array([1e-6, 0.1, 0, 0, 0, 0, 0])
+    start = np.array([0.52, 0.6])
+    longest = []
+    for damping in (0, 0.01, 1):
+        values, step = sim.limited_step(basis, rc, start, matrix, total, damping)
+        assert np.allclose(values - start, step[:2])
+        longest.append(abs(step[0]))
+        assert longest[-1] <= sim.LARGEST_STEP * 0.0005 * 1.0001
+        # the other variable has the best value for this step
+        best = (total[1] - matrix[1, 0] * step[0]) / matrix[1, 1] / (1 + damping)
+        assert np.isclose(step[1], best)
+    assert np.isclose(longest[0], sim.LARGEST_STEP * 0.0005)
+    assert longest[0] > longest[1] > longest[2]
+
+
 def test_symmetry_of_patterns(make):
     """x is up in the image; the crystal has a mirror plane along x"""
     everything = make()
@@ -536,6 +565,20 @@ def test_binning(make):
     full = sim.bin_images(sim.processed_simulation(a[5], a[6], 0), 2)
     binned = sim.processed_simulation(b[5], b[6], 0)
     assert np.all(sim.zncc(full, binned) > 0.99)
+
+
+def test_log_file(make, tmp_path, capsys):
+    """text from before and after the file is opened, also on the screen"""
+    everything = make(output_folder=str(tmp_path / "out"))
+    log = felix.Log(sys.stdout)
+    log.write("before\n")
+    log.open(everything[0], everything[6])
+    log.write("after \u00c5\n")
+    name, folder = sim.output_names(everything[0], everything[6])
+    with open(os.path.join(folder, name + "_log.txt"), encoding="utf-8") as f:
+        assert f.read() == "before\nafter \u00c5\n"
+    log.close()
+    assert "before" in capsys.readouterr().out
 
 
 def test_missing_data(make):
@@ -734,6 +777,16 @@ def test_stages_checks_and_report(make, tmp_path, monkeypatch):
     rc.check_results = results
     st.compare_symmetry(xtal, rc)  # there are mirrors in this crystal
     assert any("symmetry" in text for text in rc.warnings)
+    sim.compare_thickness(e, scan)
+    thickness, foms = rc.thickness_final
+    assert foms.shape == (len(thickness), bloch.n_out)
+    # the refined thickness is best, and all patterns are in the table
+    assert thickness[np.argmin(foms @ cbed.weight)] == rc.refined_thickness
+    name, folder = sim.output_names(xtal, rc)
+    table = np.loadtxt(os.path.join(folder, name + "_thickness.txt"), skiprows=2)
+    assert table.shape == (len(thickness), 2 + np.count_nonzero(cbed.weight))
+    assert np.allclose(table[:, 1], 100 * foms @ cbed.weight, atol=1e-4)
+    assert os.path.exists(os.path.join(folder, name + "_thickness.png"))
     sim.final_simulation(e, scan)
     path = report.write_report(e, 1.0)
     assert open(path, "rb").read(4) == b"%PDF" and os.path.getsize(path) > 5e4

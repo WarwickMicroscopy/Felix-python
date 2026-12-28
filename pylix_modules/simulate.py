@@ -24,6 +24,7 @@ from skimage.filters import median
 from skimage.registration import phase_cross_correlation
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
+from matplotlib.figure import Figure
 from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
 from matplotlib.patheffects import withStroke
 from matplotlib.ticker import PercentFormatter
@@ -869,7 +870,7 @@ def figure_of_merit(bloch, cbed, rc):
         fom = mean[rc.best_t] + distortion_cost(cbed, rc)
     rc.fom_array = foms
     if n_t > 3 and not rc.stages:  # for the report
-        rc.thickness_scan = (np.copy(rc.thickness), foms @ cbed.weight)
+        rc.thickness_scan = (np.copy(rc.thickness), np.copy(foms))
     rc.lacbed_fit_sigma = foms.std(axis=1)
 
     if n_t > 1 and (rc.write_flag > 0 or not rc.fit_log):
@@ -926,14 +927,16 @@ variable_format = {
 }
 
 
-def details(rc, values):
-    """
-    Text with the values of the variables, but only if there is no report or
-    write_flag is on
-    """
-    if rc.pdf_report and rc.write_flag == 0:
-        return ""
-    return ", [" + ", ".join(f"{x:.5g}" for x in values) + "]"
+def print_values(basis, rc, values, last=None, sigma=None):
+    """the variables, with their uncertainty and change since the last cycle"""
+    for i, value in enumerate(values):
+        _, digits, unit = variable_format[rc.refined_variable_type[i]]
+        text = f"    {variable_label(basis, rc, i):40s}{value:11.{digits}f}"
+        if sigma is not None:
+            text += f" +/- {sigma[i]:.{digits}f}"
+        if last is not None:
+            text += f"   change {value - last[i]:+.{digits}f}"
+        print(text + unit)
 
 
 def print_current_var(xtal, basis, rc, i):
@@ -1078,7 +1081,7 @@ def sim_fom(xtal, basis, cell, hkl, bloch, cbed, rc, variables):
     rc.fit_log.append(fom)
     rc.param_log.append(np.copy(rc.refined_variable))
     print(f"  {rc.iter_count:3d}: figure of merit {100*fom:.3f}%, "
-          f"{rc.thickness[rc.best_t]/10:.1f} nm" + details(rc, rc.refined_variable))
+          f"{rc.thickness[rc.best_t]/10:.1f} nm")
     if fom < rc.best_fit:
         rc.best_fit, rc.best_var = fom, np.copy(rc.refined_variable)
         rc.best_distortion = None if cbed.distortion is None \
@@ -1106,6 +1109,45 @@ def start_refinement(here):
     cbed.g_xy = g_xy / np.sqrt(np.mean(np.sum(g_xy**2, axis=1)) + 1e-30)
     rc.fit_log, rc.param_log = [], []
     rc.best_fit = np.inf
+
+
+def compare_thickness(here, scan):
+    """
+    Figure of merit of every pattern against thickness, for the refined
+    structure and the thicknesses in scan (20 nm on each side of the refined
+    one if there are fewer than four).  Saves a graph and a table.
+    """
+    xtal, basis, cell, hkl, bloch, cbed, rc = here
+    if len(scan) < 4:
+        scan = rc.refined_thickness + np.linspace(-200, 200, 17)
+    rc.thickness = np.unique(np.append(scan[scan > 0], rc.refined_thickness))
+    rc.n_thickness = len(rc.thickness)
+    prepare_experiment(cbed, rc)
+    shape = np.zeros(0) if rc.best_distortion is None else rc.best_distortion
+    simulate(*here)
+    foms = np.array([misfit(cbed, rc, processed_simulation(cbed, rc, i),
+                            shape)[2] for i in range(rc.n_thickness)])
+    rc.thickness_final = (np.copy(rc.thickness), foms)
+    used = np.flatnonzero(cbed.weight)
+    best = rc.thickness[np.argmin(foms[:, used], axis=0)] / 10
+    print(f"Best thickness for each pattern on its own: {best.mean():.1f} nm, "
+          f"standard deviation {best.std():.1f} nm")
+    if rc.plot > 0:
+        plot_thickness(rc, bloch, cbed, rc.thickness_final)
+
+    name, folder = output_names(xtal, rc)
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"{name}_thickness")
+    fig = Figure(figsize=(15, 10), layout='constrained')
+    draw_thickness(fig.add_subplot(), bloch, cbed, rc.thickness_final)
+    fig.savefig(path + ".png", dpi=100)
+    names = [px.hkl_string(bloch.hkl_indices[bloch.hkl_output[i]])
+             for i in used]
+    np.savetxt(path + ".txt", np.column_stack(
+        (rc.thickness / 10, 100 * foms @ cbed.weight, 100 * foms[:, used])),
+        fmt="%10.4f", comments="", header="Figure of merit, %\n" + " ".join(
+            f"{n:>10s}" for n in ["nm", "average"] + names))
+    print(f"Graph and table of figure of merit and thickness: {path}.png, .txt")
 
 
 def final_simulation(here, scan):
@@ -1143,6 +1185,7 @@ def final_simulation(here, scan):
 
 
 THICKNESS_STEP = 5.0  # Angstroms, for the derivative
+LARGEST_STEP = 20.0  # in one cycle, times rc.refined_variable_scale
 
 
 def simulate_at(here, variables, t):
@@ -1156,7 +1199,7 @@ def simulate_at(here, variables, t):
     return processed_simulation(cbed, rc, slice(None))
 
 
-def find_derivatives(here, values, t, start):
+def find_derivatives(here, values, t, start, show=False):
     """
     dI/dp for all variables, one simulation for each.  start is the simulation
     for values and thickness t, with the same beams.  The last one, for the
@@ -1168,6 +1211,9 @@ def find_derivatives(here, values, t, start):
     for i in range(len(values)):
         if rc.refined_variable_type[i] in (42, 43):
             continue
+        if show:
+            print(f"  Finding derivative, variable {i+1} of {len(values)}: "
+                  f"{variable_label(basis, rc, i)}")
         # small steps, a line moves by a pixel if the angle changes by 1%
         d = rc.refined_variable_scale[i] * \
             (0.002 if rc.refined_variable_type[i] == 40 else 0.02)
@@ -1257,25 +1303,41 @@ def limited_step(basis, rc, start, matrix, total, damping, held=(),
     wants to go further is fixed and the others are calculated again without
     it.  Variables in the list held do not change.  The step is multiplied by
     stretch, see better_stretch.
+
+    An atom on (or close to) a symmetric position can be moved without any
+    first-order change of the patterns.  Its derivative is then only noise,
+    the step that least squares gives is far too long, and more damping does
+    not help since it is relative to the derivative.  So a variable does not
+    change by more than LARGEST_STEP times its scale, and less with more
+    damping, and the others are calculated again with it.
     Returns the new values, and the whole step (variables, thickness, shape).
     """
     n_v, typ = len(start), rc.refined_variable_type
     n_p = n_v + 1
     scale = np.sqrt(np.diag(matrix)) + 1e-30
+    largest = np.full(len(scale), np.inf)
+    largest[:n_v] = LARGEST_STEP * np.abs(rc.refined_variable_scale) \
+        / (1 + 100 * damping)
     free = np.ones(len(scale), dtype=bool)
     free[list(held)] = False
+    given = np.zeros(len(scale))  # steps that are fixed at the largest value
     while True:
-        step = np.zeros(len(scale))
+        step = np.copy(given)
         step[free] = np.linalg.solve(
             (matrix / np.outer(scale, scale)
              + damping * np.eye(len(scale)))[np.ix_(free, free)],
-            (total / scale)[free]) / scale[free] * stretch
+            ((total - matrix @ given / stretch) / scale)[free]
+            ) / scale[free] * stretch
         stuck = [i for i in np.flatnonzero(free[:n_v])
                  if step[i] != 0 and start[i] ==
                  variable_check(start[i] + step[i], typ[i])[0]]
-        if not stuck:
+        far = [] if stuck else \
+            np.flatnonzero(free & (np.abs(step) > largest))
+        if not stuck and len(far) == 0:
             break
         free[stuck] = False
+        given[far] = np.sign(step[far]) * largest[far]
+        free[far] = False
     # not more than one pixel and 50 Angstroms at a time
     step[n_p:] *= min(1, 1 / (np.linalg.norm(step[n_p:]) + 1e-30))
     step[n_v] = np.clip(step[n_v], -50, 50)
@@ -1328,6 +1390,7 @@ def refine_together(here, max_cycles=30):
         cbed.distortion = np.zeros(0)
     n_v = rc.n_variables
     fom = sim_fom(*here, rc.refined_variable)
+    print_values(basis, rc, rc.refined_variable)
 
     two_sets = rc.accurate_beams > rc.min_strong_beams
     few, n_few = bloch.strong_beam_indices, bloch.n_beams
@@ -1356,7 +1419,7 @@ def refine_together(here, max_cycles=30):
             damping = min(damping, 1e-3)
             start = evaluate(best, t, few)[1] if two_sets else sims[1]
             bloch.strong_beam_indices = few
-            raw = find_derivatives(here, best, t, start)
+            raw = find_derivatives(here, best, t, start, show=True)
         thickness_derivatives(rc, raw, sims)
         latest = raw
         n_p = n_v + 1
@@ -1390,6 +1453,8 @@ def refine_together(here, max_cycles=30):
             if result[0] <= fom:
                 accepted = True
                 break
+            print(f"  {rc.iter_count:3d}: figure of merit "
+                  f"{100*result[0]:.3f}%, not better")
             if stretch > 1:  # too far
                 stretch = 1.0
                 continue
@@ -1407,7 +1472,7 @@ def refine_together(here, max_cycles=30):
         if not accepted:
             converged = True
         else:
-            gain = fom - result[0]
+            gain, last = fom - result[0], best
             stretch = better_stretch(stretch, gain, step, matrix, total)
             correct_derivatives(sigma[:n_p], raw, step, sims_new[1] - sims[1])
             best, t, shape, sims = trial, t_new, shape_new, sims_new
@@ -1420,8 +1485,16 @@ def refine_together(here, max_cycles=30):
                 converged, raw = False, None
         rc.fit_log.append(fom)
         rc.param_log.append(np.copy(best))
-        print(f"  {rc.iter_count:3d}: figure of merit {100*fom:.3f}%, "
-              f"{t/10:.2f} nm" + details(rc, best))
+        print("-------------------------------")
+        print(f"Cycle {len(rc.fit_log)-1}, {rc.iter_count} simulations")
+        if accepted:
+            print(f"  Figure of merit {100*fom:.3f}%, improvement "
+                  f"{100*gain:.4f}%, will stop below "
+                  f"{20*abs(rc.precision):.4f}%")
+            print(f"  Thickness {t/10:.2f} +/- {sigma[n_v]/10:.2f} nm")
+            print_values(basis, rc, best, last, sigma)
+        else:
+            print(f"  Figure of merit {100*fom:.3f}%, no more improvement")
         if converged and two_sets:  # finish with the accurate derivatives
             two_sets, few, raw = False, many, None
         elif converged:
@@ -1746,6 +1819,9 @@ def variable_label(basis, rc, i):
     label = variable_message(rc.refined_variable_type[i])
     if rc.refined_variable_type[i] in (10, 11):
         label += f" {rc.structure_factor_names[rc.atom_refine_vec[i]]}"
+    if rc.refined_variable_type[i] == 20:
+        v = np.abs(rc.atom_refine_vec[i])
+        label += " " + "".join("xyz"[k] for k in np.flatnonzero(v > 1e-6))
     return f"{basis.atom_label[atom]}: {label}" if atom >= 0 else label
 
 
@@ -1787,19 +1863,34 @@ def plot_beam_pool(bloch):
     plt.show()
 
 
-def plot_thickness(rc, bloch, cbed):
-    """figure of merit against thickness for all patterns"""
-    fig, ax = plt.subplots(figsize=(15, 10))
-    t = rc.thickness / 10
-    ax.plot(t, rc.fom_array @ cbed.weight, 'ro')
-    colours = plt.cm.gnuplot(np.linspace(0, 1, bloch.n_out))
+def draw_thickness(ax, bloch, cbed, scan, size=1.0):
+    """
+    Figure of merit against thickness, a line for each pattern and red points
+    for the average.  scan: thickness, figure of merit [n_thickness, n_out]
+    """
+    t, foms = scan
+    colours = plt.cm.gnuplot(np.linspace(0, 0.95, bloch.n_out))
     styles = ['-', '-.', '--', ':']
-    for i in np.flatnonzero(cbed.weight):
+    used = np.flatnonzero(cbed.weight)
+    ax.plot(t / 10, foms @ cbed.weight, 'ro-', linewidth=3 * size,
+            markersize=8 * size, zorder=5, label="average")
+    for i in used:
         g = bloch.hkl_indices[bloch.hkl_output[i]]
-        ax.plot(t, rc.fom_array[:, i], color=colours[i],
-                linestyle=styles[i % 4], label="".join(map(str, g)))
-    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5))
-    finish_plot(ax, 'Thickness (nm)', 'Figure of merit', percent=True)
+        ax.plot(t / 10, foms[:, i], color=colours[i], linewidth=1.5 * size,
+                linestyle=styles[i % 4], label=" ".join(map(str, g)))
+    ax.legend(loc='center left', bbox_to_anchor=(1, 0.5), frameon=False,
+              fontsize=11 * size, ncols=(len(used) + 32) // 32)
+    ax.yaxis.set_major_formatter(PercentFormatter(xmax=1.0))
+    ax.tick_params(labelsize=22 * size)
+    ax.set_xlabel('Thickness (nm)', size=24 * size)
+    ax.set_ylabel('Figure of merit', size=24 * size)
+
+
+def plot_thickness(rc, bloch, cbed, scan=None):
+    """window with draw_thickness, for the last simulation if there is no scan"""
+    fig, ax = plt.subplots(figsize=(15, 10), layout='constrained')
+    draw_thickness(ax, bloch, cbed, scan or (rc.thickness, rc.fom_array))
+    plt.show()
 
 
 def plot_progress(rc):
