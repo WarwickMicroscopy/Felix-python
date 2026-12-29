@@ -121,7 +121,7 @@ Space group in felix.cif: any setting, old or new names (Cmca = Cmce).  The symm
 Image processing:
     None, 0
     Gaussian blur, 1, given by blur radius
-    Fitted gaussian blur 2, that which gives the best figure of merit
+    Refined gaussian blur, 2, together with the other variables.  Costs no extra simulations
 
 Plot:
     None, 0

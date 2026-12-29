@@ -257,7 +257,7 @@ accurate_beams          = 160
 g_limit                 = 0.0
 debye_waller_constant   = 0.5
 
-image_processing        = 1
+image_processing        = 2       # refine blur_radius too, it needs no extra simulations
 blur_radius             = 1.0
 image_binning           = 2
 correlation_type        = 4
