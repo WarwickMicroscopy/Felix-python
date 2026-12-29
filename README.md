@@ -53,7 +53,12 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `profile_variables` | For the check `'profile'`: which variables, numbered from 1 as in the report. Default: occupancies |
 | `absorption_scale` | Multiplies the Bird & King absorption, default 1 |
 | `atomic_sites = []` | All atoms. Mode C then only refines the occupancy of shared sites, unless `occupancy_sites` is given |
+| `equal_b = [[1, 3]]` | The site of atom 1 and that of atom 3 have the same B (mode D) or U<sub>ij</sub> (mode E), for sites that one zone axis can't separate |
+| `exchange_sites = [[1, 3]]` | Mode C, cation order: the site of atom 1 and that of atom 3 exchange atoms, and the composition of the crystal stays the same |
 | `no_of_ugs`, `ug_list` | Mode A: how many structure factors to refine, or which |
+| `auto_beams` | 1 = increase `min_strong_beams` and `min_reflection_pool` at the start until 1.5 times as many make no difference (more than 0.3% as a figure of merit) |
+| `map_taper` | Mode A: the changes in the maps fade out over this fraction of the largest refined \|g\| (default 0.4), so that there are no ripples. 0 = a sharp end |
+| `ug_max_sigma` | Mode A: only refine structure factors that the patterns can determine to this many volts, e.g. 0.05. The effect of each one is calculated first. 0 = all |
 | `thickness_gradient` | Increase of the thickness from the centre to the top and right edges of the patterns, Å. Refined by mode `T` |
 | `fix_along_beam` | 1 = don't refine coordinates and *U*<sub>ij</sub> along the beam, which often have no effect in one zone axis |
 | `pdf_report` | 1 = write the report (default), 0 = print the details on the screen |
@@ -79,7 +84,7 @@ In `output_folder`, in a folder with the name of the material:
 * `*_thickness.png` and `.txt`: figure of merit against thickness for the refined structure, for every
   pattern and the average. The report has this graph too, and the one from before the refinement
 * `*_refined.cif`: the refined structure, which can be used as the next `felix.cif`
-* mode A: `*_structure_factors.txt`, and three maps of the potential in the unit cell, `*.xplor`, which
+* mode A: `*_structure_factors.txt`, and four maps of the potential in the unit cell, `*.xplor`, which
   [VESTA](https://jp-minerals.org/vesta/en/) can read: refined − model, refined − neutral atoms, model − neutral
   atoms. The report has the same maps, projected along the beam
 * a folder of simulated patterns, `.bin` (float64) and `.png`
@@ -129,6 +134,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `felix.cif`, `felix.hkl`, `felix.inp` | Input for the example, LiNbO<sub>3</sub>. `felix.inp` explains all settings |
 | `DM3_168x168/` | Experimental patterns for the example |
 | `docs/refinement_guide.md` | How to do a refinement |
+| `combine_results.py` | `python combine_results.py folder1 folder2 ...` compares the structures from several refinements, and tests if they agree, before they are combined |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
 
 ### `felixrefine.py`
@@ -313,6 +319,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `print_current_var` | Prints a variable, with its uncertainty if there is one |
 | `variable_check` | Keeps variable x of type t within its limits. Returns the value, and False if it had to be changed |
 | `within_limits` | The nearest allowed values, including the total occupancy of a site |
+| `same_b_iso` | The atoms that have the same B as another one |
 | `update_variables` | Puts the values in rc.refined\_variable into xtal, basis and rc |
 
 **Refinement**
@@ -388,6 +395,10 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 
 | Function | What it does |
 |---|---|
+| `select_groups` | Mode A: finds the effect of each structure factor on the patterns and its expected uncertainty, and leaves out those that can't be determined (`ug_max_sigma`, three times less for those without a pattern) |
+| `measured_groups` | Mode A: a warning for structure factors without a pattern of their own |
+| `enough_beams` | Compares the starting simulation with one that has 1.5 times as many beams, and gives a warning if they are different, or uses more (`auto_beams`) |
+| `find_exchange` | For cation order: two sites with the same elements, which exchange atoms while the composition stays the same (`exchange_sites`) |
 | `set_up_variables` | Makes the list of variables for a refine mode: values, types, step sizes, and how each atom may move |
 | `along_beam` | True if the direction v (fractional coordinates) is that of the beam |
 | `vibrates_in_plane` | False if this component of U\_ij only changes the vibration along the beam |
@@ -447,6 +458,8 @@ Refinement of structure factors (mode A), and the difference of the potential fr
 | `apply_groups` | Replaces the values v of the reflections hkl [n, 3] that are in groups. scale converts volts to the unit of v |
 | `independent_atoms` | The same structure with neutral, spherical atoms |
 | `compare` | Refined structure factors and those of the model, a list of dictionaries |
+| `edge_weight` | The changes of the structure factors fade out at the largest refined \|g\|, to avoid ripples (Gibbs phenomenon) in the maps (`map_taper`) |
+| `full_potential` | Structure factors of the whole refined potential, with those of the model up to large \|g\| |
 | `all_reflections` | Structure factors for a map, [n, 3] indices and three lists: refined, model and neutral atoms |
 | `electron_density` | Structure factors of the electron density, electrons/A^3, for a change v of the potential in volts (Poisson's equation) |
 | `projection` | The mean along the beam at the points x, y (Angstroms, microscope frame) of a function with Fourier coefficients v |

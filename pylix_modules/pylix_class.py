@@ -133,12 +133,24 @@ class RunControl:
     correlation_type = None
     atomic_sites = None
     no_of_ugs = None  # mode A, how many structure factors
+    auto_beams = 0  # 1 = increase the number of beams at the start until the
+    #                 patterns don't change any more
     ug_list = []  # mode A, their indices instead
+    ug_max_sigma = 0.0  # mode A: volts, leave out structure factors that can't be
+    #                     measured as well as this. 0 = use all of them
+    map_taper = 0.4  # mode A: the changes fade out over this fraction of the
+    #                  largest refined |g|, to avoid ripples in maps. 0 = don't
+    ug_table: list | None = None  # the effect of each one on the patterns
     same_b = 1  # atoms on a shared site have the same B_iso, 0 = separate
+    equal_b = []  # modes D, E: groups of sites, given by one atom on each,
+    #               with the same B_iso or U_ij
     common_scale = 0  # 1 = one intensity scale for all patterns
     neutral = 1  # the last of charge_sites balances the charge (refine mode J)
     charge_sites = None  # atoms for modes J and K, None = atomic_sites
     occupancy_sites = None  # atoms for mode C, None = atomic_sites
+    exchange_sites = []  # mode C: pairs of sites, given by one atom on each,
+    #                      that exchange atoms.  The composition stays the same
+    exchange = []  # details of these, see strategy.find_exchange
     output_folder = ''  # for results; '' is the folder with felix.inp
     # refinement strategy, see strategy.py
     refine_stages = []  # refine modes, one after the other; [] = refine_mode only

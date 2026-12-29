@@ -74,6 +74,8 @@ Several elements on one site (same coordinates in felix.cif): the total occupanc
     same.  With all of the atoms in atomic_sites the one with the largest occupancy takes up
     the rest, and the others are refined.
 same_b: 1 = these atoms have the same B_iso (default), 0 = separate, which often doesn't work
+equal_b: groups of sites with the same B_iso or U_ij, given by one atom on each, e.g. [[1, 3]]
+exchange_sites: mode C, cation order, e.g. [[1, 3]]: the sites of atoms 1 and 3 exchange atoms
 occupancy_sites, charge_sites: the atoms for modes C, and J and K, if not the ones in
     atomic_sites.  E.g. to refine Mg on a Li site without changing the other occupancies
 neutral: 1 = the crystal has no net charge (default).  In mode J the valence electrons of the

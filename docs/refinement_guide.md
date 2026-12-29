@@ -55,6 +55,11 @@ Check now that there are enough beams, before comparing any structures. Put `'be
 simulate once with twice as many. **A short zone axis such as ⟨001⟩ of a perovskite needs many more
 beams than a long one**: 100–140 in each part of the pattern, `accurate_beams` of about 200 and
 `min_reflection_pool` of 700. With too few beams the wrong structure can win.
+Felix compares the first simulation with one that has 1.5 times as many beams. With `auto_beams = 1` it then
+increases the number until this makes no difference, which is safest; otherwise it only gives a warning if the
+number is too small. Heavy atoms need more, 120 (50 nm thick) to 180 (100 nm). **A superlattice needs about
+twice as many again**, since its weak reflections are also beams: for an ordered double perovskite along ⟨110⟩
+with 120 instead of 240 beams the order parameter was wrong by many standard deviations.
 
 With good data and a good structure the figure of merit is 1–5 %. If it is over 20 %, stop and find
 out why before refining anything else: wrong zone axis, thickness range, voltage or structure.
@@ -85,6 +90,7 @@ pattern before and after.
 |---|---|---|
 | Anisotropic displacements | `['BDH', 'BEH']` | |
 | Composition of a shared site | `['BDH', 'BCDH']` | `occupancy_sites` = the atoms on the site |
+| Cation order (double perovskite, inversion of a spinel) | `['BDH', 'BCDH']` | `exchange_sites = [[i, j]]`, one atom on each of the two sites, which both need all of the elements in the `.cif` |
 | Vacancies on one site | `['BDH', 'BCDH']` | `occupancy_sites = [i]`, one atom, not the others on its site |
 | Charge transfer | `['BDH', 'BDHJ']` | `scatter_factor_method = 4`, `charge_sites`, and starting `_atom_site_pv` in the `.cif` |
 | Charge, and size of the atoms | `['BDH', 'BDHJ', 'BDHJK']` | as above |
@@ -142,7 +148,8 @@ merit, the data can't tell which is right, and another zone axis or another meth
   there, so they never move. Start with a small displacement (a tilt of 4–5°).
 * One zone axis shows the structure **projected along the beam**. Coordinates along the beam have no
   effect, unless upper-layer reflections are in the pattern. Set `fix_along_beam = 1`, or they drift.
-  Felix gives a warning if a coordinate has no effect.
+  Felix gives a warning if a coordinate has no effect. An atom that moves along the beam is still refined if one
+  of its equivalents moves across it, as in a cubic crystal along ⟨111⟩.
 * In projection a rotation of the octahedra about the beam that is reversed in alternate layers is the
   same as any other sequence with equal amounts of both, and also as a crystal with many stacking
   faults. **The matrix reflections can't tell them apart.** Look for superlattice reflections, also in
@@ -152,6 +159,23 @@ merit, the data can't tell which is right, and another zone axis or another meth
 * To see if two areas are domains of one phase, refine each with the structure found for the other one
   (only thickness, scale and distortion). Compare the increase of the figure of merit with that for a
   structure that is known to be wrong.
+
+### 6a. Several zone axes, thicknesses or specimens
+
+Refine each data set by itself, with the same `felix.cif` and the same variables. Then
+
+```
+python combine_results.py folder1 folder2 ...
+```
+
+compares the values, using the covariance of each refinement (`*_result.json`), and tests if they are the
+same within their uncertainty. **Only combine them if they are.** Two specimens, or two areas of one, can have a
+different composition, cation order or domain. Start with data from one crystal, then one session, then
+different specimens.
+
+Each zone axis is blind to something. In a double perovskite with doubled cubic cell *a*, reflections with all
+even indices don't depend on the order of the B cations, and hardly on the oxygen coordinate *x* ≈ ¼. Only
+zones with odd reflections, e.g. ⟨110⟩, show them. Sites that a zone can't separate need the same B, `equal_b`.
 
 ### 7. Structure factors: mode `A`
 
@@ -173,6 +197,21 @@ refined, and in a polar crystal one phase is kept to fix the origin.
 * Only reflections at right angles to the beam are measured well, so **one zone axis gives the
   projection of the potential along the beam**, not a map in three dimensions. The `.xplor` files are
   in three dimensions, but whatever was not refined is that of the model.
+* Which ones to refine: give a generous number, e.g. `no_of_ugs = 40`, and `ug_max_sigma = 0.1`. Felix first calculates how much
+  each structure factor changes the patterns, and its uncertainty including the correlation with all the others. It
+  leaves out those that can't be measured to 0.1 V, or 0.03 V if they have no pattern of their own and only act by
+  multiple scattering. The table is in the log. Without
+  `ug_max_sigma` they are used in order of |g|, and Felix gives a warning for those without a pattern.
+* Ripples in the maps (Gibbs phenomenon) come from a series that ends suddenly. `*_refined.xplor`, the whole potential, uses the
+  model beyond the refined structure factors, up to where they are negligible. The difference maps fade out at the largest refined |g|,
+  `map_taper`. If Felix warns that the outermost ones are still different from the model, refine more, or
+  improve the displacement parameters: the difference is not bonding, which only changes small |g|.
+* Phases contain the positions of the atoms, but in a centrosymmetric structure they can only be 0 or 180°. To see if
+  atoms move away from the symmetric positions, use a `.cif` with lower symmetry (e.g. only the lattice translations, with a list of
+  `_space_group_symop_operation_xyz`): then all phases are free, except those that fix the origin.
+* Start again with one amplitude 5-10 % wrong. It should come back to the same value.
+* Before calling a difference from neutral atoms charge transfer, check that one set of charges, with their sum zero, explains all
+  the structure factors, and in all the zone axes.
 * Compare with *neutral atoms* to see the bonding, and with the *model* to see what kappa refinement
   missed. Look at the map divided by its uncertainty before believing a feature.
 * Repeat it with a second specimen or data set. Agreement between the two is the best test.
@@ -208,6 +247,7 @@ absorption_method       = 2
 absorption_per          = 0.0
 min_reflection_pool     = 300
 min_strong_beams        = 110
+auto_beams              = 1       # more if this is not enough
 accurate_beams          = 160
 g_limit                 = 0.0
 debye_waller_constant   = 0.5
