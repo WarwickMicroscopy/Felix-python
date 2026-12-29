@@ -1196,7 +1196,8 @@ def fit_curves(here, data, strongest=150):
     curves = blurred(data, g, rows, constant, mosaic)
     curves *= np.repeat(data.simulated / data.total(curves), np.diff(data.first))
     print(f"Width of the rocking curves: {1000*constant:.2f}e-3 1/Å and "
-          f"{mosaic:.4f} degrees from the beam and the mosaic spread (half widths)")
+          f"{mosaic:.4f} degrees from the beam and the mosaic spread (half widths)"
+          + (", in addition to beam_spread" if rc.beam_spread > 0 else ""))
     return constant, mosaic, curves
 
 

@@ -113,7 +113,8 @@ small random errors of the orientation have nearly the same effect, so the width
 
 **Comparison.** The sum of all frames in which a reflection was measured. The figure of merit is *wR*² for intensities;
 *R* for amplitudes and *wR* are printed too. The width of the rocking curves is found at the
-end, with a Lorentzian, only for the graphs. It does not affect the refinement, so its angle is an independent check of `beam_spread`. `*_curves.txt` has all curves.
+end, with a Lorentzian, only for the graphs. It does not affect the refinement. With `beam_spread = 0` its angle is a good
+starting value for `beam_spread`; otherwise it is only what is needed in addition to `beam_spread`, and should be small. `*_curves.txt` has all curves.
 
 The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
 

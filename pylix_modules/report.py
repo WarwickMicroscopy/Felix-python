@@ -757,7 +757,9 @@ def cred_curves_page(page, here, data, columns=4, rows=6):
               "area of a simulated curve has the common scale. The widths come "
               "from all curves together and were not used in the refinement: "
               f"Lorentzians with half widths {1000*constant:.2f}e-3 1/\u00c5 and "
-              f"{mosaic:.4f} degrees. Every "
+              f"{mosaic:.4f} degrees"
+              + (" in addition to beam_spread" if here[6].beam_spread else "")
+              + ". Every "
               "tenth of the reflections in order of intensity.", 8, GREY)
     total = data.total(data.counts)
     order = np.argsort(-total)
