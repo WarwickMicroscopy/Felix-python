@@ -172,6 +172,7 @@ class RunControl:
     orientation_window = 25  # frames, see cred.refine_orientation
     cred_error = 0.05  # relative error of an intensity, added to sigma
     scale_points = 1  # the scale can change during the rotation, 1 = constant
+    beam_spread = 0.0  # half width of the range of beam directions, degrees
     thickness_spread = 0.0  # standard deviation / thickness.  0 = one thickness
     plate = 0  # 1: the crystal is a plate with the direction normal
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
@@ -203,6 +204,7 @@ class RunControl:
     best_distortion: NDArray[np.floating] | None = None
     thickness_sigma: float = 0.0
     spread_sigma: float = 0.0
+    beam_sigma: float = 0.0
     correlation: NDArray[np.floating] | None = None  # between variables
     pattern_fom: NDArray[np.floating] | None = None  # of each pattern
     blur_fitted: bool = False

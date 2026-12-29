@@ -137,17 +137,25 @@ def wobble():
                                        0.1 * x**2 + 0.05)))
 
 
+def beam_directions(width, n=60):
+    """equal parts of a Lorentzian, many more than the refinement uses"""
+    angle = np.pi * ((np.arange(n) + 0.5) / n - 0.5)
+    return np.radians(width) * np.tan(angle) if width else np.zeros(1)
+
+
 def simulated_data(make, tmp_path, turn=None, noise=0.0, thickness=400.0,
-                   change=None, **settings):
+                   change=None, blur=0.01, beam=0.0, **settings):
     """writes simulated data for the structure in CIF, after change(here)"""
     here = prepared(make(**settings))
     if change:
         change(here)
     data = crossings(here, empty_data(here, turn))
-    rows = 1e6 * cred.simulate(here, data, thickness)[0].astype(float)
+    rows = 1e6 * cred.simulate(
+        here, data, thickness, 1.0, beam_directions(beam)
+        )[:, 0].astype(float).mean(axis=0)
     # curves of real crystals are broad
     g = cred.deviation(here[0], here[4], data, data.hkl, data.centre)[1]
-    rows = cred.blurred(data, g, rows, 0, 0.08)
+    rows = cred.blurred(data, g, rows, 0, blur)
     rng = np.random.default_rng(3)
     error = noise * np.sqrt(rows * 1e3) + 1.0
     counts = rows + error * rng.normal(size=len(rows)) * (noise > 0)
@@ -488,6 +496,58 @@ def test_cred_spread_of_thickness(make, tmp_path):
         foms.append(here[6].best_fit)
     assert foms[1] < 0.5 * foms[0], foms
     assert 0.2 < here[6].thickness_spread < 0.45
+
+
+def test_beam_directions():
+    """weights for a Lorentzian, and the derivative for its width"""
+    tilts = cred.beam_tilts(0.02)
+    assert len(tilts) == 9 and np.allclose(tilts, -tilts[::-1])
+    many = beam_directions(0.03, 20000)
+    for f in (np.ones_like, np.abs, lambda x: np.cos(300 * x)):
+        values = f(tilts)  # linear in between, constant outside
+        weight, change = cred.tilt_weights(tilts, 0.03)
+        assert np.isclose(weight @ values, np.interp(many, tilts, values).mean(),
+                          rtol=1e-3)
+        more, less = (cred.tilt_weights(tilts, x)[0] @ values
+                      for x in (0.0301, 0.0299))
+        assert np.isclose(change @ values, (more - less) / 0.0002, rtol=1e-3,
+                          atol=1e-9)
+    assert cred.beam_tilts(0).tolist() == [0]
+    assert cred.tilt_weights(np.zeros(1), 0)[0].tolist() == [1]
+
+
+def test_tilt_of_the_beam(make):
+    """the same as a turn of the crystal, for a list of tilts"""
+    here = prepared(make())
+    data = crossings(here, empty_data(here))
+    tilts = np.radians([-0.05, 0.0, 0.1])
+    together = cred.simulate(here, data, 400.0, 1.0, tilts)[:, 0]
+    blocks = data.blocks
+    for tilt, one in zip(tilts, together):
+        data.turn[:, 1] = tilt
+        data.blocks = blocks
+        separate = cred.simulate(here, data, 400.0)[0]
+        # beams treated as a perturbation are only correct to first order
+        assert np.abs(one - separate).max() < 0.01 * separate.max()
+    assert np.abs(together[0] - together[2]).max() > 0.01 * together.max()
+
+
+def test_beam_spread_is_found(make, tmp_path):
+    """the width of the beam directions is refined with thickness and B"""
+    simulated_data(make, tmp_path, beam=0.06)
+    foms = []
+    for beam in (0.0, 0.02):
+        here = make(refine_mode='D', atomic_sites=[2], beam_spread=beam,
+                    initial_thickness=390.0)
+        prepared(here)
+        data = cred.load(here[0], here[4], here[6])
+        cred.start_refinement(here, data)
+        cred.refine(here, data)
+        foms.append(here[6].best_fit)
+    rc = here[6]
+    assert foms[1] < 0.3 * foms[0], foms
+    assert abs(rc.beam_spread - 0.06) < 0.008 and rc.beam_sigma < 0.01
+    assert abs(rc.refined_thickness - 400) < 4
 
 
 def test_cred_charge(make, tmp_path):

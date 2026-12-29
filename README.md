@@ -93,6 +93,7 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 | `orientation_window` | Half the width, in frames, of the rolling window that is used to correct the orientation, default 25. 0 = one correction for all frames |
 | `g_limit`, `min_strong_beams` | The beams: largest \|g\| in 1/Å (0 = 3.0), and how many are included fully in each group of 4 frames |
 | `thickness_spread` | Standard deviation of the thickness, relative. A value above 0 is a starting value and is refined. Default 0, the same thickness everywhere |
+| `beam_spread` | Angular spread of the beam: half width at half maximum of a Lorentzian, in degrees. A value above 0, e.g. 0.02, is a starting value and is refined. Default 0, a parallel beam. Takes about 9 times longer |
 | `scale_points` | The scale of the simulation is linear between this number of points in the rotation, for an illuminated volume that changes. Default 1 = constant |
 | `cred_error` | Relative error of an intensity, in addition to the sigma of PETS, default 0.05 |
 | `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
@@ -104,9 +105,15 @@ reflections that were left out of the fit. `*_reflections.txt` has the observed 
 reflection and `*_orientation.txt` the orientation of each frame.
 
 **Simulation.** Each frame is an integral over its range of angles, with enough steps for the thickness of the crystal.
+**Angular spread of the beam.** With `beam_spread` each intensity is a weighted average over a Lorentzian range of beam
+directions. Directions along the movement of the reflections have no effect on a complete integral, as they are the same as
+another time in the rotation. Those at right angles to it change which other reflections are excited, and are
+represented by 9 tilts about y. When the width is refined only their weights change. A mosaic spread of the crystal and
+small random errors of the orientation have nearly the same effect, so the width is the sum of all of these.
+
 **Comparison.** The sum of all frames in which a reflection was measured. The figure of merit is *wR*² for intensities;
-*R* for amplitudes and *wR* are printed too. The width of the rocking curves (mosaic spread) has no effect
-on the sum; it is found at the end, only for the graphs. `*_curves.txt` has all curves.
+*R* for amplitudes and *wR* are printed too. The width of the rocking curves is found at the
+end, with a Lorentzian, only for the graphs. It does not affect the refinement, so its angle is an independent check of `beam_spread`. `*_curves.txt` has all curves.
 
 The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
 
@@ -598,13 +605,18 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | Function | What it does |
 |---|---|
 | `Comparison` | Integrated intensities, their weights and the scale of the simulation, R factors, least-squares equations |
+| `beam_tilts` | Tilts that represent the angular spread of the beam |
+| `tilt_weights` | Their weights for a Lorentzian, and the derivatives for its width |
+| `tilt_sums` | Integrated intensities for each tilt |
+| `spread_sums` | Integrated intensities averaged over the directions of the beam |
+| `find_width` | The best angular width of the beam, from one simulation |
 | `spread_thickness` | Thicknesses and their weights for a crystal that is not flat |
-| `simulate_at` | Integrated intensities for a set of variables, and the derivatives for thickness and its spread |
+| `simulate_at` | Integrated intensities for a set of variables, and the derivatives for thickness, its spread and the width of the beam |
 | `equivalents` | A number for each group of reflections equivalent by symmetry |
 | `uncertainty` | Covariance of the parameters from the scatter between groups of equivalent reflections |
 | `scan_thickness` | Misfit of each reflection for a list of thicknesses |
 | `start_refinement` | Clears the record of the refinement, and finds the best thickness |
-| `refine` | Refines all variables, the thickness and its spread together by least squares |
+| `refine` | Refines all variables, the thickness, its spread and the angular width of the beam together by least squares |
 | `check_beams` | Compares the simulation with one that has at least twice as many beams |
 
 **Results**

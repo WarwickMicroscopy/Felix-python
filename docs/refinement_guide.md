@@ -249,7 +249,10 @@ reflection profiles. Then, in a new folder outside the Felix folder:
 3. **Refine** *B* first (`'D'`), then the coordinates (`'BD'`), with `refine_stages`.
 4. **Scale and shape of the crystal.** Try `scale_points = 8` and `thickness_spread = 0.2`. Keep them if *wR* is clearly
    better. They can change *B*, so compare the values with and without.
-5. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
+5. **Angular spread of the beam.** `beam_spread = 0.02` averages over a Lorentzian range of beam directions, and refines
+   its width. It is slow, so add it when the rest is right. Compare the width with that of the rocking curves, which is
+   printed at the end: they should be similar.
+6. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
    for charge. They need a very good match before, since the effect is on a few reflections with small |g|.
 
 The uncertainties come from the scatter between groups of equivalent reflections. Systematic errors, for example

@@ -23,7 +23,7 @@ import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import numpy as np
 from scipy.optimize import minimize
 from scipy.special import jv
@@ -38,6 +38,8 @@ TOGETHER = 16  # blocks in one calculation
 LARGEST = 3.0  # 1/Angstrom, |g| of the beams if there is no g_limit
 WEAK = 0.05  # 1/Angstrom, |s| of the beams included as a perturbation
 SLOWEST = 0.15  # see crossing_speed, slower reflections are not refined
+# directions that represent the angular width of the beam, half widths
+TILTS = (0.0, 0.6, 1.5, 3.5, 9.0)
 WORKERS = max((os.cpu_count() or 2) // 2, 1)
 
 
@@ -62,6 +64,8 @@ class Rotation:
     table: np.ndarray | None = None
     simulated: np.ndarray | None = None  # integrated, on the scale of counts
     width: tuple | None = None  # see fit_curves
+    tilts: np.ndarray = field(  # of the beam, see beam_tilts
+        default_factory=lambda: np.zeros(1))
 
     @property
     def reflection(self):
@@ -280,16 +284,18 @@ def set_rows(data, curves):
 # ---------------------------------------------------------------------------
 # geometry
 # ---------------------------------------------------------------------------
-def rotations(data, frame):
+def rotations(data, frame, tilt=0.0):
     """
     Matrices from the orthogonal frame of the crystal to x, y, z for a list of
-    positions in the rotation (frame numbers with a fraction), [n, 3, 3]
+    positions in the rotation (frame numbers with a fraction), [n, 3, 3].
+    tilt is an extra rotation about y, radians.
     """
     frame = np.asarray(frame, dtype=float)
     k = np.clip(np.floor(frame).astype(int), 0, len(data.angle) - 2)
     part = frame - k
     a = data.angle[k] * (1 - part) + data.angle[k+1] * part
     turn = data.turn[k] * (1 - part[:, None]) + data.turn[k+1] * part[:, None]
+    turn = turn + [0.0, tilt]
     zero, one = np.zeros(len(a)), np.ones(len(a))
     rotation = np.array([[one, zero, zero], [zero, np.cos(a), -np.sin(a)],
                          [zero, np.sin(a), np.cos(a)]]).transpose(2, 0, 1)
@@ -491,7 +497,7 @@ def index_table(lists):
     return np.stack(((rest - k) >> 20, k, l_), axis=-1).astype(int), code
 
 
-def choose_beams(here, data, number, wider=1.0):
+def choose_beams(here, data, number, wider=1.0, reach=0.0):
     """
     The beams for each few frames of the rotation, data.blocks, chosen once.
 
@@ -499,7 +505,8 @@ def choose_beams(here, data, number, wider=1.0):
     are those that are close to the Bragg condition and couple strongly to the
     incident beam or to the measured reflections, as in sim.choose_beams.
     Beams further away are weak and included as a perturbation, up to a
-    deviation parameter WEAK * wider.
+    deviation parameter WEAK * wider.  The beam has a range of directions, and
+    these have to be the right beams up to a tilt of reach (radians).
     """
     xtal, _, _, _, bloch, _, rc = here
     limit = rc.g_limit if rc.g_limit > 1e-9 else 2 * np.pi * LARGEST
@@ -526,7 +533,9 @@ def choose_beams(here, data, number, wider=1.0):
         if len(rows) == 0:
             continue
         ends = np.array([frames[0] - 0.5, frames.mean(), frames[-1] + 0.5])
-        g_z = g_o @ rotations(data, ends)[:, 2].T
+        g_z = np.concatenate([g_o @ rotations(data, ends, x)[:, 2].T for x in
+                              ((-reach, 0.0, reach) if reach else (0.0,))],
+                             axis=1)
         s = g_z - g_mag[:, None]**2 / (2 * bloch.big_k_mag)
         s = np.where(s.min(axis=1) * s.max(axis=1) < 0, 0,
                      np.abs(s).min(axis=1))
@@ -637,7 +646,7 @@ def propagate(potential, s_g, m, scale, thickness, out):
     return result
 
 
-def simulate(here, data, thickness, sampling=1.0):
+def simulate(here, data, thickness, sampling=1.0, tilts=None):
     """
     Intensity of each measurement (row) for a list of thicknesses,
     [n_thickness, n_rows], relative to the incident beam and averaged over the
@@ -648,6 +657,9 @@ def simulate(here, data, thickness, sampling=1.0):
     parameter.  sampling multiplies the number of points: use 2 or more if the
     intensity of each single frame matters, not only their sum.
 
+    With a list of tilts (radians, about y) the result is [n_tilts, n_thickness,
+    n_rows], see beam_tilts.
+
     With rc.plate = 1 the crystal is a plate with the surface normal rc.normal,
     and its thickness along the beam changes during the rotation.  Otherwise
     the thickness is the same in all frames.
@@ -655,10 +667,13 @@ def simulate(here, data, thickness, sampling=1.0):
     xtal, basis, cell, _, bloch, _, rc = here
     sim.prepare_crystal(xtal, basis, cell, bloch, rc)
     if data.blocks is None:
-        choose_beams(here, data, rc.min_strong_beams)
+        choose_beams(here, data, rc.min_strong_beams, 1.0,
+                     0.0 if tilts is None else np.abs(tilts).max())
     u = structure_table(here, data.table)
+    angles = np.zeros(1) if tilts is None else np.asarray(tilts, dtype=float)
+    n_a = len(angles)
     thickness = np.atleast_1d(np.asarray(thickness, dtype=float))
-    result = np.zeros((len(thickness), len(data.frame)), np.float32)
+    result = np.zeros((n_a, len(thickness), len(data.frame)), np.float32)
     normal = xtal.t_mat_c2o @ rc.normal
     normal = normal / np.linalg.norm(normal)
 
@@ -687,18 +702,19 @@ def simulate(here, data, thickness, sampling=1.0):
         outs = [np.unique(b.beam) for b in blocks]
         out = np.zeros((len(group), max(map(len, outs))), dtype=int)
         potential = np.zeros((len(group), n_beams, n_beams), complex)
-        s = np.zeros((len(group), BLOCK * n, n_beams))
+        s = np.zeros((len(group), n_a, BLOCK * n, n_beams))
         m = np.ones((len(group), n_beams))
         slope = np.array([prepared[i][1] for i in group])
         inside = (np.arange(n) + 0.5) / n - 0.5
         for i, b in enumerate(blocks):
             _, _, m_b, g_o = prepared[group[i]]
             size, n_angles = len(g_o), len(b.frames) * n
-            up = rotations(data, np.add.outer(b.frames, inside).ravel())[:, 2]
-            s[i, :n_angles, :size] = up @ g_o.T \
+            position = np.add.outer(b.frames, inside).ravel()
+            up = np.array([rotations(data, position, x)[:, 2] for x in angles])
+            s[i, :, :n_angles, :size] = up @ g_o.T \
                 - np.sum(g_o**2, axis=1) / (2 * bloch.big_k_mag)
             weak = b.weak @ xtal.t_mat_cr2or.T
-            s_weak = weak @ up.mean(axis=0) \
+            s_weak = weak @ up.mean(axis=(0, 1)) \
                 - np.sum(weak**2, axis=1) / (2 * bloch.big_k_mag)
             part = u[b.inside] - (u[b.inwards] / s_weak) @ u[b.outwards]
             # U_0 is already in K, but its absorption is not
@@ -706,13 +722,15 @@ def simulate(here, data, thickness, sampling=1.0):
             potential[i, :size, :size] = part
             out[i, :len(outs[i])] = outs[i]
             m[i, :size] = m_b
-        s[:, :, 0] = 0
-        values = propagate(potential, s, m, slope, thickness, out).reshape(
-            len(thickness), len(group), BLOCK, n, -1).mean(axis=3)
+        s[..., 0] = 0
+        values = propagate(potential, s.reshape(len(group), -1, n_beams), m,
+                           slope, thickness, out).reshape(
+            len(thickness), len(group), n_a, BLOCK, n, -1).mean(axis=4)
         for i, b in enumerate(blocks):
-            result[:, b.rows] = values[
-                :, i, data.frame[b.rows] - b.frames[0],
-                np.searchsorted(outs[i], b.beam)]
+            for a in range(n_a):
+                result[a][:, b.rows] = values[
+                    :, i, a, data.frame[b.rows] - b.frames[0],
+                    np.searchsorted(outs[i], b.beam)]
 
     prepared = [prepare(b) for b in data.blocks]
     # blocks of nearly the same size together
@@ -722,7 +740,7 @@ def simulate(here, data, thickness, sampling=1.0):
     with sim.threadpool_limits(1, "blas"), ThreadPoolExecutor(WORKERS) as pool:
         list(pool.map(calculate, groups[::-1]))
     rc.iter_count += 1
-    return result
+    return result[0] if tilts is None else result
 
 
 # ---------------------------------------------------------------------------
@@ -793,23 +811,79 @@ def spread_thickness(t, spread):
     return np.maximum(t * (1 + spread * x), 1.0), w / w.sum()
 
 
-def simulate_at(here, data, values, t, spread):
+def beam_tilts(width):
+    """
+    Tilts of the beam (radians, about y) that represent its range of directions,
+    a Lorentzian with about this half width at half maximum (degrees).
+
+    Only directions at right angles to the movement of the reflections matter.
+    Along the movement a different direction is the same as another time, and
+    has no effect on the sum over the complete rocking curve.
+    """
+    if width <= 0:
+        return np.zeros(1)
+    return np.radians(width) * np.concatenate((-np.array(TILTS[:0:-1]), TILTS))
+
+
+def tilt_weights(tilts, width):
+    """
+    Weights of these tilts for a Lorentzian of this width (degrees), and their
+    derivatives.  The intensity is taken as linear between the tilts and
+    constant outside.  When the width is refined only the weights change, so
+    the misfit is a smooth function of it.
+    """
+    if len(tilts) == 1:
+        return np.ones(1), np.zeros(1)
+
+    def weights(g):
+        # integrals of the distribution, and of x times it, up to each tilt
+        part = np.arctan(tilts / g) / np.pi
+        first = g / (2 * np.pi) * np.log(tilts**2 + g**2)
+        share = (np.diff(first) - tilts[:-1] * np.diff(part)) / np.diff(tilts)
+        w = np.append(np.diff(part) - share, 0) + np.append(0, share)
+        w[[0, -1]] += 0.5 - part[-1]
+        return w
+
+    g = np.radians(width)
+    return weights(g), (weights(1.01 * g) - weights(0.99 * g)) / (0.02 * width)
+
+
+def tilt_sums(here, data, thickness):
+    """integrated intensities [n_tilts, n_thickness, n]"""
+    return np.array([data.total(x.astype(float)) for x in
+                     simulate(here, data, thickness, 1.0, data.tilts)])
+
+
+def spread_sums(here, data, thickness, width):
+    """
+    Integrated intensities [n_thickness, n] averaged over the directions of the
+    beam, and their derivatives for the width
+    """
+    weight, change = tilt_weights(data.tilts, width)
+    sums = tilt_sums(here, data, thickness)
+    return np.tensordot(weight, sums, 1), np.tensordot(change, sums, 1)
+
+
+def simulate_at(here, data, values, t, spread, width=0.0):
     """
     Integrated intensities for these variables, and their derivatives for the
-    thickness and (if it is not zero) the spread of thickness
+    thickness and (those that are not zero) the spread of thickness and the
+    angular width of the beam
     """
     xtal, basis, rc = here[0], here[1], here[6]
     rc.refined_variable = np.array(values, dtype=float)
     sim.update_variables(xtal, basis, rc)
     nodes, w = spread_thickness(t, spread)
     d_t = min(sim.THICKNESS_STEP, nodes[0] / 2)
-    sums = data.total(simulate(here, data, np.add.outer(
-        [0, -d_t, d_t], nodes).ravel()).astype(float))
+    sums, wider = spread_sums(here, data, np.add.outer(
+        [0, -d_t, d_t], nodes).ravel(), width)
     middle, less, more = sums.reshape(3, len(nodes), -1)
     slope = (more - less) / (2 * d_t)
     easy = [(w * nodes / t) @ slope]
     if spread > 0:
         easy.append((w * (nodes - t) / spread) @ slope)
+    if width > 0:
+        easy.append(w @ wider[:len(nodes)])
     return w @ middle, np.array(easy)
 
 
@@ -836,7 +910,7 @@ def uncertainty(matrix, vector, group):
     return inverse @ (spread.T @ spread) @ inverse * n / max(n - n_p, 1)
 
 
-def scan_thickness(here, data, scan, spread):
+def scan_thickness(here, data, scan, spread, width=0.0):
     """
     Misfit of each reflection [n_thickness, n] for the thicknesses in scan,
     for the values in rc.refined_variable
@@ -846,7 +920,7 @@ def scan_thickness(here, data, scan, spread):
     top = scan.max() * (1 + 3 * spread)
     grid = np.linspace(0, top, max(int(top / 50) + 1, 2))[1:]
     sums = np.concatenate((np.zeros((1, len(data.hkl))),
-                           data.total(simulate(here, data, grid).astype(float))))
+                           spread_sums(here, data, grid, width)[0]))
     grid, compare = np.append(0, grid), Comparison(data, rc)
     result = []
     for t in scan:
@@ -867,24 +941,52 @@ def start_refinement(here, data):
     n = len(data.hkl)
     cbed.weight = np.full(n, 1 / n)
     rc.fit_log, rc.param_log, rc.best_fit = [], [], np.inf
+    if (rc.beam_spread > 0) != (len(data.tilts) > 1):
+        data.tilts, data.blocks = beam_tilts(rc.beam_spread), None
     if data.blocks is None or bloch.strong_beam_indices is None:
         sim.prepare_crystal(*here[:3], bloch, rc)
-        choose_beams(here, data, rc.min_strong_beams)
+        choose_beams(here, data, rc.min_strong_beams, 1.0, data.tilts.max())
         bloch.strong_beam_indices = []  # None: choose them again
     rc.best_t = 0
     if len(rc.thickness) > 1:
-        foms = scan_thickness(here, data, rc.thickness, rc.thickness_spread)
+        foms = scan_thickness(here, data, rc.thickness, rc.thickness_spread,
+                              rc.beam_spread)
         rc.best_t = int(np.argmin(foms.mean(axis=1)))
         if rc.thickness_scan is None:
             rc.thickness_scan = (np.copy(rc.thickness), foms)
         print(f"  Best thickness {rc.thickness[rc.best_t]/10:.1f} nm, figure "
               f"of merit {100*foms.mean(axis=1)[rc.best_t]:.2f}%")
+    if rc.beam_spread > 0:
+        find_width(here, data)
+
+
+def find_width(here, data):
+    """
+    The best angular width of the beam for the present structure and thickness.
+    This needs only one simulation, as the tilts stay the same.  They are
+    changed afterwards if they do not suit this width.
+    """
+    rc = here[6]
+    for _ in range(4):
+        nodes, w = spread_thickness(rc.thickness[rc.best_t], rc.thickness_spread)
+        sums = np.tensordot(tilt_sums(here, data, nodes), w, (1, 0))
+        compare, now = Comparison(data, rc), np.degrees(data.tilts.max()) / TILTS[-1]
+        widths = now * np.geomspace(0.25, 4, 81)
+        foms = [compare.misfit(tilt_weights(data.tilts, x)[0] @ sums).mean()
+                for x in widths]
+        rc.beam_spread = float(widths[np.argmin(foms)])
+        if 0.7 < rc.beam_spread / now < 1.4:
+            break
+        data.tilts, data.blocks = beam_tilts(rc.beam_spread), None
+        choose_beams(here, data, rc.min_strong_beams, 1.0, data.tilts.max())
+    print(f"  Best angular width of the beam {rc.beam_spread:.4f} degrees, "
+          f"figure of merit {100*min(foms):.2f}%")
 
 
 def refine(here, data, max_cycles=30):
     """
-    Refines all variables, the thickness and its spread together by least
-    squares (Levenberg-Marquardt) on the integrated intensities.  As in
+    Refines all variables, the thickness, its spread and the angular width of
+    the beam together by least squares (Levenberg-Marquardt) on the integrated intensities.  As in
     sim.refine_together the derivatives are calculated at the start and at the
     end, and corrected after each step in between.
     """
@@ -892,9 +994,11 @@ def refine(here, data, max_cycles=30):
     compare = Comparison(data, rc)
     group = equivalents(xtal, data.hkl)
     n_v, n_s = rc.n_variables, int(rc.thickness_spread > 0)
-    t, spread = float(rc.thickness[rc.best_t]), float(rc.thickness_spread)
+    n_b = int(rc.beam_spread > 0)
+    t, spread, width = (float(x) for x in (
+        rc.thickness[rc.best_t], rc.thickness_spread, rc.beam_spread))
     best = np.array(rc.refined_variable, dtype=float)
-    now, easy = simulate_at(here, data, best, t, spread)
+    now, easy = simulate_at(here, data, best, t, spread, width)
     fom = compare.misfit(now).mean()
 
     def text(simulated):
@@ -904,7 +1008,9 @@ def refine(here, data, max_cycles=30):
     def rest():
         return f"  Thickness {t/10:.2f} +/- {sigma[n_v]/10:.2f} nm" + (
             f", spread {100*spread:.1f} +/- {100*sigma[n_v+1]:.1f}%"
-            if n_s else "")
+            if n_s else "") + (
+            f"\n  Angular width of the beam {width:.4f} +/- "
+            f"{sigma[n_v+n_s+1]:.4f} degrees" if n_b else "")
 
     print(f"  At the start: figure of merit {100*fom:.3f}%, {text(now)}, "
           f"{len(now)} reflections")
@@ -922,7 +1028,8 @@ def refine(here, data, max_cycles=30):
                 if np.any(sim.within_limits(basis, rc, trial) != trial):
                     d = -d
                     trial[i] = best[i] + d
-                raw[i] = (simulate_at(here, data, trial, t, spread)[0] - now) / d
+                raw[i] = (simulate_at(here, data, trial, t, spread, width)[0]
+                          - now) / d
         rc.refined_variable = np.copy(best)
         sim.update_variables(xtal, basis, rc)
         derivatives = np.concatenate((raw, easy))
@@ -938,7 +1045,9 @@ def refine(here, data, max_cycles=30):
                 break
             t_new = max(t + step[n_v], 20.0)
             s_new = float(np.clip(spread + step[n_v+1], 0.01, 0.6)) if n_s else 0
-            new, easy_new = simulate_at(here, data, trial, t_new, s_new)
+            b_new = float(np.clip(width + step[n_v+n_s+1], width / 3, 3 * width)
+                          ) if n_b else 0.0
+            new, easy_new = simulate_at(here, data, trial, t_new, s_new, b_new)
             result = compare.misfit(new).mean()
             if result <= fom:
                 accepted = True
@@ -951,9 +1060,9 @@ def refine(here, data, max_cycles=30):
         gain, last = fom - result if accepted else 0.0, best
         if accepted:
             sim.correct_derivatives(sigma[:n_v], raw, step[:n_v], new - now
-                                    - step[n_v:n_v+1+n_s] @ easy)
-            best, t, spread, now, easy, fom = \
-                trial, t_new, s_new, new, easy_new, result
+                                    - step[n_v:] @ easy)
+            best, t, spread, width, now, easy, fom = \
+                trial, t_new, s_new, b_new, new, easy_new, result
             damping = max(damping / 10, 1e-6)
             rc.fit_log.append(fom)
             rc.param_log.append(np.copy(best))
@@ -985,6 +1094,8 @@ def refine(here, data, max_cycles=30):
     rc.refined_variable_sigma, rc.thickness_sigma = sigma[:n_v], sigma[n_v]
     rc.refined_thickness, rc.thickness_spread = t, spread
     rc.spread_sigma = sigma[n_v+1] if n_s else 0.0
+    rc.beam_spread = width
+    rc.beam_sigma = sigma[n_v+n_s+1] if n_b else 0.0
     rc.best_var, rc.best_fit = np.copy(best), fom
     rc.pattern_fom = compare.misfit(now)
     rc.correlation = (covariance / (np.outer(sigma, sigma) + 1e-30))[:n_v, :n_v]
@@ -1033,18 +1144,20 @@ def check_beams(here, data):
 def blurred(data, g, rows, constant, mosaic):
     """
     Simulated rocking curves with the width that experimental ones have: a
-    normal distribution of deviation parameters, with a constant part (1/A) and
-    one from the mosaic spread of the crystal (degrees)
+    Lorentzian, with a constant part (1/A) and one from the angular width of the
+    beam and the mosaic spread of the crystal (degrees), half widths
     """
     result = np.zeros(len(rows))
-    size = np.hypot(2 * np.pi * constant,
-                    np.radians(mosaic) * np.linalg.norm(g[:, :2], axis=1))
+    size = 2 * np.pi * constant \
+        + np.radians(mosaic) * np.linalg.norm(g[:, :2], axis=1)
     frames = size / (np.abs(g[:, 1]) * data.step)
     for i, width in enumerate(frames):
         k = slice(data.first[i], data.first[i+1])
         f = data.frame[k].astype(float)
-        x = np.exp(-0.5 * ((f[:, None] - f) / max(width, 0.05))**2)
-        result[k] = x @ (rows[k] / x.sum(axis=0))
+        # the part of the Lorentzian that is in each frame
+        x = np.arctan((np.subtract.outer(f, f) + [[[0.5]], [[-0.5]]])
+                      / max(width, 0.02)) / np.pi
+        result[k] = (x[0] - x[1]) @ rows[k]
     return result
 
 
@@ -1052,11 +1165,14 @@ def fit_curves(here, data, strongest=150):
     """
     Finds the width of the rocking curves, from the strongest reflections.  It
     is not used in the refinement.  Returns the constant part (1/Angstrom) and
-    the mosaic spread (degrees), and all curves on the scale of the experiment.
+    the angle (degrees), see blurred, and all curves on the scale of the experiment.
     """
     xtal, bloch, rc = here[0], here[4], here[6]
     nodes, w = spread_thickness(rc.refined_thickness, rc.thickness_spread)
-    rows = w @ simulate(here, data, nodes, 2.0)  # single frames need more
+    # single frames need more angles
+    rows = w @ simulate(here, data, nodes, 2.0,
+                        data.tilts)
+    rows = np.tensordot(tilt_weights(data.tilts, rc.beam_spread)[0], rows, 1)
     g = deviation(xtal, bloch, data, data.hkl, data.centre)[1]
     total = data.total(data.counts)
     part = Rotation(**{k: getattr(data, k) for k in
@@ -1074,13 +1190,13 @@ def fit_curves(here, data, strongest=150):
                          np.diff(part.first))
         return np.sum(((f * curve - part.counts) / size)**2)
 
-    best = minimize(cost, [0.5, 0.3], method='Nelder-Mead',
+    best = minimize(cost, [0.2, 0.1], method='Nelder-Mead',
                     options=dict(xatol=0.01, fatol=1e-3)).x
     constant, mosaic = np.abs(best) * [1e-3, 0.1]
     curves = blurred(data, g, rows, constant, mosaic)
     curves *= np.repeat(data.simulated / data.total(curves), np.diff(data.first))
-    print(f"Width of the rocking curves: {1000*constant:.2f}e-3 1/Å and a mosaic "
-          f"spread of {mosaic:.3f} degrees (standard deviations)")
+    print(f"Width of the rocking curves: {1000*constant:.2f}e-3 1/Å and "
+          f"{mosaic:.4f} degrees from the beam and the mosaic spread (half widths)")
     return constant, mosaic, curves
 
 
@@ -1164,7 +1280,7 @@ def run(here):
     check_beams(here, data)
     if rc.refine_mode == 'S':
         now, _ = simulate_at(here, data, [], rc.thickness[rc.best_t],
-                             rc.thickness_spread)
+                             rc.thickness_spread, rc.beam_spread)
         compare = Comparison(data, rc)
         data.simulated = now * compare.scale(now)
         rc.refined_thickness = rc.thickness[rc.best_t]
@@ -1182,7 +1298,8 @@ def run(here):
     if len(scan) < 4:
         scan = rc.refined_thickness * np.linspace(0.6, 1.4, 17)
     rc.thickness_final = (scan, scan_thickness(here, data, scan,
-                                               rc.thickness_spread))
+                                               rc.thickness_spread,
+                                               rc.beam_spread))
     data.width = fit_curves(here, data)
     save(here, data, data.width[2])
     report.write_cred_report(here, data, time.time() - start)

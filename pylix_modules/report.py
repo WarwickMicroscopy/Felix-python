@@ -648,6 +648,9 @@ def cred_summary(page, here, data, seconds):
         ("Spread of thickness, standard deviation",
          f"{100*rc.thickness_spread:.1f} +/- {100*rc.spread_sigma:.1f} %"
          if rc.thickness_spread else "none"),
+        ("Angular width of the beam, half width",
+         f"{rc.beam_spread:.4f} +/- {rc.beam_sigma:.4f} degrees"
+         if rc.beam_spread else "none"),
         ("Reflections (crossings of the Ewald sphere)", len(data.hkl)),
         ("Frames, angles", f"{len(angle)}, {angle[0]:.1f} to {angle[-1]:.1f} "
          "degrees"),
@@ -753,8 +756,8 @@ def cred_curves_page(page, here, data, columns=4, rows=6):
     page.text("Points: observed intensity in each frame, line: simulation. The "
               "area of a simulated curve has the common scale. The widths come "
               "from all curves together and were not used in the refinement: "
-              f"standard deviations {1000*constant:.2f}e-3 1/\u00c5 and "
-              f"{mosaic:.3f} degrees. Every "
+              f"Lorentzians with half widths {1000*constant:.2f}e-3 1/\u00c5 and "
+              f"{mosaic:.4f} degrees. Every "
               "tenth of the reflections in order of intensity.", 8, GREY)
     total = data.total(data.counts)
     order = np.argsort(-total)

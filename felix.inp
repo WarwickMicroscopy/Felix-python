@@ -129,6 +129,9 @@ orientation_window: the orientation of each frame is corrected with the reflecti
     window of +/- this number of frames (default 25).  0 = one correction for all frames
 thickness_spread: start value for the standard deviation of the thickness, relative, e.g. 0.2.
     It is refined.  0 = the same thickness everywhere (default)
+beam_spread: start value for the angular spread of the beam, the half width at half maximum of a
+    Lorentzian in degrees, e.g. 0.02.  It is refined.  0 = parallel beam (default).  With it a
+    calculation takes about 9 times longer
 scale_points: the scale is linear between this number of points in the rotation.  1 = constant (default)
 cred_error: relative error of each intensity, added to that given by PETS (default 0.05)
 plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = the thickness along
