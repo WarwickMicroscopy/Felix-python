@@ -283,6 +283,8 @@ The simulation, everything needed to compare it with experiment, and the least s
 
 | Function | What it does |
 |---|---|
+| `set_background` | The terms of the smooth background that is left free in each pattern (`background_order`) |
+| `without_background` | The part of a pattern that a smooth background can't describe |
 | `set_distortion_terms` | Terms of a smooth distortion that is the same for all patterns |
 | `displacement` | Displacement (rows, columns) of pattern j in unbinned pixels |
 | `move` | The image at positions displaced by u (rows, columns), in pixels |
@@ -298,6 +300,9 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `dotc` | As zncc, but the mean is not subtracted |
 | `best_shift` | The shift (rows, columns) of a simulated image, up to +/- limit pixels in each direction, that gives the best correlation with experiment |
 | `blur` | Gaussian blur of a set of images [..., pix\_x, pix\_y, n] |
+| `total_blur` | Radius of the blur in binned pixels, with the average over a binned pixel |
+| `blur_derivative` | dI/d(blur\_radius), from the diffusion equation, without a simulation |
+| `fit_blur` | The best blur to start with, for image\_processing 2 |
 
 **Comparison with experiment**
 
@@ -338,7 +343,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 |---|---|
 | `simulate_at` | Processed simulations at one point, for t and one step on each side |
 | `find_derivatives` | Derivatives of the patterns for all variables, one simulation for each |
-| `thickness_derivatives` | DI/dt from simulations for three thicknesses, and from this the derivatives for the thickness gradient, which need no simulations of their own |
+| `easy_derivatives` | DI/dt from simulations for three thicknesses, and from this the derivatives for the thickness gradient, which need no simulations of their own |
 | `correct_derivatives` | Broyden's method: changes the derivatives as little as possible to agree with the change of the simulation that a step gave. scale has a typical change of each variable and of the thickness, here their uncertainties |
 | `misfit` | Figure of merit including the penalty for a distortion with coefficients shape, the simulation after the distortion, and the figure of merit of each pattern |
 | `equations` | `normal_equations` for the variables, thickness and distortion, with the penalty |

@@ -855,6 +855,37 @@ def test_exchange(make, monkeypatch):
         make(refine_mode='C', atomic_sites=[], exchange_sites=[[2, 3]])
 
 
+def test_background(make):
+    """a smooth background in the data has no effect with background_order"""
+    here = make(refine_mode='H')
+    sim.simulate(*here)
+    bloch, cbed, rc = here[4:]
+    cbed.g_xy = np.zeros((bloch.n_out, 2))
+    image = cbed.lacbed_sim[0]
+    x = np.linspace(-1, 1, len(image))
+    y, x = np.meshgrid(x, x, indexing='ij')
+    smooth = image.std(axis=(0, 1)) * (2 + x - y + 3*x*y + 2*x**2)[..., None]
+    other = np.roll(image, 1, axis=0)
+    for common in (0, 1):
+        rc.common_scale = common
+        cbed.lacbed_expt_raw = 700 * (image + smooth)
+        rc.background_order = 0
+        sim.prepare_experiment(cbed, rc)
+        assert sim.mismatch(cbed, rc, image).min() > 0.05
+        rc.background_order = 2
+        sim.prepare_experiment(cbed, rc)
+        assert np.isclose(sim.one_scale(cbed, image), 700)
+        assert sim.mismatch(cbed, rc, image).max() < 1e-6
+        # derivatives of the figure of merit agree with the equations
+        cbed.lacbed_expt_raw = 700 * (image + smooth + 0.1 * other)
+        sim.prepare_experiment(cbed, rc)
+        _, vector = sim.normal_equations(cbed, rc, image, [other])
+        foms = [cbed.weight @ sim.mismatch(cbed, rc, image + d * other)
+                for d in (-1e-4, 1e-4)]
+        assert np.isclose((foms[0] - foms[1]) / 2e-4, vector.sum(axis=0)[0],
+                          rtol=1e-2)
+
+
 def test_common_scale(make):
     """with one scale for all patterns a wrong relative intensity counts"""
     everything = make(refine_mode='C', common_scale=1)
@@ -1206,3 +1237,36 @@ def test_readme_lists_every_function():
             for found in re.findall(r"^(?:def|class) (\w+)", f.read(), re.M):
                 assert f"`{found}`" in readme, f"{found} in {name}"
 
+def test_blur(make):
+    """the derivative for the blur is right, and it is refined with the rest"""
+    here = make(initial_thickness=530.0, image_processing=1, blur_radius=0.9)
+    cbed, rc = here[5:]
+    sim.simulate(*here)
+    images = sim.processed_simulation(cbed, rc, slice(None))
+    d, changed = 1e-3, []
+    for rc.blur_radius in (0.9 + d, 0.9 - d):
+        changed.append(sim.processed_simulation(cbed, rc, slice(None)))
+    rc.blur_radius = 0.9
+    difference = (changed[0] - changed[1]) / (2 * d)
+    assert np.allclose(sim.blur_derivative(rc, images), difference,
+                       atol=1e-3 * np.abs(difference).max())
+    # the right width, also for less than a pixel, and nothing is lost
+    point = np.zeros((31, 31, 1))
+    point[15, 15] = 1
+    for radius in (0.2, 0.5, 2.0):
+        spot = sim.blur(point, radius)[:, :, 0]
+        assert np.isclose(spot.sum(), 1)
+        assert np.isclose(spot.sum(axis=0) @ (np.arange(31) - 15)**2,
+                          radius**2, rtol=1e-3)
+
+    data = simulated_experiment(make, [0.6], noise=1e5, refine_mode='H',
+                                image_processing=1, blur_radius=1.3)
+    here = make(refine_mode='H', initial_thickness=525.0, image_processing=2,
+                blur_radius=0.5)
+    sim.simulate(*here)
+    here[5].lacbed_expt_raw = data
+    sim.refine(*here)
+    rc = here[6]
+    assert list(rc.refined_variable_type) == [40, 44]
+    assert abs(rc.refined_variable[1] - 1.3) < 0.05
+    assert abs(rc.refined_thickness - 530) < 2

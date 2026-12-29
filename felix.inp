@@ -56,9 +56,12 @@ max_shift: largest shift in pixels, types 0, 2 and 3 (default 5).  The same
     number of pixels is left out at the edges, whatever the shift
 distortion_sigma: for type 4, the distortion (root mean square, in pixels)
     that adds 1% to the figure of merit (default 1).  Smaller = less distortion
-image_binning: averages n x n pixels during a refinement (default 1 = none).
+image_binning: averages n x n pixels during a refinement (default 1 = none).  If it is too large
+    the refined blur is too large as well, there is a warning at the end.
     The final simulation has all pixels.  2 or 3 gives almost the same answers, unless
     there are lines narrower than the larger pixels
+background_order: a smooth background is left free in each pattern, a polynomial of this order.
+    The default 0 is a constant.  Use 2 for data with diffuse intensity that was not subtracted
 weighting_flag: 0 = all patterns are equal, 1 = noisy patterns count less
 
 Strong beams: min_strong_beams beams are included fully and the rest of the pool as a
@@ -121,7 +124,7 @@ Space group in felix.cif: any setting, old or new names (Cmca = Cmce).  The symm
 Image processing:
     None, 0
     Gaussian blur, 1, given by blur radius
-    Fitted gaussian blur 2, that which gives the best figure of merit
+    Refined gaussian blur, 2, together with the other variables.  Costs no extra simulations
 
 Plot:
     None, 0

@@ -68,6 +68,7 @@ def set_up_variables(xtal, basis, rc):
         40 H = convergence angle
         41 I = accelerating voltage, kV
         42, 43 T = thickness gradient, up and right
+        44 = blur of the simulation, with image_processing 2
         50 K = Kappa
         51 J = valence electrons
     rc.refined_variable_scale   initial step
@@ -215,6 +216,8 @@ def set_up_variables(xtal, basis, rc):
     if 'T' in mode:
         add(rc.thickness_gradient[0], 42)
         add(rc.thickness_gradient[1], 43)
+    if rc.image_processing == 2 and variables and not set(mode) & set('OX'):
+        add(rc.blur_radius, 44)
     rc.neutral_atom = None
     charged = sites if rc.charge_sites is None \
         else [int(i) for i in np.ravel(rc.charge_sites)]
@@ -432,7 +435,7 @@ def variable_names(basis, rc):
         name = {20: "", 21: "occupancy", 22: "B", 30: "a", 31: "b", 32: "c",
                 33: "alpha", 34: "beta", 35: "gamma", 40: "convergence angle",
                 41: "voltage", 42: "thickness, to the top",
-                43: "thickness, to the right", 50: "kappa", 51: "valence"}.get(typ)
+                43: "thickness, to the right", 44: "blur", 50: "kappa", 51: "valence"}.get(typ)
         if typ == 20:
             v = rc.atom_refine_vec[i]
             axis = np.flatnonzero(np.abs(v) > 1e-6)
@@ -539,7 +542,7 @@ def select_groups(here):
     sims = sim.simulate_at(here, rc.refined_variable, t)
     moved = sim.misfit(cbed, rc, sims[1], shape)[1]
     raw = sim.find_derivatives(here, rc.refined_variable, t, sims[1])
-    sim.thickness_derivatives(rc, raw, sims)
+    sim.easy_derivatives(rc, raw, sims)
     matrix, _, vector = sim.equations(cbed, rc, moved, raw, shape,
                                       sim.pattern_parts(cbed, n_v))
     vector = vector[np.any(vector, axis=1)]
@@ -800,7 +803,7 @@ def check_model(here):
     if rc.absorption_method == 2:
         changes += [(f"absorption {100*x:+.0f}%", dict(absorption_scale=(1 + x)
                      * rc.absorption_scale)) for x in (-0.1, 0.1)]
-    if rc.image_processing:
+    if rc.image_processing == 1:  # otherwise it is refined
         changes += [(f"blur {x:+.1f} pixels", dict(blur_radius=max(
             rc.blur_radius + x, 0))) for x in (-0.2, 0.2)]
     if rc.common_scale:

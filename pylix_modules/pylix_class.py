@@ -163,6 +163,7 @@ class RunControl:
     # these have default values, so felix.inp does not need them
     image_binning = 1  # n x n pixels are averaged during refinement
     accurate_beams = 0  # see simulate.refine_together
+    background_order = 0  # of the polynomial left free in each pattern, 0-3
     fix_along_beam = 0  # 1: coordinates along the beam are not refined
     thickness_gradient = (0.0, 0.0)  # increase to the top and right edges, A
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
@@ -294,6 +295,7 @@ class Cbed:
     needed       : (imgX, imgY) bool   pixels to simulate, None = all
     distortion   : coefficients of the smooth distortion for all patterns:
                    rows, columns, then (rows, columns) proportional to g
+    background   : for each pattern (n_valid, n_terms), or None = a constant
     terms        : (n_terms, imgX, imgY)   orthogonal polynomials for these
 
     lacbed_mask_i, lacbed_mask_j : used in correlation analysis (mode X).
@@ -316,6 +318,7 @@ class Cbed:
     needed: NDArray[np.bool_] | None = None
     distortion: NDArray[np.floating] | None = None
     terms: NDArray[np.floating] | None = None
+    background: list | None = None
     g_xy: NDArray[np.floating] | None = None  # g/rms(g) for each pattern
     use_g_shift: bool = True
 

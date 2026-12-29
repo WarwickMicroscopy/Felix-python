@@ -19,8 +19,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from scipy.constants import c, h, e, m_e, angstrom
-from scipy.ndimage import binary_dilation, gaussian_filter, map_coordinates, sobel
-from scipy.special import jv
+from scipy.ndimage import binary_dilation, convolve1d, map_coordinates, sobel
+from scipy.optimize import minimize_scalar
+from scipy.special import ive, jv
 from skimage.filters import median
 from skimage.registration import phase_cross_correlation
 import matplotlib.pyplot as plt
@@ -517,15 +518,48 @@ def prepare_experiment(cbed, rc):
             sigma = noise_level(image, ok)
             cbed.weight[j] = max(1 - sigma**2 / image[ok].var(), 0.0)
     cbed.weight /= cbed.weight.sum()
+    set_background(cbed, rc)
 
     # The simulation is only needed where some pattern has data, and around it
     # for the blur, the distortion and the cubic interpolation.  (When the
     # crystal is bent or tilted a large part can be empty.)
-    around = 6 + int(np.ceil(4 * rc.blur_radius + rc.max_shift
+    largest = max(rc.blur_radius, 3.0 if rc.image_processing == 2 else 0.0)
+    around = 6 + int(np.ceil(4 * largest + rc.max_shift
                              / rc.image_binning))
     cbed.needed = binary_dilation(cbed.valid.any(axis=2), iterations=around,
                                   structure=np.ones((3, 3), dtype=bool))
     set_distortion_terms(cbed, rc)
+
+
+def set_background(cbed, rc):
+    """
+    Smooth background that is left free in each pattern: a polynomial in x and
+    y of order rc.background_order, fitted together with the scale of the
+    simulation.  0 is a constant.  cbed.background[j] has the terms for the
+    valid pixels of pattern j, orthonormal, [n_valid, n_terms].
+    """
+    cbed.background = [None] * cbed.valid.shape[2]
+    if rc.background_order < 1:
+        return
+    x = np.linspace(-1, 1, cbed.valid.shape[0])
+    y, x = np.meshgrid(x, x, indexing='ij')
+    for j in np.flatnonzero(cbed.weight):
+        ok = cbed.valid[:, :, j]
+        terms = [x[ok]**i * y[ok]**(k-i) for k in range(rc.background_order + 1)
+                 for i in range(k + 1)]
+        cbed.background[j] = np.linalg.qr(np.array(terms).T)[0]
+
+
+def without_background(cbed, values, j):
+    """
+    The part of values [..., n_valid] of pattern j that a smooth background
+    can't describe.  Comparing these parts of experiment and simulation is the
+    same as fitting the background again for every comparison.
+    """
+    terms = cbed.background[j]
+    if terms is None:
+        return values - values.mean(axis=-1, keepdims=True)
+    return values - (values @ terms) @ terms.T
 
 
 def set_distortion_terms(cbed, rc):
@@ -605,7 +639,7 @@ def one_scale(cbed, sim):
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         ex, s = cbed.lacbed_expt[:, :, j][ok], sim[:, :, j][ok]
-        ex, s = ex - ex.mean(), s - s.mean()
+        ex, s = (without_background(cbed, v, j) for v in (ex, s))
         w = cbed.weight[j] / (ex @ ex)
         top += w * (ex @ s)
         bottom += w * (s @ s)
@@ -621,15 +655,18 @@ def mismatch(cbed, rc, sim):
     scale for all patterns.  That is almost the same number if the relative
     intensities are right, and larger if not.
     """
-    if not rc.common_scale:
+    if not rc.common_scale and rc.background_order < 1:
         return 1 - zncc(cbed.lacbed_expt, sim, cbed.valid)
-    scale = one_scale(cbed, sim)
+    scale = one_scale(cbed, sim) if rc.common_scale else None
     result = np.ones(sim.shape[2])
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         ex, s = cbed.lacbed_expt[:, :, j][ok], sim[:, :, j][ok]
-        ex = ex - ex.mean()
-        result[j] = np.sum((ex - scale * (s - s.mean()))**2) / (2 * ex @ ex)
+        ex, s = (without_background(cbed, v, j) for v in (ex, s))
+        if scale is None:
+            result[j] -= ex @ s / (np.sqrt((ex @ ex) * (s @ s)) + 1e-30)
+        else:
+            result[j] = np.sum((ex - scale * s)**2) / (2 * ex @ ex)
     return result
 
 
@@ -664,9 +701,70 @@ def best_shift(expt, sim, valid, limit):
 
 
 def blur(images, radius):
-    """Gaussian blur of a set of images [..., pix_x, pix_y, n]"""
-    sigma = (0,) * (images.ndim - 3) + (radius, radius, 0)
-    return gaussian_filter(images, sigma=sigma)
+    """
+    Gaussian blur of a set of images [..., pix_x, pix_y, n].
+
+    The discrete form of a Gaussian, exp(-t) I_n(t) with t = radius**2.  Values
+    of a normal Gaussian at each pixel are wrong when it is narrower than a
+    pixel, as it often is after binning.  This has the right width for any
+    radius, and its derivative is exactly blur_derivative.
+    """
+    n = int(np.ceil(5 * radius)) + 3
+    kernel = ive(np.arange(-n, n + 1), radius**2)
+    for axis in (-3, -2):
+        images = convolve1d(images, kernel / kernel.sum(), axis=axis)
+    return images
+
+
+def total_blur(rc):
+    """radius in binned pixels, with the average over a binned pixel"""
+    n = rc.image_binning
+    return np.hypot(rc.blur_radius if rc.image_processing != 0 else 0.0,
+                    np.sqrt((n**2 - 1) / 12)) / n
+
+
+def blur_derivative(rc, images):
+    """
+    dI/d(blur_radius) from images that are already blurred.  A Gaussian obeys
+    the diffusion equation, dI/d(radius**2) = 1/2 (d2I/dx2 + d2I/dy2), so this
+    needs no simulation.
+    """
+    second = sum(convolve1d(images, [1.0, -2.0, 1.0], axis=axis)
+                 for axis in (-3, -2))
+    return rc.blur_radius / rc.image_binning**2 * second
+
+
+SMALLEST_BLUR = 0.1  # pixels.  The derivative is zero for no blur at all
+
+
+def fit_blur(cbed, rc):
+    """
+    The best rc.blur_radius for a simulation, to start a refinement.  Only
+    needs the best thickness, which is checked again with the new blur.
+    """
+    def fom(radius, i):
+        rc.blur_radius = float(radius)
+        sim = processed_simulation(cbed, rc, i)
+        if rc.correlation_type == 4:
+            sim = apply_distortion(cbed, rc, sim)
+        return cbed.weight @ mismatch(cbed, rc, sim)
+
+    last, n_t = None, len(rc.thickness)
+    for _ in range(3):
+        i = int(np.argmin([fom(rc.blur_radius, k) for k in range(n_t)])) \
+            if n_t > 1 else 0
+        if i == last:
+            break
+        rc.blur_radius = max(float(minimize_scalar(
+            fom, args=(i,), bounds=(0, LARGEST_BLUR), method="bounded",
+            options={"xatol": 0.02}).x), SMALLEST_BLUR)
+        last = i
+    print(f"  Best blur {rc.blur_radius:.2f} pixels")
+    if rc.refined_variable is not None:  # start from there
+        rc.refined_variable[rc.refined_variable_type == 44] = rc.blur_radius
+
+
+LARGEST_BLUR = 8.0  # pixels
 
 
 def processed_simulation(cbed, rc, t):
@@ -676,9 +774,7 @@ def processed_simulation(cbed, rc, t):
     Binned experimental pixels are averages, while the simulation is for the
     centre of each pixel, so averaging is included in the blur.
     """
-    n = rc.image_binning
-    radius = np.hypot(rc.blur_radius if rc.image_processing != 0 else 0.0,
-                      np.sqrt((n**2 - 1) / 12)) / n
+    radius = total_blur(rc)
     sim = cbed.lacbed_sim[t]
     return blur(sim, radius) if radius > 0 else sim
 
@@ -698,7 +794,8 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
     """
     Least-squares equations for the parameters and the distortion.
 
-    Each pattern is fitted as a*sim+b.  With e the experiment and s the
+    Each pattern is fitted as a*sim+b, where b is a constant or a smooth
+    background.  With e the experiment and s the
     simulation, both with zero mean and unit length, the residual r = e-cc*s
     and the change of the correlation is d(cc) = r.ds.  The equations are
     scaled so that they give the minimum of the mean of 1-cc, the figure of
@@ -731,12 +828,12 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         ex = cbed.lacbed_expt[:, :, j][ok]
+        ex = without_background(cbed, ex, j)
         size_ex = ex.std()
-        ex = (ex - ex.mean()) / size_ex
-        s = sim[:, :, j][ok]
-        s0 = s - s.mean()
-        s0 /= np.sqrt(s0 @ s0) + 1e-30
-        scale = (ex @ s0) / np.sqrt(np.sum((s - s.mean())**2) + 1e-30)
+        ex = ex / size_ex
+        s = without_background(cbed, sim[:, :, j][ok], j)
+        s0 = s / (np.sqrt(s @ s) + 1e-30)
+        scale = (ex @ s0) / np.sqrt(s @ s + 1e-30)
         columns = [d[:, :, j][ok] for d in derivatives]
         if n_d:
             # simple differences between pixels are too small for sharp lines,
@@ -752,9 +849,9 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
                 qx, qy = cbed.g_xy[j]
                 columns += [g_y*qx, g_y*qy, g_x*qx, g_x*qy]
         if rc.common_scale:
-            columns = np.array(columns) * common / size_ex
-            columns -= columns.mean(axis=1, keepdims=True)
-            fit = common / size_ex * (s - s.mean())
+            columns = without_background(
+                cbed, np.array(columns) * common / size_ex, j)
+            fit = common / size_ex * s
             residual = ex - fit
             w = cbed.weight[j] / len(ex)
             matrix += w * columns @ columns.T
@@ -763,8 +860,8 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
             scale_scale += w * fit @ fit
             scale_vector[j] = w * parts(fit[None], residual, ok)[:, 0]
             continue
-        columns = np.array(columns) * max(scale, 0.0)
-        columns -= columns.mean(axis=1, keepdims=True)
+        columns = without_background(
+            cbed, np.array(columns) * max(scale, 0.0), j)
         columns -= np.outer(columns @ s0, s0)
         residual = ex - (ex @ s0) * s0
         cc = (ex @ s0) / np.sqrt(len(ex))
@@ -824,13 +921,8 @@ def figure_of_merit(bloch, cbed, rc):
     """
     expt, valid = cbed.lacbed_expt, cbed.valid
     if rc.image_processing == 2 and not rc.blur_fitted:
-        radii = np.arange(0.2, 3.1, 0.2)
-        fits = [np.min((1 - np.array([zncc(expt, s, valid) for s in
-                        blur(cbed.lacbed_sim, r / rc.image_binning)]))
-                       @ cbed.weight) for r in radii]
-        rc.blur_radius = radii[np.argmin(fits)]
+        fit_blur(cbed, rc)
         rc.blur_fitted = True
-        print(f"  Best blur={rc.blur_radius:.1f}")
 
     n_t = len(rc.thickness)
     foms = np.ones((n_t, bloch.n_out))
@@ -904,10 +996,10 @@ def figure_of_merit(bloch, cbed, rc):
     scale = one_scale(cbed, best) if rc.common_scale else None
     for j in np.flatnonzero(cbed.weight):
         ok = valid[:, :, j]
-        a, b = expt[:, :, j], best[:, :, j]
-        size = b[ok].std() + 1e-30 if scale is None else a[ok].std() / scale
-        cbed.lacbed_diff[:, :, j] = ok * (
-            (a - a[ok].mean()) / a[ok].std() - (b - b[ok].mean()) / size)
+        a, b = (without_background(cbed, v[:, :, j][ok], j)
+                for v in (expt, best))
+        size = b.std() + 1e-30 if scale is None else a.std() / scale
+        cbed.lacbed_diff[:, :, j][ok] = a / a.std() - b / size
 
     if rc.plot >= 2 and n_t > 1:
         plot_thickness(rc, bloch, cbed)
@@ -941,6 +1033,7 @@ variable_format = {
     40: ("Convergence angle", 4, " Å^-1"), 41: ("Accelerating voltage", 2, " kV"),
     42: ("Thickness increase to the top edge", 1, " Å"),
     43: ("Thickness increase to the right edge", 1, " Å"),
+    44: ("Blur", 3, " pixels"),
     50: ("Kappa", 3, ""), 51: ("Pv", 4, ""),
 }
 
@@ -980,7 +1073,8 @@ def variable_check(x, t):
     Returns the value, and False if it had to be changed.
     """
     limits = {21: (0.0, 1.0), 22: (0.0, np.inf), 23: (0.0, np.inf),
-              24: (0.0, np.inf), 25: (0.0, np.inf), 50: (0.7, 1.3),
+              24: (0.0, np.inf), 25: (0.0, np.inf),
+              44: (SMALLEST_BLUR, LARGEST_BLUR), 50: (0.7, 1.3),
               51: (0.0, np.inf)}
     if not np.isfinite(x):
         raise ValueError(f"{variable_message(t)} is not a number")
@@ -1095,6 +1189,8 @@ def update_variables(xtal, basis, rc):
             rc.accelerating_voltage_kv = value
         elif typ in (42, 43):
             rc.thickness_gradient[typ - 42] = value
+        elif typ == 44:
+            rc.blur_radius = value
         elif typ == 50:
             basis.kappa[j] = value
         elif typ == 51:
@@ -1206,7 +1302,17 @@ def final_simulation(here, scan):
     if rc.best_distortion is not None:
         cbed.distortion = rc.best_distortion
     print("Final simulation, all pixels")
-    fom = sim_fom(*here, rc.best_var)
+    # Narrow lines are not sampled well by large pixels, and more blur hides
+    # that.  So the blur is found again here
+    refit = rc.image_processing == 2 and binning > 1
+    before, rc.blur_fitted = rc.blur_radius, rc.blur_fitted and not refit
+    keep = np.copy(rc.best_var)
+    fom = sim_fom(*here, np.copy(keep))
+    if refit and before - rc.blur_radius > 0.2 * binning:
+        print(f"  ***The blur was {before:.2f} pixels in the refinement, "
+              f"because image_binning = {binning} is too coarse for the lines "
+              "in these patterns.  Use a smaller value***")
+    rc.best_var, rc.refined_variable = keep, np.copy(keep)
     if binning > 1:  # not quite comparable with the others
         rc.fit_log.pop()
         rc.param_log.pop()
@@ -1243,13 +1349,13 @@ def find_derivatives(here, values, t, start, show=False):
     """
     dI/dp for all variables, one simulation for each.  start is the simulation
     for values and thickness t, with the same beams.  The last one, for the
-    thickness, and those for its gradient are left empty, see
-    thickness_derivatives.
+    thickness, and those for its gradient and the blur are left empty, see
+    easy_derivatives.
     """
     basis, rc = here[1], here[6]
     raw = np.zeros((len(values) + 1, *start.shape))
     for i in range(len(values)):
-        if rc.refined_variable_type[i] in (42, 43):
+        if rc.refined_variable_type[i] in (42, 43, 44):
             continue
         if show:
             print(f"  Finding derivative, variable {i+1} of {len(values)}: "
@@ -1266,15 +1372,18 @@ def find_derivatives(here, values, t, start, show=False):
     return raw
 
 
-def thickness_derivatives(rc, raw, sims):
+def easy_derivatives(rc, raw, sims):
     """
-    dI/dt from simulations for three thicknesses, and from this the derivatives
-    for the thickness gradient, which need no simulations of their own
+    Derivatives that need no simulations of their own: dI/dt from simulations
+    for three thicknesses, from this the ones for the thickness gradient, and
+    that for the blur
     """
     raw[-1] = (sims[2] - sims[0]) / (2 * THICKNESS_STEP)
     for i in np.flatnonzero(np.isin(rc.refined_variable_type, (42, 43))):
         where = pixel_positions(raw.shape[1])[rc.refined_variable_type[i] - 42]
         raw[i] = raw[-1] * where[:, :, None]
+    for i in np.flatnonzero(rc.refined_variable_type == 44):
+        raw[i] = blur_derivative(rc, sims[1])
 
 
 def correct_derivatives(scale, raw, step, change):
@@ -1460,7 +1569,9 @@ def refine_together(here, max_cycles=30):
             start = evaluate(best, t, few)[1] if two_sets else sims[1]
             bloch.strong_beam_indices = few
             raw = find_derivatives(here, best, t, start, show=True)
-        thickness_derivatives(rc, raw, sims)
+        rc.refined_variable = np.copy(best)
+        update_variables(xtal, basis, rc)  # a step may have been rejected
+        easy_derivatives(rc, raw, sims)
         latest = raw
         n_p = n_v + 1
         matrix, total, vector = equations(cbed, rc, moved, raw, shape,
@@ -1597,7 +1708,9 @@ def quick_refit(here, held=(), fresh=False, cycles=8):
     damping, failed = 1e-3, 0
     start, held = fom, {*held, *undetermined(rc, rc.refined_variable_sigma)}
     for _ in range(cycles):
-        thickness_derivatives(rc, raw, sims)
+        rc.refined_variable = np.copy(best)
+        update_variables(here[0], basis, rc)
+        easy_derivatives(rc, raw, sims)
         matrix, total, _ = equations(cbed, rc, moved, raw, shape)
         trial, step = limited_step(basis, rc, best, matrix, total, damping,
                                    held)
