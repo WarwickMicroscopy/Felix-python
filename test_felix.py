@@ -855,6 +855,37 @@ def test_exchange(make, monkeypatch):
         make(refine_mode='C', atomic_sites=[], exchange_sites=[[2, 3]])
 
 
+def test_background(make):
+    """a smooth background in the data has no effect with background_order"""
+    here = make(refine_mode='H')
+    sim.simulate(*here)
+    bloch, cbed, rc = here[4:]
+    cbed.g_xy = np.zeros((bloch.n_out, 2))
+    image = cbed.lacbed_sim[0]
+    x = np.linspace(-1, 1, len(image))
+    y, x = np.meshgrid(x, x, indexing='ij')
+    smooth = image.std(axis=(0, 1)) * (2 + x - y + 3*x*y + 2*x**2)[..., None]
+    other = np.roll(image, 1, axis=0)
+    for common in (0, 1):
+        rc.common_scale = common
+        cbed.lacbed_expt_raw = 700 * (image + smooth)
+        rc.background_order = 0
+        sim.prepare_experiment(cbed, rc)
+        assert sim.mismatch(cbed, rc, image).min() > 0.05
+        rc.background_order = 2
+        sim.prepare_experiment(cbed, rc)
+        assert np.isclose(sim.one_scale(cbed, image), 700)
+        assert sim.mismatch(cbed, rc, image).max() < 1e-6
+        # derivatives of the figure of merit agree with the equations
+        cbed.lacbed_expt_raw = 700 * (image + smooth + 0.1 * other)
+        sim.prepare_experiment(cbed, rc)
+        _, vector = sim.normal_equations(cbed, rc, image, [other])
+        foms = [cbed.weight @ sim.mismatch(cbed, rc, image + d * other)
+                for d in (-1e-4, 1e-4)]
+        assert np.isclose((foms[0] - foms[1]) / 2e-4, vector.sum(axis=0)[0],
+                          rtol=1e-2)
+
+
 def test_common_scale(make):
     """with one scale for all patterns a wrong relative intensity counts"""
     everything = make(refine_mode='C', common_scale=1)

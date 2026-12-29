@@ -283,6 +283,8 @@ The simulation, everything needed to compare it with experiment, and the least s
 
 | Function | What it does |
 |---|---|
+| `set_background` | The terms of the smooth background that is left free in each pattern (`background_order`) |
+| `without_background` | The part of a pattern that a smooth background can't describe |
 | `set_distortion_terms` | Terms of a smooth distortion that is the same for all patterns |
 | `displacement` | Displacement (rows, columns) of pattern j in unbinned pixels |
 | `move` | The image at positions displaced by u (rows, columns), in pixels |

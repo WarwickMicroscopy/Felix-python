@@ -518,6 +518,7 @@ def prepare_experiment(cbed, rc):
             sigma = noise_level(image, ok)
             cbed.weight[j] = max(1 - sigma**2 / image[ok].var(), 0.0)
     cbed.weight /= cbed.weight.sum()
+    set_background(cbed, rc)
 
     # The simulation is only needed where some pattern has data, and around it
     # for the blur, the distortion and the cubic interpolation.  (When the
@@ -528,6 +529,37 @@ def prepare_experiment(cbed, rc):
     cbed.needed = binary_dilation(cbed.valid.any(axis=2), iterations=around,
                                   structure=np.ones((3, 3), dtype=bool))
     set_distortion_terms(cbed, rc)
+
+
+def set_background(cbed, rc):
+    """
+    Smooth background that is left free in each pattern: a polynomial in x and
+    y of order rc.background_order, fitted together with the scale of the
+    simulation.  0 is a constant.  cbed.background[j] has the terms for the
+    valid pixels of pattern j, orthonormal, [n_valid, n_terms].
+    """
+    cbed.background = [None] * cbed.valid.shape[2]
+    if rc.background_order < 1:
+        return
+    x = np.linspace(-1, 1, cbed.valid.shape[0])
+    y, x = np.meshgrid(x, x, indexing='ij')
+    for j in np.flatnonzero(cbed.weight):
+        ok = cbed.valid[:, :, j]
+        terms = [x[ok]**i * y[ok]**(k-i) for k in range(rc.background_order + 1)
+                 for i in range(k + 1)]
+        cbed.background[j] = np.linalg.qr(np.array(terms).T)[0]
+
+
+def without_background(cbed, values, j):
+    """
+    The part of values [..., n_valid] of pattern j that a smooth background
+    can't describe.  Comparing these parts of experiment and simulation is the
+    same as fitting the background again for every comparison.
+    """
+    terms = cbed.background[j]
+    if terms is None:
+        return values - values.mean(axis=-1, keepdims=True)
+    return values - (values @ terms) @ terms.T
 
 
 def set_distortion_terms(cbed, rc):
@@ -607,7 +639,7 @@ def one_scale(cbed, sim):
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         ex, s = cbed.lacbed_expt[:, :, j][ok], sim[:, :, j][ok]
-        ex, s = ex - ex.mean(), s - s.mean()
+        ex, s = (without_background(cbed, v, j) for v in (ex, s))
         w = cbed.weight[j] / (ex @ ex)
         top += w * (ex @ s)
         bottom += w * (s @ s)
@@ -623,15 +655,18 @@ def mismatch(cbed, rc, sim):
     scale for all patterns.  That is almost the same number if the relative
     intensities are right, and larger if not.
     """
-    if not rc.common_scale:
+    if not rc.common_scale and rc.background_order < 1:
         return 1 - zncc(cbed.lacbed_expt, sim, cbed.valid)
-    scale = one_scale(cbed, sim)
+    scale = one_scale(cbed, sim) if rc.common_scale else None
     result = np.ones(sim.shape[2])
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         ex, s = cbed.lacbed_expt[:, :, j][ok], sim[:, :, j][ok]
-        ex = ex - ex.mean()
-        result[j] = np.sum((ex - scale * (s - s.mean()))**2) / (2 * ex @ ex)
+        ex, s = (without_background(cbed, v, j) for v in (ex, s))
+        if scale is None:
+            result[j] -= ex @ s / (np.sqrt((ex @ ex) * (s @ s)) + 1e-30)
+        else:
+            result[j] = np.sum((ex - scale * s)**2) / (2 * ex @ ex)
     return result
 
 
@@ -759,7 +794,8 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
     """
     Least-squares equations for the parameters and the distortion.
 
-    Each pattern is fitted as a*sim+b.  With e the experiment and s the
+    Each pattern is fitted as a*sim+b, where b is a constant or a smooth
+    background.  With e the experiment and s the
     simulation, both with zero mean and unit length, the residual r = e-cc*s
     and the change of the correlation is d(cc) = r.ds.  The equations are
     scaled so that they give the minimum of the mean of 1-cc, the figure of
@@ -792,12 +828,12 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         ex = cbed.lacbed_expt[:, :, j][ok]
+        ex = without_background(cbed, ex, j)
         size_ex = ex.std()
-        ex = (ex - ex.mean()) / size_ex
-        s = sim[:, :, j][ok]
-        s0 = s - s.mean()
-        s0 /= np.sqrt(s0 @ s0) + 1e-30
-        scale = (ex @ s0) / np.sqrt(np.sum((s - s.mean())**2) + 1e-30)
+        ex = ex / size_ex
+        s = without_background(cbed, sim[:, :, j][ok], j)
+        s0 = s / (np.sqrt(s @ s) + 1e-30)
+        scale = (ex @ s0) / np.sqrt(s @ s + 1e-30)
         columns = [d[:, :, j][ok] for d in derivatives]
         if n_d:
             # simple differences between pixels are too small for sharp lines,
@@ -813,9 +849,9 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
                 qx, qy = cbed.g_xy[j]
                 columns += [g_y*qx, g_y*qy, g_x*qx, g_x*qy]
         if rc.common_scale:
-            columns = np.array(columns) * common / size_ex
-            columns -= columns.mean(axis=1, keepdims=True)
-            fit = common / size_ex * (s - s.mean())
+            columns = without_background(
+                cbed, np.array(columns) * common / size_ex, j)
+            fit = common / size_ex * s
             residual = ex - fit
             w = cbed.weight[j] / len(ex)
             matrix += w * columns @ columns.T
@@ -824,8 +860,8 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
             scale_scale += w * fit @ fit
             scale_vector[j] = w * parts(fit[None], residual, ok)[:, 0]
             continue
-        columns = np.array(columns) * max(scale, 0.0)
-        columns -= columns.mean(axis=1, keepdims=True)
+        columns = without_background(
+            cbed, np.array(columns) * max(scale, 0.0), j)
         columns -= np.outer(columns @ s0, s0)
         residual = ex - (ex @ s0) * s0
         cc = (ex @ s0) / np.sqrt(len(ex))
@@ -960,10 +996,10 @@ def figure_of_merit(bloch, cbed, rc):
     scale = one_scale(cbed, best) if rc.common_scale else None
     for j in np.flatnonzero(cbed.weight):
         ok = valid[:, :, j]
-        a, b = expt[:, :, j], best[:, :, j]
-        size = b[ok].std() + 1e-30 if scale is None else a[ok].std() / scale
-        cbed.lacbed_diff[:, :, j] = ok * (
-            (a - a[ok].mean()) / a[ok].std() - (b - b[ok].mean()) / size)
+        a, b = (without_background(cbed, v[:, :, j][ok], j)
+                for v in (expt, best))
+        size = b.std() + 1e-30 if scale is None else a.std() / scale
+        cbed.lacbed_diff[:, :, j][ok] = a / a.std() - b / size
 
     if rc.plot >= 2 and n_t > 1:
         plot_thickness(rc, bloch, cbed)
@@ -1266,7 +1302,17 @@ def final_simulation(here, scan):
     if rc.best_distortion is not None:
         cbed.distortion = rc.best_distortion
     print("Final simulation, all pixels")
-    fom = sim_fom(*here, rc.best_var)
+    # Narrow lines are not sampled well by large pixels, and more blur hides
+    # that.  So the blur is found again here
+    refit = rc.image_processing == 2 and binning > 1
+    before, rc.blur_fitted = rc.blur_radius, rc.blur_fitted and not refit
+    keep = np.copy(rc.best_var)
+    fom = sim_fom(*here, np.copy(keep))
+    if refit and before - rc.blur_radius > 0.2 * binning:
+        print(f"  ***The blur was {before:.2f} pixels in the refinement, "
+              f"because image_binning = {binning} is too coarse for the lines "
+              "in these patterns.  Use a smaller value***")
+    rc.best_var, rc.refined_variable = keep, np.copy(keep)
     if binning > 1:  # not quite comparable with the others
         rc.fit_log.pop()
         rc.param_log.pop()
