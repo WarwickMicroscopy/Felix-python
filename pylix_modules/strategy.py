@@ -598,7 +598,7 @@ def select_groups(here):
     return rc.ug_table
 
 
-def run_stages(here):
+def run_stages(here, start=None, refine=None):
     """
     Refines the modes in rc.refine_stages one after the other, or just
     rc.refine_mode.  Each stage starts from the result of the one before, and
@@ -606,16 +606,21 @@ def run_stages(here):
 
     With several stages, the ones before the first that refines charge (J, K)
     use neutral atoms, to have something to compare the charge with.
+
+    start, refine : for cRED data, what to use instead of sim.start_refinement
+    and sim.refine_together
     """
+    patterns = refine is None
+    begin, fit = start or sim.start_refinement, refine or sim.refine_together
     xtal, basis, cell, hkl, bloch, cbed, rc = here
     modes = list(rc.refine_stages) or [rc.refine_mode]
     method = rc.scatter_factor_method
     charged = [bool(set(mode) & set("JK")) for mode in modes]
     results = rc.stages = []
-    if 'A' not in modes[0]:
+    if patterns and 'A' not in modes[0]:
         enough_beams(here)
     for n, mode in enumerate(modes):
-        start, count = time.time(), rc.iter_count
+        clock, count = time.time(), rc.iter_count
         neutral = method > 3 and any(charged) and not any(charged[:n+1])
         rc.scatter_factor_method = 0 if neutral else method
         rc.refine_mode = mode
@@ -628,13 +633,13 @@ def run_stages(here):
             bloch.strong_beam_indices = None  # choose for this structure
             basis.B_iso = px.equivalent_b(xtal, basis.u_aniso)
             set_up_variables(xtal, basis, rc)
-        sim.start_refinement(here)
-        if 'A' in mode and rc.ug_max_sigma > 0:
+        begin(here)
+        if patterns and 'A' in mode and rc.ug_max_sigma > 0:
             select_groups(here)
             sim.start_refinement(here)
-        elif 'A' in mode:
+        elif patterns and 'A' in mode:
             measured_groups(here)
-        sim.refine_together(here)
+        fit(here)
         stage.labels, stage.keys = variable_names(basis, rc)
         stage.values = np.copy(rc.best_var)
         stage.sigma = np.copy(rc.refined_variable_sigma)
@@ -643,7 +648,7 @@ def run_stages(here):
         stage.misfit, stage.patterns = rc.best_fit, np.copy(rc.pattern_fom)
         stage.log = list(rc.fit_log)
         stage.simulations = rc.iter_count - count
-        stage.seconds = time.time() - start
+        stage.seconds = time.time() - clock
         text = f"Stage {n+1}: figure of merit {100*stage.misfit:.3f}%"
         if n:
             last = results[-1]

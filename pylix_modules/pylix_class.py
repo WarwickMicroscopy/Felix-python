@@ -166,6 +166,14 @@ class RunControl:
     background_order = 0  # of the polynomial left free in each pattern, 0-3
     fix_along_beam = 0  # 1: coordinates along the beam are not refined
     thickness_gradient = (0.0, 0.0)  # increase to the top and right edges, A
+    # continuous rotation data (cRED), see cred.py
+    cred_file = ''  # .cif_pets with the orientation.  '' = LACBED patterns
+    cred_profiles = ''  # .dat with rocking curves, '' = use those in cred_file
+    orientation_window = 25  # frames, see cred.refine_orientation
+    cred_error = 0.05  # relative error of an intensity, added to sigma
+    scale_points = 1  # the scale can change during the rotation, 1 = constant
+    thickness_spread = 0.0  # standard deviation / thickness.  0 = one thickness
+    plate = 0  # 1: the crystal is a plate with the direction normal
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 
@@ -194,6 +202,7 @@ class RunControl:
     neutral_atom: int | None = None  # balances the charge of the others
     best_distortion: NDArray[np.floating] | None = None
     thickness_sigma: float = 0.0
+    spread_sigma: float = 0.0
     correlation: NDArray[np.floating] | None = None  # between variables
     pattern_fom: NDArray[np.floating] | None = None  # of each pattern
     blur_fitted: bool = False

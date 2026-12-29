@@ -1,10 +1,11 @@
 # Felix-python
 
 Bloch-wave simulation of electron diffraction, and refinement of crystal structures from digital
-large-angle convergent-beam electron diffraction (D-LACBED) patterns.
+large-angle convergent-beam electron diffraction (D-LACBED) patterns, or continuous rotation data
+([cRED](#continuous-rotation-data-cred)).
 
 Contents: [quick start](#quick-start), [input files](#input-files),
-[strategy options](#strategy-options), [output](#output), [how it works](#how-it-works),
+[strategy options](#strategy-options), [cRED](#continuous-rotation-data-cred), [output](#output), [how it works](#how-it-works),
 [the code, file by file](#the-code-file-by-file), [old versions](#results-from-old-versions).
 
 How to do a refinement, step by step, is in **[docs/refinement_guide.md](docs/refinement_guide.md)**.
@@ -72,6 +73,43 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `'recover'` | the whole refinement again with simulated data, for which the answer is known | 1 |
 | `'profile'` | keeps one variable at four other values and refines the rest | about 0.5 |
 
+## Continuous rotation data, cRED
+
+For 3D electron diffraction data that were processed with [PETS2](http://pets.fzu.cz/). The structure is refined
+against the integrated intensities, with the same Bloch-wave calculation, scattering factors, absorption, refine
+modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put these in a folder and run
+`felixrefine.py` there; `felix.hkl` and images are not needed.
+
+* `felix.cif`, with the same unit cell axes as in PETS
+* `felix.inp`, with `cred_file` and the other settings below
+* the `.cif_pets` file, which has the orientation matrix and the angle of each frame
+* the file with the rocking curves, `reflprofiles_*.dat`. Without it the intensities in the `.cif_pets` file are
+  used, for each reflection the virtual frame that has it closest to the middle
+
+| Setting | Meaning |
+|---|---|
+| `cred_file` | Name of the `.cif_pets` file. This is what switches cRED on |
+| `cred_profiles` | Name of the file with rocking curves |
+| `orientation_window` | Half the width, in frames, of the rolling window that is used to correct the orientation, default 25. 0 = one correction for all frames |
+| `g_limit`, `min_strong_beams` | The beams: largest \|g\| in 1/Å (0 = 3.0), and how many are included fully in each group of 4 frames |
+| `thickness_spread` | Standard deviation of the thickness, relative. A value above 0 is a starting value and is refined. Default 0, the same thickness everywhere |
+| `scale_points` | The scale of the simulation is linear between this number of points in the rotation, for an illuminated volume that changes. Default 1 = constant |
+| `cred_error` | Relative error of an intensity, in addition to the sigma of PETS, default 0.05 |
+| `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
+
+**Orientation.** The frame where each reflection should be is predicted from the orientation matrix, and compared with
+the centre of its rocking curve. The stage does not turn with a perfectly constant speed about a fixed axis, so the
+correction is found by least squares for the reflections in a rolling window. The error that is printed is for
+reflections that were left out of the fit. `*_reflections.txt` has the observed and calculated frame of each
+reflection and `*_orientation.txt` the orientation of each frame.
+
+**Simulation.** Each frame is an integral over its range of angles, with enough steps for the thickness of the crystal.
+**Comparison.** The sum of all frames in which a reflection was measured. The figure of merit is *wR*² for intensities;
+*R* for amplitudes and *wR* are printed too. The width of the rocking curves (mosaic spread) has no effect
+on the sum; it is found at the end, only for the graphs. `*_curves.txt` has all curves.
+
+The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
+
 ## Output
 
 In `output_folder`, in a folder with the name of the material:
@@ -126,6 +164,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/pylix.py` | Files, crystallography, scattering factors, structure factors |
 | `pylix_modules/simulate.py` | Simulation, comparison with experiment, refinement, plots |
 | `pylix_modules/strategy.py` | Choice of variables, stages, test of the indices, checks |
+| `pylix_modules/cred.py` | Continuous rotation data: orientation, simulation, refinement |
 | `pylix_modules/potential.py` | Refined structure factors, maps of the potential and electron density |
 | `pylix_modules/report.py` | The report |
 | `pylix_modules/pylix_class.py` | The classes that hold the data |
@@ -136,6 +175,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `docs/refinement_guide.md` | How to do a refinement |
 | `combine_results.py` | `python combine_results.py folder1 folder2 ...` compares the structures from several refinements, and tests if they agree, before they are combined |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
+| `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 1 minute |
 
 ### `felixrefine.py`
 
@@ -267,6 +307,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `pixel_positions` | Up and right of each pixel of a pattern, -1 to 1 between the edges |
 | `beam_symmetries` | Crystal symmetry operations that change neither the beam direction nor the surface normal |
 | `pattern_symmetry` | Symmetry of the patterns, so that only some of the pixels are calculated |
+| `prepare_crystal` | Everything that does not depend on the pattern: the wave vector, reference frames and atoms of the unit cell |
 | `simulate` | Calculates cbed.lacbed\_sim [n\_thickness, n\_pix, n\_pix, n\_out] for the current values in xtal, basis and rc |
 
 **Experimental patterns**
@@ -485,6 +526,7 @@ Makes the .pdf. Each page has its own function.
 | `digits` | Number of decimals for a value with this uncertainty |
 | `number` | A value with the decimals that its uncertainty allows |
 | `summary` | First page: structure, variables, warnings |
+| `result_tables` | The refined variables, the structure, and warnings |
 | `px_vector` | A vector of indices as text, [1 -1 0] |
 | `stages_page` | What each stage achieved, and the values after each |
 | `thickness_page` | Figure of merit against thickness, all patterns and the average |
@@ -500,6 +542,79 @@ Makes the .pdf. Each page has its own function.
 | `distortion_graph` | Size and direction of the distortion that all patterns share |
 | `settings_page` | The settings in felix.inp |
 | `write_report` | Writes \*\_report.pdf in the folder with the results |
+
+| `cred_summary` | First page for cRED data |
+| `cred_orientation_page` | Corrections of the orientation, and what is left |
+| `cred_match_page` | Observed and calculated amplitudes, and the worst reflections |
+| `cred_curves_page` | Rocking curves, experiment and simulation |
+| `cred_thickness_page` | Figure of merit against thickness, for ranges of \|g\| and all reflections |
+| `write_cred_report` | Writes \*\_report.pdf for cRED data |
+
+### `pylix_modules/cred.py`
+
+Everything that is different for continuous rotation data. `x` is the rotation axis and the beam travels along −z, as in PETS.
+
+**Input**
+
+| Function | What it does |
+|---|---|
+| `Rotation` | The data: orientation, angle of each frame, reflections and their intensity in each frame |
+| `read_pets` | Reads a .cif\_pets file: unit cell, orientation matrix, wavelength, frames, intensities |
+| `read_profiles` | Reads the rocking curves written by PETS2 |
+| `bragg_position` | Centroid of a rocking curve, only using the part around the maximum |
+| `crystal_orientation` | The rotation from the orthogonal frame of the crystal to that of the microscope at angle 0 |
+| `load` | Reads the data named in felix.inp |
+| `set_rows` | Puts a list of rocking curves into the data |
+| `usable` | True for reflections that were recorded completely |
+
+**Orientation**
+
+| Function | What it does |
+|---|---|
+| `rotations` | Matrices from the orthogonal frame of the crystal to x, y, z for a list of positions in the rotation |
+| `deviation` | Deviation parameters of reflections, each at its own position, and their g-vectors |
+| `bragg_error` | Observed Bragg positions compared with the calculated ones, in degrees and in frames |
+| `robust_fit` | Least squares in which differences much larger than the others count less |
+| `refine_orientation` | Corrects the orientation by least squares: one correction for all frames, then a rolling window |
+| `check_orientation` | The error for reflections that were not used |
+| `find_orientation` | `refine_orientation`, and prints how good it is |
+| `crossing_speed` | How directly each reflection crosses the Ewald sphere |
+
+**Simulation**
+
+| Function | What it does |
+|---|---|
+| `structure_table` | U\_g / K for a list of indices, the elastic and absorptive part |
+| `Block` | A few frames that share a list of beams |
+| `index_code` | One number for each triple of indices |
+| `index_table` | The different indices in a list of arrays |
+| `choose_beams` | The beams for each few frames of the rotation, chosen once |
+| `make_table` | The structure factors that are needed, and where each block finds them |
+| `propagate` | As sim.propagate, for several blocks at once |
+| `simulate` | Intensity of each reflection in each frame, averaged over the range of angles |
+
+**Refinement**
+
+| Function | What it does |
+|---|---|
+| `Comparison` | Integrated intensities, their weights and the scale of the simulation, R factors, least-squares equations |
+| `spread_thickness` | Thicknesses and their weights for a crystal that is not flat |
+| `simulate_at` | Integrated intensities for a set of variables, and the derivatives for thickness and its spread |
+| `equivalents` | A number for each group of reflections equivalent by symmetry |
+| `uncertainty` | Covariance of the parameters from the scatter between groups of equivalent reflections |
+| `scan_thickness` | Misfit of each reflection for a list of thicknesses |
+| `start_refinement` | Clears the record of the refinement, and finds the best thickness |
+| `refine` | Refines all variables, the thickness and its spread together by least squares |
+| `check_beams` | Compares the simulation with one that has at least twice as many beams |
+
+**Results**
+
+| Function | What it does |
+|---|---|
+| `blurred` | Simulated rocking curves with the width that experimental ones have |
+| `fit_curves` | Finds the width of the rocking curves |
+| `save` | Tables of the reflections, the orientation of each frame, and the rocking curves |
+| `run` | Everything for a cRED data set, called by the main program |
 
 ### `pylix_modules/pylix_class.py`
 

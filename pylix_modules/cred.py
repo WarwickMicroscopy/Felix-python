@@ -1,0 +1,1189 @@
+# -*- coding: utf-8 -*-
+"""
+Continuous rotation electron diffraction, cRED (3D ED): the crystal turns with
+a constant speed while patterns are recorded, so each frame is an integral over
+a small range of angles, and a reflection is seen in several frames.
+
+read_pets           orientation and frames, from PETS2 (.cif_pets)
+read_profiles       rocking curves of the reflections, from PETS2 (.dat)
+refine_orientation  small corrections, from the observed Bragg positions
+choose_beams        the beams in each part of the rotation
+simulate            Bloch wave calculation of all reflections in all frames
+refine              variables, thickness etc. by least squares
+run                 everything, called by felixrefine.py
+
+The Bloch wave calculation, structure factors, absorption, charges and the list
+of variables are those used for LACBED patterns.
+
+Coordinates: x is the rotation axis and the beam travels along -z, as in PETS.
+A reflection g satisfies the Bragg condition when g_z = g^2/2K.  Vectors
+include 2 pi, as everywhere in Felix.  Frames are counted from 0.
+"""
+import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+import numpy as np
+from scipy.optimize import minimize
+from scipy.special import jv
+from pylix_modules import pylix as px
+from pylix_modules import potential as pot
+from pylix_modules import report
+from pylix_modules import simulate as sim
+from pylix_modules import strategy as st
+
+BLOCK = 4  # frames that share a list of beams
+TOGETHER = 16  # blocks in one calculation
+LARGEST = 3.0  # 1/Angstrom, |g| of the beams if there is no g_limit
+WEAK = 0.05  # 1/Angstrom, |s| of the beams included as a perturbation
+SLOWEST = 0.15  # see crossing_speed, slower reflections are not refined
+WORKERS = max((os.cpu_count() or 2) // 2, 1)
+
+
+@dataclass
+class Rotation:
+    """
+    A cRED data set.  A 'reflection' is one crossing of the Ewald sphere, so
+    the same indices can occur twice.  It is measured in several frames, and
+    these measurements ('rows') are kept in one list, sorted by reflection.
+    """
+    orientation: np.ndarray  # orthogonal frame of the crystal to x, y, z
+    angle: np.ndarray  # of the centre of each frame, radians
+    step: float  # radians
+    turn: np.ndarray  # corrections [n_frames, 2], rotations about x and y
+    hkl: np.ndarray  # [n, 3]
+    first: np.ndarray  # first row of each reflection [n + 1]
+    frame: np.ndarray  # of each row
+    counts: np.ndarray  # intensity of each row
+    error: np.ndarray  # its standard deviation
+    centre: np.ndarray  # observed Bragg position, frame number
+    blocks: list | None = None  # see choose_beams
+    table: np.ndarray | None = None
+    simulated: np.ndarray | None = None  # integrated, on the scale of counts
+    width: tuple | None = None  # see fit_curves
+
+    @property
+    def reflection(self):
+        """the reflection of each row"""
+        return np.repeat(np.arange(len(self.hkl)), np.diff(self.first))
+
+    def total(self, values):
+        """sum over the rows of each reflection"""
+        return np.add.reduceat(values, self.first[:-1], axis=-1)
+
+    def select(self, keep):
+        """leaves out reflections"""
+        rows = keep[self.reflection]
+        self.first = np.append(0, np.cumsum(np.diff(self.first)[keep]))
+        self.hkl, self.centre = self.hkl[keep], self.centre[keep]
+        self.frame, self.counts, self.error = (
+            x[rows] for x in (self.frame, self.counts, self.error))
+        self.blocks = None
+
+
+# ---------------------------------------------------------------------------
+# input
+# ---------------------------------------------------------------------------
+def read_pets(path):
+    """
+    Reads a .cif_pets file.  Returns a dictionary with
+    cell        a, b, c, alpha, beta, gamma, Angstroms and degrees
+    ub          orientation matrix, 1/Angstrom, x along the rotation axis
+    wavelength  Angstroms
+    angle       of each virtual frame, degrees
+    merged      number of frames in a virtual frame
+    between     number of frames from one virtual frame to the next
+    data        rows of h, k, l, intensity, sigma, number of virtual frame
+    """
+    with open(path, encoding='utf-8', errors='replace') as file:
+        lines = [line.strip() for line in file]
+    values = dict(line.split(None, 1) for line in lines
+                  if line.startswith('_') and len(line.split()) > 1)
+
+    def number(name):
+        if name not in values:
+            raise ValueError(f"{name} is missing in {path}")
+        return float(re.sub(r"\(.*", "", values[name]))
+
+    def table(name):
+        """the columns of the loop that contains name"""
+        i = next((k for k, line in enumerate(lines) if line == name), None)
+        if i is None:
+            raise ValueError(f"{name} is missing in {path}")
+        while lines[i-1].startswith('_'):
+            i -= 1
+        names, rows = [], []
+        while lines[i].startswith('_'):
+            names.append(lines[i])
+            i += 1
+        while i < len(lines) and len(lines[i].split()) == len(names):
+            rows.append(lines[i].split())
+            i += 1
+        return dict(zip(names, np.array(rows, dtype=float).T))
+
+    def setting(text, default):
+        """a number in the description of the measurement"""
+        found = [line for line in lines if text in line]
+        return int(float(found[0].split(':')[-1])) if found else default
+
+    axes = table('_diffrn_zone_axis_alpha')
+    beta = axes.get('_diffrn_zone_axis_beta', np.zeros(1))
+    if np.any(np.abs(beta) > 1e-3):
+        raise ValueError(f"beta changes in {path}, only one rotation axis "
+                         "is possible")
+    data = table('_refln_zone_axis_id')
+    return dict(
+        cell=[number(f'_cell_length_{x}') for x in 'abc']
+        + [number(f'_cell_angle_{x}') for x in ('alpha', 'beta', 'gamma')],
+        ub=np.array([[number(f'_diffrn_orient_matrix_UB_{i}{j}')
+                      for j in (1, 2, 3)] for i in (1, 2, 3)]),
+        wavelength=number('_diffrn_radiation_wavelength'),
+        angle=axes['_diffrn_zone_axis_alpha'],
+        merged=setting('number of merged frames', 1),
+        between=setting('step between frames', 1),
+        data=np.column_stack([data[f'_refln_{x}'] for x in (
+            'index_h', 'index_k', 'index_l', 'intensity_meas',
+            'intensity_sigma', 'zone_axis_id')]))
+
+
+def read_profiles(path):
+    """
+    Reads the rocking curves written by PETS2 (reflprofiles_*.dat).  Columns
+    have a fixed width, indices may touch each other.  Returns for each
+    reflection its indices and an array with the columns frame (from 0),
+    intensity and sigma.
+    """
+    curves, rows = [], None
+    with open(path, encoding='utf-8', errors='replace') as file:
+        for line in file:
+            if '#' in line:
+                rows = []
+                curves.append(rows)
+            elif line.strip() and rows is not None:
+                rows.append([float(line[a:b]) for a, b in (
+                    (0, 4), (4, 8), (8, 12), (96, 100), (54, 70), (70, 84))])
+    curves = [np.array(rows) for rows in curves if rows]
+    return [(c[0, :3].astype(int), c[:, 3:] - [1, 0, 0]) for c in curves]
+
+
+def bragg_position(frame, counts):
+    """
+    Centroid of a rocking curve, only using the part around the maximum that is
+    above a third of it and one frame on each side.  A curve can be only two
+    frames wide, and without the extra frames its centre is too close to that
+    of a frame.
+    """
+    top = int(np.argmax(counts))
+    low = np.flatnonzero(counts < counts[top] / 3)
+    a = max(low[low < top], default=-1) + 1
+    b = min(low[low > top], default=len(counts))
+    a, b = max(a - 1, 0), min(b + 1, len(counts))
+    w = np.maximum(counts[a:b], 0)
+    return float(w @ frame[a:b] / w.sum()) if w.sum() > 0 else float(frame[top])
+
+
+def crystal_orientation(xtal, pets):
+    """
+    The rotation from the orthogonal frame of the crystal to that of the
+    microscope at angle 0.  The unit cell in felix.cif is used, but it has to be
+    the same as in PETS, with the same axes.
+    """
+    u = pets['ub'] @ np.linalg.inv(xtal.t_mat_cr2or / (2 * np.pi))
+    left, stretch, right = np.linalg.svd(u)
+    if np.abs(stretch - 1).max() > 0.03:
+        raise ValueError("The unit cell in felix.cif does not agree with the "
+                         "orientation matrix, which gives lengths "
+                         + ", ".join(f"{x:.3f}" for x in np.linalg.norm(
+                             np.linalg.inv(pets['ub']), axis=1))
+                         + " Å. Both must use the same axes")
+    if np.abs(stretch - 1).max() > 0.005:
+        print(f"  ***The unit cells of felix.cif and PETS differ by "
+              f"{100*np.abs(stretch-1).max():.1f}%***")
+    rotation = left @ right
+    if np.linalg.det(rotation) < 0:
+        raise ValueError("The orientation matrix is for left-handed axes")
+    return rotation
+
+
+def load(xtal, bloch, rc):
+    """
+    Reads the data named in rc.cred_file and rc.cred_profiles.  With only the
+    .cif_pets file each crossing is measured once, in the virtual frame that
+    has the Bragg position closest to its centre.
+    """
+    def find(name):
+        return name if os.path.isabs(name) else os.path.join(rc.path, name)
+
+    pets = read_pets(find(rc.cred_file))
+    wavelength = 2 * np.pi / bloch.big_k_mag
+    if abs(wavelength / pets['wavelength'] - 1) > 0.01:
+        raise ValueError(
+            f"The wavelength is {pets['wavelength']} Å in {rc.cred_file}, but "
+            f"{wavelength:.5f} Å for accelerating_voltage_kv = "
+            f"{rc.accelerating_voltage_kv:g}")
+    n_merged, between = pets['merged'], pets['between']
+    step = (pets['angle'][-1] - pets['angle'][0]) \
+        / (len(pets['angle']) - 1) / between
+    # a virtual frame has the angle of its centre
+    n_frames = (len(pets['angle']) - 1) * between + n_merged
+    angle = np.radians(np.interp(
+        np.arange(n_frames), np.arange(len(pets['angle'])) * between
+        + (n_merged - 1) / 2, pets['angle'], left=np.nan, right=np.nan))
+    ok = np.flatnonzero(np.isfinite(angle))
+    step = np.radians(step)
+    angle[:ok[0]] = angle[ok[0]] - step * np.arange(ok[0], 0, -1)
+    angle[ok[-1]+1:] = angle[ok[-1]] + step * np.arange(1, n_frames - ok[-1])
+    data = Rotation(crystal_orientation(xtal, pets), angle, step,
+                    np.zeros((n_frames, 2)), None, None, None, None, None, None)
+    print(f"cRED data: {n_frames} frames of {np.degrees(step):.4f} degrees, "
+          f"from {np.degrees(angle[0]):.1f} to {np.degrees(angle[-1]):.1f}")
+
+    if rc.cred_profiles:
+        curves = read_profiles(find(rc.cred_profiles))
+        curves = [c for c in curves if c[1][-1, 0] < n_frames and len(c[1]) > 4]
+        set_rows(data, curves)
+        data.centre = np.array([bragg_position(c[:, 0], c[:, 1])
+                                for _, c in curves])
+        return data
+    # which virtual frame has the reflection in the middle?
+    rows = pets['data']
+    hkl, virtual = rows[:, :3].astype(int), rows[:, 5].astype(int) - 1
+    middle = virtual * between + (n_merged - 1) / 2
+    s, g = deviation(xtal, bloch, data, hkl, middle)
+    away = -s / (g[:, 1] * step + 1e-9)  # frames from the middle to Bragg
+    code = [tuple(h) + (round(x),) for h, x in
+            zip(hkl.tolist(), (middle + away) / (3 * n_merged))]
+    best = {}
+    for i in np.argsort(np.abs(away))[::-1]:
+        if abs(away[i]) < 0.35 * n_merged:
+            best[code[i]] = i
+    chosen = sorted(best.values())
+    inside = np.arange(n_merged)
+    set_rows(data, [(hkl[i], np.column_stack((
+        virtual[i] * between + inside,
+        np.full(n_merged, rows[i, 3] / n_merged),
+        np.full(n_merged, rows[i, 4] / np.sqrt(n_merged))))) for i in chosen])
+    data.centre = (middle + away)[chosen]
+    return data
+
+
+def set_rows(data, curves):
+    """puts a list of (indices, columns frame, intensity, sigma) into data"""
+    data.hkl = np.array([h for h, _ in curves])
+    data.first = np.append(0, np.cumsum([len(c) for _, c in curves]))
+    rows = np.concatenate([c for _, c in curves])
+    data.frame = rows[:, 0].astype(int)
+    data.counts, data.error = rows[:, 1], rows[:, 2]
+
+
+# ---------------------------------------------------------------------------
+# geometry
+# ---------------------------------------------------------------------------
+def rotations(data, frame):
+    """
+    Matrices from the orthogonal frame of the crystal to x, y, z for a list of
+    positions in the rotation (frame numbers with a fraction), [n, 3, 3]
+    """
+    frame = np.asarray(frame, dtype=float)
+    k = np.clip(np.floor(frame).astype(int), 0, len(data.angle) - 2)
+    part = frame - k
+    a = data.angle[k] * (1 - part) + data.angle[k+1] * part
+    turn = data.turn[k] * (1 - part[:, None]) + data.turn[k+1] * part[:, None]
+    zero, one = np.zeros(len(a)), np.ones(len(a))
+    rotation = np.array([[one, zero, zero], [zero, np.cos(a), -np.sin(a)],
+                         [zero, np.sin(a), np.cos(a)]]).transpose(2, 0, 1)
+    # the correction is a rotation by a small angle about an axis in the plane
+    # x, y (Rodrigues)
+    size = np.linalg.norm(turn, axis=1) + 1e-30
+    x, y = turn.T / size
+    cross = np.array([[zero, zero, y], [zero, zero, -x], [-y, x, zero]]
+                     ).transpose(2, 0, 1)
+    small = np.eye(3) + np.sin(size)[:, None, None] * cross \
+        + (1 - np.cos(size))[:, None, None] * cross @ cross
+    return small @ rotation @ data.orientation
+
+
+def deviation(xtal, bloch, data, hkl, frame):
+    """
+    Deviation parameters of reflections hkl [n, 3], each at its own position
+    frame [n], and their g-vectors
+    """
+    g = np.einsum('nij,nj->ni', rotations(data, frame),
+                  hkl @ xtal.t_mat_cr2or.T)
+    return g[:, 2] - np.sum(g**2, axis=1) / (2 * bloch.big_k_mag), g
+
+
+def bragg_error(xtal, bloch, data):
+    """
+    Observed Bragg positions: the angles by which the crystal would have to turn
+    to make the calculated ones agree, degrees, and the differences in frames
+    """
+    s, g = deviation(xtal, bloch, data, data.hkl, data.centre)
+    return np.degrees(s / np.linalg.norm(g[:, :2], axis=1)), \
+        -s / (np.where(g[:, 1] < 0, -1, 1) * np.maximum(np.abs(g[:, 1]), 1e-6)
+              * data.step)
+
+
+def robust_fit(columns, target, weight, prior):
+    """
+    Least squares for target = change @ columns, where differences much larger
+    than the others count less (wrong indices, overlaps).  prior is the inverse
+    variance expected for each parameter.
+    """
+    w = weight
+    for _ in range(5):
+        change = np.linalg.solve((columns * w) @ columns.T + np.diag(prior),
+                                 (columns * w) @ target)
+        x = np.abs(target - change @ columns) * np.sqrt(weight)
+        typical = 1.483 * np.median(x) + 1e-9
+        w = weight / (1 + (x / (3 * typical))**2)
+    return change
+
+
+def refine_orientation(xtal, bloch, data, window=25, use=None):
+    """
+    Corrects the orientation, data.turn, by least squares on the difference
+    between the observed Bragg positions and the calculated ones.
+
+    A small rotation t of the crystal changes the deviation parameter by
+    t_x g_y - t_y g_x (a rotation about the beam changes nothing).  First t_x
+    and t_y are what results from a rotation of the crystal on its holder (three
+    angles), a rotation axis that is not at right angles to the beam, and an
+    error of the angular step.
+
+    The speed of a stage is not constant and its axis wobbles.  So then t is
+    found for each frame from the reflections in a rolling window, +/- window
+    frames, or more if there are fewer than 12.  Inside the window t is linear,
+    and reflections count less towards its edges.  window = 0: leave this out.
+
+    use : which reflections, None = all
+    """
+    n = len(data.angle)
+    use = np.arange(len(data.hkl)) if use is None else use
+    hkl, centre = data.hkl[use], data.centre[use]
+
+    def equations():
+        s, g = deviation(xtal, bloch, data, hkl, centre)
+        # the error of a position is part of a frame, and a small angle
+        size = np.linalg.norm(g[:, :2], axis=1)
+        weight = 1 / ((0.3 * data.step * g[:, 1])**2
+                      + (np.radians(0.01) * size)**2)
+        return -s, weight, np.array([g[:, 1], -g[:, 0]])
+
+    a = data.angle
+    one, zero = np.ones(n), np.zeros(n)
+    terms = np.array([(one, zero), (zero, one), (zero, np.cos(a)),
+                      (zero, np.sin(a)), ((a - a.mean()) / np.ptp(a), zero)])
+    k = np.clip(np.round(centre).astype(int), 0, n - 1)
+    for _ in range(4):
+        target, weight, effect = equations()
+        change = robust_fit(np.sum(terms[:, :, k] * effect, axis=1), target,
+                            weight, np.full(5, 1 / np.radians(5)**2))
+        data.turn = data.turn + np.tensordot(change, terms, 1).T
+    if not window or len(use) < 12:
+        return
+    at = np.append(np.arange(0, n - 1, max(window / 5, 1)), n - 1)
+    # no extrapolation beyond the first and last reflections
+    edge = np.sort(centre)[[2, -3]]
+    middle = np.clip(at, *edge)
+    for _ in range(3):
+        target, weight, effect = equations()
+        found = np.zeros((len(at), 2))
+        for i, f in enumerate(middle):
+            away = np.abs(centre - f)
+            width = max(window, np.sort(away)[11] * 1.1)
+            near = away < width
+            x = (centre[near] - f) / width
+            columns = np.concatenate((effect[:, near], effect[:, near] * x))
+            found[i] = robust_fit(
+                columns, target[near], weight[near] * (1 - np.abs(x)**3)**3,
+                np.full(4, 1 / np.radians(0.2)**2))[:2]
+        data.turn = data.turn + np.column_stack([
+            np.interp(np.arange(n), at, f) for f in found.T])
+
+
+def check_orientation(xtal, bloch, data, window, parts=5):
+    """
+    The error for reflections that were not used: each fifth of them is left
+    out in turn.  Returns the angles in degrees.
+    """
+    start, error = np.copy(data.turn), np.zeros(len(data.hkl))
+    part = np.random.default_rng(0).permutation(len(error)) % parts
+    for i in range(parts):
+        data.turn = start
+        refine_orientation(xtal, bloch, data, window, np.flatnonzero(part != i))
+        error[part == i] = bragg_error(xtal, bloch, data)[0][part == i]
+    data.turn = start
+    return error
+
+
+def find_orientation(xtal, bloch, data, window):
+    """refine_orientation, and prints how good it is"""
+    def text(error):
+        size = np.abs(error)
+        return f"{np.median(size):.4f} degrees, 90% below " \
+            f"{np.percentile(size, 90):.4f}"
+
+    print("Orientation from the Bragg positions of "
+          f"{len(data.hkl)} reflections")
+    print(f"  Error at the start (median)      "
+          f"{text(bragg_error(xtal, bloch, data)[0])}")
+    start = np.copy(data.turn)
+    refine_orientation(xtal, bloch, data, 0)
+    print(f"  one correction for all frames    "
+          f"{text(bragg_error(xtal, bloch, data)[0])}")
+    if window and len(data.hkl) >= 12:
+        data.turn = np.copy(start)
+        print(f"  rolling window, +/-{window:3g} frames    "
+              + text(check_orientation(xtal, bloch, data, window))
+              + ", for reflections left out")
+        refine_orientation(xtal, bloch, data, window)
+    x, y = np.degrees(np.ptp(data.turn, axis=0))
+    print(f"  The correction changes by {x:.3f} degrees about the rotation axis "
+          f"and {y:.3f} at right angles to it")
+
+
+# ---------------------------------------------------------------------------
+# simulation
+# ---------------------------------------------------------------------------
+def structure_table(here, hkl):
+    """U_g / K for a list of indices, the elastic and absorptive part"""
+    xtal, basis, cell, _, bloch, _, rc = here
+    total, absorbed = px.structure_factors(xtal, basis, cell, rc, hkl,
+                                           bloch.electron_velocity)
+    if xtal.structure_factors:
+        pot.apply_groups(xtal.structure_factors, hkl, total,
+                         xtal.cell_volume / pot.VOLTS)
+    if rc.absorption_method == 1:
+        absorbed = 0.01 * rc.absorption_per * total
+    return (total + 1j * absorbed) * bloch.relativistic_correction \
+        / (np.pi * xtal.cell_volume) * 2 * np.pi**2 / bloch.big_k_mag
+
+
+@dataclass
+class Block:
+    """a few frames that share a list of beams"""
+    frames: np.ndarray
+    strong: np.ndarray  # indices [n_strong, 3], 000 is the first
+    weak: np.ndarray
+    rows: np.ndarray  # measurements in these frames
+    beam: np.ndarray  # the beam of each one, a number in strong
+    # places in the table of structure factors
+    inside: np.ndarray | None = None
+    inwards: np.ndarray | None = None  # weak to strong
+    outwards: np.ndarray | None = None
+
+
+def index_code(hkl):
+    """one number for each triple of indices"""
+    hkl = np.asarray(hkl, dtype=np.int64)
+    return ((hkl[..., 0] << 20) + hkl[..., 1] << 20) + hkl[..., 2]
+
+
+def index_table(lists):
+    """the different indices in a list of arrays [..., 3], and their codes"""
+    found = [np.unique(index_code(x)) for x in lists]
+    code = np.unique(np.concatenate(found))
+    l_ = ((code + (1 << 19)) & ((1 << 20) - 1)) - (1 << 19)
+    rest = (code - l_) >> 20
+    k = ((rest + (1 << 19)) & ((1 << 20) - 1)) - (1 << 19)
+    return np.stack(((rest - k) >> 20, k, l_), axis=-1).astype(int), code
+
+
+def choose_beams(here, data, number, wider=1.0):
+    """
+    The beams for each few frames of the rotation, data.blocks, chosen once.
+
+    Always included are the reflections measured in these frames.  The others
+    are those that are close to the Bragg condition and couple strongly to the
+    incident beam or to the measured reflections, as in sim.choose_beams.
+    Beams further away are weak and included as a perturbation, up to a
+    deviation parameter WEAK * wider.
+    """
+    xtal, _, _, _, bloch, _, rc = here
+    limit = rc.g_limit if rc.g_limit > 1e-9 else 2 * np.pi * LARGEST
+    size = [int(limit * np.linalg.norm(v) / (2 * np.pi)) for v in
+            xtal.t_mat_c2o.T]
+    pool = np.stack(np.meshgrid(*[np.arange(-n, n + 1) for n in size],
+                                indexing='ij'), axis=-1).reshape(-1, 3)
+    # those that the centring of the lattice allows
+    pure = np.all(np.abs(xtal.symmetry_matrix - np.eye(3)) < 1e-6, axis=(1, 2))
+    phase = pool @ xtal.symmetry_vector[pure].T
+    pool = pool[np.all(np.abs(phase - np.round(phase)) < 1e-3, axis=1)]
+    g_o = pool @ xtal.t_mat_cr2or.T
+    g_mag = np.linalg.norm(g_o, axis=1)
+    pool, g_o, g_mag = (x[(g_mag < limit) & (g_mag > 0)]
+                        for x in (pool, g_o, g_mag))
+
+    order = np.argsort(data.frame, kind='stable')
+    in_order, reflection = data.frame[order], data.reflection
+    data.blocks, distance, nearby = [], [], []
+    for start in range(0, len(data.angle), BLOCK):
+        frames = np.arange(start, min(start + BLOCK, len(data.angle)))
+        rows = order[np.searchsorted(in_order, start):
+                     np.searchsorted(in_order, frames[-1] + 1)]
+        if len(rows) == 0:
+            continue
+        ends = np.array([frames[0] - 0.5, frames.mean(), frames[-1] + 0.5])
+        g_z = g_o @ rotations(data, ends)[:, 2].T
+        s = g_z - g_mag[:, None]**2 / (2 * bloch.big_k_mag)
+        s = np.where(s.min(axis=1) * s.max(axis=1) < 0, 0,
+                     np.abs(s).min(axis=1))
+        near = np.flatnonzero(s < 2 * np.pi * WEAK * wider)
+        measured, beam = np.unique(data.hkl[reflection[rows]], axis=0,
+                                   return_inverse=True)
+        distance.append(s[near])
+        nearby.append(pool[near])
+        data.blocks.append(Block(frames, measured, None, rows,
+                                 beam.ravel() + 1))
+    zero = np.zeros((1, 3), dtype=int)
+    hkl, code = index_table([near[:, None] - np.concatenate((zero, b.strong))
+                             for near, b in zip(nearby, data.blocks)])
+    potential = np.abs(structure_table(here, hkl))
+    for b, near, s in zip(data.blocks, nearby, distance):
+        others = ~np.isin(index_code(near), index_code(b.strong))
+        near, s = near[others], s[others]
+        u = potential[np.searchsorted(code, index_code(
+            near[:, None] - np.concatenate((zero, b.strong))))]
+        score = (u[:, 0] + u[:, 1:].mean(axis=1)) / np.maximum(s, 5e-3)
+        # beams with nearly the same importance stay together
+        n = max(number - len(b.strong) - 1, 0)
+        chosen = np.zeros(len(near), dtype=bool)
+        if n >= len(near):
+            chosen[:] = True
+        elif n > 0:
+            chosen = score >= np.sort(score)[::-1][n-1] * (1 - 1e-6)
+        b.strong = np.concatenate((zero, b.strong, near[chosen]))
+        b.weak = near[~chosen & (s > 0.01)]
+    make_table(data)
+    bloch.n_beams = int(np.mean([len(b.strong) for b in data.blocks]))
+
+
+def make_table(data):
+    """
+    data.table, the indices of all structure factors that are needed, and the
+    places of those for each block
+    """
+    pairs = [(b.strong[:, None] - b.strong, b.strong[:, None] - b.weak,
+              b.weak[:, None] - b.strong) for b in data.blocks]
+    data.table, code = index_table([x for p in pairs for x in p if x.size])
+    for b, p in zip(data.blocks, pairs):
+        b.inside, b.inwards, b.outwards = (
+            np.searchsorted(code, index_code(x)).astype(np.int32) for x in p)
+
+
+def propagate(potential, s_g, m, scale, thickness, out):
+    """
+    The same calculation as sim.propagate, for several blocks at once: a cRED
+    data set has hundreds of them with few orientations each, and products of
+    stacks of matrices are much faster than one after the other.
+
+    potential : complex (n_blocks, n_beams, n_beams)
+    s_g : (n_blocks, n_orientations, n_beams)
+    m : (n_blocks, n_beams) correction for the inclination of the surface
+    scale : (n_blocks,) multiplies the thickness
+    thickness : (n_thickness,), Angstroms
+    out : (n_blocks, n_out) output beams of each block
+    returns intensities (n_thickness, n_blocks, n_orientations, n_out)
+    """
+    scale = scale[:, None, None]
+    v = potential * m[:, :, None] * m[:, None, :] * scale
+    diagonal = s_g * m[:, None]**2 * scale
+    lo, hi = diagonal.min(axis=(1, 2)), diagonal.max(axis=(1, 2))
+    centre = (lo + hi) / 2
+    radius = (hi - lo) / 2 + np.linalg.norm(v, 2, axis=(1, 2))
+    r = radius[:, None, None]
+    v_t = (v.transpose(0, 2, 1) / r).astype(np.complex64)
+    d = ((diagonal - centre[:, None, None]) / r).astype(np.float32)
+
+    # slices as in sim.propagate, absorption must not let the terms grow
+    growth = np.linalg.norm(v - v.conj().transpose(0, 2, 1), 2, axis=(1, 2)) / 2
+    slice_ = min(sim.SLICE, 2 / max(growth.max(), 1e-9))
+    number = np.maximum(np.ceil(thickness / slice_ - 1e-9), 1).astype(int) - 1
+    psi = np.zeros(d.shape, np.complex64)
+    psi[:, :, 0] = (1 / m[:, 0])[:, None]
+    result = np.empty((len(thickness), *s_g.shape[:2], out.shape[1]), np.float32)
+    blocks = np.arange(len(out))[:, None]
+    for n in range(number.max() + 1):
+        ends = np.flatnonzero(number == n)
+        inside = thickness[ends] - n * slice_
+        if n < number.max():  # and the wave at the end of the slice
+            inside = np.append(inside, slice_)
+        x = np.multiply.outer(radius, inside)  # [blocks, t]
+        k = np.arange(int(x.max() + 6 * x.max()**(1/3) + 12))
+        series = ((2 - (k == 0)) * 1j**(k % 4) * jv(k, x[..., None])
+                  * np.exp(1j * centre[:, None] * inside)[..., None]
+                  ).astype(np.complex64)  # [blocks, t, k]
+        phi = np.empty((len(k), len(out), out.shape[1], d.shape[1]),
+                       np.complex64) if len(ends) else None
+        onward, new = 0, psi
+        for j in k:
+            if j == 1:
+                psi, new = new, new @ v_t + d * new
+            elif j > 1:
+                psi, new = new, 2 * (new @ v_t + d * new) - psi
+            if phi is not None:
+                phi[j] = new[blocks, :, out]
+            if n < number.max():
+                onward = onward + series[:, -1, j][:, None, None] * new
+        if phi is not None:
+            wave = (series[:, :len(ends)] @ phi.transpose(1, 0, 2, 3).reshape(
+                len(out), len(k), -1)).reshape(
+                    len(out), len(ends), out.shape[1], d.shape[1])
+            wave = wave * m[blocks, out][:, None, :, None]
+            result[ends] = (wave.real**2 + wave.imag**2).transpose(1, 0, 3, 2)
+        psi = onward
+    return result
+
+
+def simulate(here, data, thickness, sampling=1.0):
+    """
+    Intensity of each measurement (row) for a list of thicknesses,
+    [n_thickness, n_rows], relative to the incident beam and averaged over the
+    range of angles in a frame.
+
+    A rocking curve has no detail finer than 1/thickness, so an integral needs
+    no more than one point for each change 1/thickness of the deviation
+    parameter.  sampling multiplies the number of points: use 2 or more if the
+    intensity of each single frame matters, not only their sum.
+
+    With rc.plate = 1 the crystal is a plate with the surface normal rc.normal,
+    and its thickness along the beam changes during the rotation.  Otherwise
+    the thickness is the same in all frames.
+    """
+    xtal, basis, cell, _, bloch, _, rc = here
+    sim.prepare_crystal(xtal, basis, cell, bloch, rc)
+    if data.blocks is None:
+        choose_beams(here, data, rc.min_strong_beams)
+    u = structure_table(here, data.table)
+    thickness = np.atleast_1d(np.asarray(thickness, dtype=float))
+    result = np.zeros((len(thickness), len(data.frame)), np.float32)
+    normal = xtal.t_mat_c2o @ rc.normal
+    normal = normal / np.linalg.norm(normal)
+
+    def prepare(b):
+        """the number of angles in each frame, and the slope of the surface"""
+        middle = rotations(data, [b.frames.mean()])[0]
+        slope = 1 / abs(middle[2] @ normal) if rc.plate else 1.0
+        if slope > 6:
+            raise ValueError(
+                "plate = 1, but the surface with the direction normal = "
+                f"{rc.normal.tolist()} is seen edge-on in frame "
+                f"{b.frames[0]+1}. Is this the right direction?")
+        g_o = b.strong @ xtal.t_mat_cr2or.T
+        g_y = np.abs(g_o[np.unique(b.beam)] @ middle[1]).max()
+        n = int(np.ceil(sampling * g_y * data.step * thickness.max() * slope
+                        / (2 * np.pi)))
+        m = np.ones(len(g_o)) if not rc.plate else 1 / np.sqrt(
+            1 - (g_o @ (normal / (middle[2] @ normal))) / bloch.big_k_mag)
+        return max(n, 1), slope, m, g_o
+
+    def calculate(group):
+        """several blocks, with the largest number of beams and angles"""
+        blocks = [data.blocks[i] for i in group]
+        n = max(prepared[i][0] for i in group)
+        n_beams = max(len(b.strong) for b in blocks)
+        outs = [np.unique(b.beam) for b in blocks]
+        out = np.zeros((len(group), max(map(len, outs))), dtype=int)
+        potential = np.zeros((len(group), n_beams, n_beams), complex)
+        s = np.zeros((len(group), BLOCK * n, n_beams))
+        m = np.ones((len(group), n_beams))
+        slope = np.array([prepared[i][1] for i in group])
+        inside = (np.arange(n) + 0.5) / n - 0.5
+        for i, b in enumerate(blocks):
+            _, _, m_b, g_o = prepared[group[i]]
+            size, n_angles = len(g_o), len(b.frames) * n
+            up = rotations(data, np.add.outer(b.frames, inside).ravel())[:, 2]
+            s[i, :n_angles, :size] = up @ g_o.T \
+                - np.sum(g_o**2, axis=1) / (2 * bloch.big_k_mag)
+            weak = b.weak @ xtal.t_mat_cr2or.T
+            s_weak = weak @ up.mean(axis=0) \
+                - np.sum(weak**2, axis=1) / (2 * bloch.big_k_mag)
+            part = u[b.inside] - (u[b.inwards] / s_weak) @ u[b.outwards]
+            # U_0 is already in K, but its absorption is not
+            np.fill_diagonal(part, 1j * np.diag(part).imag)
+            potential[i, :size, :size] = part
+            out[i, :len(outs[i])] = outs[i]
+            m[i, :size] = m_b
+        s[:, :, 0] = 0
+        values = propagate(potential, s, m, slope, thickness, out).reshape(
+            len(thickness), len(group), BLOCK, n, -1).mean(axis=3)
+        for i, b in enumerate(blocks):
+            result[:, b.rows] = values[
+                :, i, data.frame[b.rows] - b.frames[0],
+                np.searchsorted(outs[i], b.beam)]
+
+    prepared = [prepare(b) for b in data.blocks]
+    # blocks of nearly the same size together
+    order = sorted(range(len(prepared)), key=lambda i: (
+        prepared[i][0] * len(data.blocks[i].strong)**2))
+    groups = [order[i:i+TOGETHER] for i in range(0, len(order), TOGETHER)]
+    with sim.threadpool_limits(1, "blas"), ThreadPoolExecutor(WORKERS) as pool:
+        list(pool.map(calculate, groups[::-1]))
+    rc.iter_count += 1
+    return result
+
+
+# ---------------------------------------------------------------------------
+# comparison with experiment and refinement
+# ---------------------------------------------------------------------------
+class Comparison:
+    """
+    Measured intensities, summed over the frames of each reflection, their
+    weights and the scale of the simulation.
+
+    An intensity has the error given by PETS and one that is proportional to it
+    (rc.cred_error).  The scale is linear between rc.scale_points points during
+    the rotation, since the illuminated volume can change.
+    """
+
+    def __init__(self, data, rc):
+        self.measured = data.total(data.counts)
+        self.error = np.sqrt(data.total(data.error**2))
+        self.weight = 1 / (self.error**2 + (rc.cred_error * self.measured)**2)
+        self.norm = self.weight @ self.measured**2
+        n = max(int(rc.scale_points), 1)
+        at = np.linspace(0, len(data.angle) - 1, n)
+        self.hats = np.ones((1, len(self.measured))) if n == 1 else np.array(
+            [np.interp(data.centre, at, row) for row in np.eye(n)])
+
+    def scale(self, simulated):
+        """the best scale, for each reflection"""
+        root = np.sqrt(self.weight)
+        return np.linalg.lstsq((self.hats * simulated * root).T,
+                               self.measured * root, rcond=None)[0] @ self.hats
+
+    def misfit(self, simulated):
+        """
+        The part of each reflection in the figure of merit, times their number.
+        The figure of merit is the weighted sum of squares, wR^2.
+        """
+        difference = self.measured - self.scale(simulated) * simulated
+        return self.weight * difference**2 * len(difference) / self.norm
+
+    def r_factors(self, simulated):
+        """R for amplitudes, and wR for intensities"""
+        f = np.sqrt(np.maximum(self.measured, 0))
+        f_c = np.sqrt(np.maximum(self.scale(simulated) * simulated, 0))
+        return np.abs(f - f_c).sum() / f.sum(), \
+            np.sqrt(self.misfit(simulated).mean())
+
+    def equations(self, simulated, derivatives):
+        """
+        Least-squares matrix, and vector for each reflection [n, n_parameters].
+        The scale follows the other parameters.
+        """
+        root, scale = np.sqrt(self.weight / self.norm), self.scale(simulated)
+        columns = derivatives * scale * root
+        base = np.linalg.qr((self.hats * simulated * root).T)[0]
+        columns = columns - (columns @ base) @ base.T
+        residual = (self.measured - scale * simulated) * root
+        return columns @ columns.T, (columns * residual).T
+
+
+def spread_thickness(t, spread):
+    """
+    Thicknesses and their weights for a crystal that is not flat, a normal
+    distribution with standard deviation spread * t
+    """
+    if spread <= 0:
+        return np.array([t]), np.ones(1)
+    x, w = np.polynomial.hermite_e.hermegauss(5)
+    return np.maximum(t * (1 + spread * x), 1.0), w / w.sum()
+
+
+def simulate_at(here, data, values, t, spread):
+    """
+    Integrated intensities for these variables, and their derivatives for the
+    thickness and (if it is not zero) the spread of thickness
+    """
+    xtal, basis, rc = here[0], here[1], here[6]
+    rc.refined_variable = np.array(values, dtype=float)
+    sim.update_variables(xtal, basis, rc)
+    nodes, w = spread_thickness(t, spread)
+    d_t = min(sim.THICKNESS_STEP, nodes[0] / 2)
+    sums = data.total(simulate(here, data, np.add.outer(
+        [0, -d_t, d_t], nodes).ravel()).astype(float))
+    middle, less, more = sums.reshape(3, len(nodes), -1)
+    slope = (more - less) / (2 * d_t)
+    easy = [(w * nodes / t) @ slope]
+    if spread > 0:
+        easy.append((w * (nodes - t) / spread) @ slope)
+    return w @ middle, np.array(easy)
+
+
+def equivalents(xtal, hkl):
+    """a number for each group of reflections equivalent by symmetry"""
+    turned = np.round(np.einsum('nj,sjk->nsk', hkl, xtal.symmetry_matrix)
+                      ).astype(int)
+    code = index_code(np.concatenate((turned, -turned), axis=1)).max(axis=1)
+    return np.unique(code, return_inverse=True)[1].ravel()
+
+
+def uncertainty(matrix, vector, group):
+    """
+    Covariance of the parameters from the scatter between reflections.
+    Equivalent ones have the same error of the model, so they count as one
+    measurement if there are enough of them.
+    """
+    n_p = len(matrix)
+    if group.max() + 1 > 3 * n_p:
+        vector = np.array([np.bincount(group, v) for v in vector.T]).T
+    n = len(vector)
+    inverse = np.linalg.pinv(matrix, hermitian=True)
+    spread = vector - vector.mean(axis=0)
+    return inverse @ (spread.T @ spread) @ inverse * n / max(n - n_p, 1)
+
+
+def scan_thickness(here, data, scan, spread):
+    """
+    Misfit of each reflection [n_thickness, n] for the thicknesses in scan,
+    for the values in rc.refined_variable
+    """
+    rc = here[6]
+    sim.update_variables(here[0], here[1], rc)
+    top = scan.max() * (1 + 3 * spread)
+    grid = np.linspace(0, top, max(int(top / 50) + 1, 2))[1:]
+    sums = np.concatenate((np.zeros((1, len(data.hkl))),
+                           data.total(simulate(here, data, grid).astype(float))))
+    grid, compare = np.append(0, grid), Comparison(data, rc)
+    result = []
+    for t in scan:
+        nodes, w = spread_thickness(t, spread)
+        k = np.clip(np.searchsorted(grid, nodes) - 1, 0, len(grid) - 2)
+        part = (nodes - grid[k]) / (grid[k+1] - grid[k])
+        result.append(compare.misfit(
+            (w * (1 - part)) @ sums[k] + (w * part) @ sums[k+1]))
+    return np.array(result)
+
+
+def start_refinement(here, data):
+    """
+    Clears the record of the refinement, and finds the best thickness if there
+    is a range of them
+    """
+    bloch, cbed, rc = here[4:]
+    n = len(data.hkl)
+    cbed.weight = np.full(n, 1 / n)
+    rc.fit_log, rc.param_log, rc.best_fit = [], [], np.inf
+    if data.blocks is None or bloch.strong_beam_indices is None:
+        sim.prepare_crystal(*here[:3], bloch, rc)
+        choose_beams(here, data, rc.min_strong_beams)
+        bloch.strong_beam_indices = []  # None: choose them again
+    rc.best_t = 0
+    if len(rc.thickness) > 1:
+        foms = scan_thickness(here, data, rc.thickness, rc.thickness_spread)
+        rc.best_t = int(np.argmin(foms.mean(axis=1)))
+        if rc.thickness_scan is None:
+            rc.thickness_scan = (np.copy(rc.thickness), foms)
+        print(f"  Best thickness {rc.thickness[rc.best_t]/10:.1f} nm, figure "
+              f"of merit {100*foms.mean(axis=1)[rc.best_t]:.2f}%")
+
+
+def refine(here, data, max_cycles=30):
+    """
+    Refines all variables, the thickness and its spread together by least
+    squares (Levenberg-Marquardt) on the integrated intensities.  As in
+    sim.refine_together the derivatives are calculated at the start and at the
+    end, and corrected after each step in between.
+    """
+    xtal, basis, _, _, _, cbed, rc = here
+    compare = Comparison(data, rc)
+    group = equivalents(xtal, data.hkl)
+    n_v, n_s = rc.n_variables, int(rc.thickness_spread > 0)
+    t, spread = float(rc.thickness[rc.best_t]), float(rc.thickness_spread)
+    best = np.array(rc.refined_variable, dtype=float)
+    now, easy = simulate_at(here, data, best, t, spread)
+    fom = compare.misfit(now).mean()
+
+    def text(simulated):
+        r, wr = compare.r_factors(simulated)
+        return f"R = {100*r:.2f}%, wR = {100*wr:.2f}%"
+
+    def rest():
+        return f"  Thickness {t/10:.2f} +/- {sigma[n_v]/10:.2f} nm" + (
+            f", spread {100*spread:.1f} +/- {100*sigma[n_v+1]:.1f}%"
+            if n_s else "")
+
+    print(f"  At the start: figure of merit {100*fom:.3f}%, {text(now)}, "
+          f"{len(now)} reflections")
+    sim.print_values(basis, rc, best)
+    raw, damping, small = None, 1e-3, 0.2 * abs(rc.precision)
+    for _ in range(max_cycles):
+        fresh = raw is None
+        if fresh:
+            raw = np.zeros((n_v, len(now)))
+            for i in range(n_v):
+                print(f"  Finding derivative, variable {i+1} of {n_v}: "
+                      f"{sim.variable_label(basis, rc, i)}")
+                d, trial = 0.02 * rc.refined_variable_scale[i], np.copy(best)
+                trial[i] += d
+                if np.any(sim.within_limits(basis, rc, trial) != trial):
+                    d = -d
+                    trial[i] = best[i] + d
+                raw[i] = (simulate_at(here, data, trial, t, spread)[0] - now) / d
+        rc.refined_variable = np.copy(best)
+        sim.update_variables(xtal, basis, rc)
+        derivatives = np.concatenate((raw, easy))
+        matrix, vector = compare.equations(now, derivatives)
+        covariance = uncertainty(matrix, vector, group)
+        sigma, accepted = np.sqrt(np.diag(covariance)), False
+        for _ in range(5):
+            trial, step = sim.limited_step(basis, rc, best, matrix,
+                                           vector.sum(axis=0), damping)
+            # nothing to gain, or only what a smaller step would give?
+            if damping < 0.02 and 2 * step @ vector.sum(axis=0) \
+                    - step @ matrix @ step < 0.1 * small:
+                break
+            t_new = max(t + step[n_v], 20.0)
+            s_new = float(np.clip(spread + step[n_v+1], 0.01, 0.6)) if n_s else 0
+            new, easy_new = simulate_at(here, data, trial, t_new, s_new)
+            result = compare.misfit(new).mean()
+            if result <= fom:
+                accepted = True
+                break
+            print(f"  {rc.iter_count:3d}: figure of merit {100*result:.3f}%, "
+                  "not better")
+            damping = max(10 * damping, 1e-2)
+            if not fresh or result - fom < small:
+                break
+        gain, last = fom - result if accepted else 0.0, best
+        if accepted:
+            sim.correct_derivatives(sigma[:n_v], raw, step[:n_v], new - now
+                                    - step[n_v:n_v+1+n_s] @ easy)
+            best, t, spread, now, easy, fom = \
+                trial, t_new, s_new, new, easy_new, result
+            damping = max(damping / 10, 1e-6)
+            rc.fit_log.append(fom)
+            rc.param_log.append(np.copy(best))
+            print("-------------------------------")
+            print(f"Cycle {len(rc.fit_log)}, {rc.iter_count} simulations")
+            print(f"  Figure of merit {100*fom:.3f}%, improvement "
+                  f"{100*gain:.4f}%, {text(now)}")
+            print(rest())
+            sim.print_values(basis, rc, best, last, sigma)
+        done = gain < small and np.all(np.abs(best - last) < 0.2 * sigma[:n_v])
+        if done and fresh:
+            break
+        if done or not accepted:
+            if fresh:  # no improvement with new derivatives
+                break
+            raw = None
+    else:
+        print("  ***Not converged, please start again from these values***")
+
+    # the result, as sim.refine_together leaves it
+    if not rc.fit_log:
+        rc.fit_log, rc.param_log = [fom], [np.copy(best)]
+    rc.refined_variable = np.copy(best)
+    sim.update_variables(xtal, basis, rc)
+    matrix, vector = compare.equations(now, np.concatenate((raw, easy))
+                                       if raw is not None else derivatives)
+    rc.covariance = covariance = uncertainty(matrix, vector, group)
+    sigma = np.sqrt(np.diag(covariance))
+    rc.refined_variable_sigma, rc.thickness_sigma = sigma[:n_v], sigma[n_v]
+    rc.refined_thickness, rc.thickness_spread = t, spread
+    rc.spread_sigma = sigma[n_v+1] if n_s else 0.0
+    rc.best_var, rc.best_fit = np.copy(best), fom
+    rc.pattern_fom = compare.misfit(now)
+    rc.correlation = (covariance / (np.outer(sigma, sigma) + 1e-30))[:n_v, :n_v]
+    inverse = np.linalg.pinv(matrix, hermitian=True)
+    rc.specific = 1 / np.sqrt(np.maximum(
+        np.diag(matrix) * np.diag(inverse), 1))[:n_v]
+    data.simulated = now * compare.scale(now)
+    print(rest())
+    nothing = [name for name, x in zip(st.variable_names(basis, rc)[0],
+                                       np.diag(matrix)) if x < 1e-12]
+    if nothing:
+        rc.warnings.append("These variables have no effect on the data and "
+                           "were not refined: " + ", ".join(nothing))
+        print("  ***" + rc.warnings[-1] + "***")
+
+
+def check_beams(here, data):
+    """
+    Compares the simulation with one that has twice as many beams, from a
+    pool with 1.5 times the range of deviation parameters and a larger range
+    of |g|, and gives a warning if they are different.  Returns the R factor between them.
+    """
+    bloch, rc = here[4], here[6]
+    t = [rc.thickness[rc.best_t]]
+    one = data.total(simulate(here, data, t))[0]
+    blocks, table, n = data.blocks, data.table, bloch.n_beams
+    limit = rc.g_limit
+    rc.g_limit = 1.25 * max(limit, 2 * np.pi * LARGEST)
+    choose_beams(here, data, max(2 * n, n + 40), 1.5)
+    rc.g_limit = limit
+    more, number = data.total(simulate(here, data, t))[0], bloch.n_beams
+    data.blocks, data.table, bloch.n_beams = blocks, table, n
+    r = np.abs(np.sqrt(one) - np.sqrt(more)).sum() / np.sqrt(more).sum()
+    print(f"Number of beams: with {number} instead of {n} the amplitudes change "
+          f"by {100*r:.2f}% (R factor)")
+    if r > 0.01:
+        rc.warnings.append(
+            f"There are too few beams: with {number} the simulation changes by "
+            f"{100*r:.1f}% (R factor). Increase min_strong_beams or g_limit")
+    return r
+
+
+# ---------------------------------------------------------------------------
+# rocking curves and output
+# ---------------------------------------------------------------------------
+def blurred(data, g, rows, constant, mosaic):
+    """
+    Simulated rocking curves with the width that experimental ones have: a
+    normal distribution of deviation parameters, with a constant part (1/A) and
+    one from the mosaic spread of the crystal (degrees)
+    """
+    result = np.zeros(len(rows))
+    size = np.hypot(2 * np.pi * constant,
+                    np.radians(mosaic) * np.linalg.norm(g[:, :2], axis=1))
+    frames = size / (np.abs(g[:, 1]) * data.step)
+    for i, width in enumerate(frames):
+        k = slice(data.first[i], data.first[i+1])
+        f = data.frame[k].astype(float)
+        x = np.exp(-0.5 * ((f[:, None] - f) / max(width, 0.05))**2)
+        result[k] = x @ (rows[k] / x.sum(axis=0))
+    return result
+
+
+def fit_curves(here, data, strongest=150):
+    """
+    Finds the width of the rocking curves, from the strongest reflections.  It
+    is not used in the refinement.  Returns the constant part (1/Angstrom) and
+    the mosaic spread (degrees), and all curves on the scale of the experiment.
+    """
+    xtal, bloch, rc = here[0], here[4], here[6]
+    nodes, w = spread_thickness(rc.refined_thickness, rc.thickness_spread)
+    rows = w @ simulate(here, data, nodes, 2.0)  # single frames need more
+    g = deviation(xtal, bloch, data, data.hkl, data.centre)[1]
+    total = data.total(data.counts)
+    part = Rotation(**{k: getattr(data, k) for k in
+                       Rotation.__dataclass_fields__})
+    keep = np.zeros(len(total), dtype=bool)
+    keep[np.argsort(-total)[:strongest]] = True
+    chosen = rows[keep[data.reflection]]
+    part.select(keep)
+
+    def cost(p):
+        curve = blurred(part, g[keep], chosen, *np.abs(p) * [1e-3, 0.1])
+        f = np.repeat(part.total(part.counts) / part.total(curve),
+                      np.diff(part.first))
+        size = np.repeat(np.sqrt(part.total(part.counts**2)),
+                         np.diff(part.first))
+        return np.sum(((f * curve - part.counts) / size)**2)
+
+    best = minimize(cost, [0.5, 0.3], method='Nelder-Mead',
+                    options=dict(xatol=0.01, fatol=1e-3)).x
+    constant, mosaic = np.abs(best) * [1e-3, 0.1]
+    curves = blurred(data, g, rows, constant, mosaic)
+    curves *= np.repeat(data.simulated / data.total(curves), np.diff(data.first))
+    print(f"Width of the rocking curves: {1000*constant:.2f}e-3 1/Å and a mosaic "
+          f"spread of {mosaic:.3f} degrees (standard deviations)")
+    return constant, mosaic, curves
+
+
+def save(here, data, curves):
+    """
+    Tables of the reflections, with the frame where each one should be and
+    where it was seen, of the orientation of each frame, and of the curves
+    """
+    xtal, bloch, rc = here[0], here[4], here[6]
+    name, folder = sim.output_names(xtal, rc)
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    angle, frames = bragg_error(xtal, bloch, data)
+    compare = Comparison(data, rc)
+    g = np.linalg.norm(data.hkl @ xtal.t_mat_cr2or.T, axis=1) / (2 * np.pi)
+    np.savetxt(path + "_reflections.txt", np.column_stack((
+        data.hkl, g, data.centre + 1, data.centre + frames + 1, angle,
+        compare.measured, compare.error, data.simulated,
+        (data.simulated - compare.measured) * np.sqrt(compare.weight))),
+        fmt="%4d %4d %4d %8.4f %9.2f %9.2f %9.4f %12.5g %11.4g %12.5g %7.1f",
+        header="h k l, |g| (1/A), frame observed and calculated (from 1), "
+        "difference (degrees), intensity observed, sigma, calculated, "
+        "difference / error")
+    np.savetxt(path + "_orientation.txt", np.column_stack((
+        np.arange(len(data.angle)) + 1, np.degrees(data.angle),
+        np.degrees(data.turn), rotations(data, np.arange(
+            len(data.angle))).reshape(-1, 9))), fmt="%6d" + "%11.5f" * 12,
+        header="frame, nominal angle, corrections about x (the rotation axis) "
+        "and y (degrees), matrix from the orthogonal frame of the crystal "
+        "(x along a, z along c*) to x, y, z in three rows. Beam along -z")
+    np.savetxt(path + "_curves.txt", np.column_stack((
+        data.hkl[data.reflection], data.frame + 1, data.counts, data.error,
+        curves)), fmt="%4d %4d %4d %6d %12.5g %11.4g %12.5g",
+        header="h k l, frame, intensity observed, sigma, calculated")
+    print(f"Tables: {path}_reflections.txt, _orientation.txt, _curves.txt")
+
+
+def usable(data):
+    """
+    True for reflections that were recorded completely.  Those that move nearly
+    parallel to the Ewald sphere are in hundreds of frames, and their Bragg
+    position and intensity depend too much on the orientation.
+    """
+    low = np.minimum.reduceat(data.frame, data.first[:-1])
+    high = np.maximum.reduceat(data.frame, data.first[:-1])
+    return (data.centre - low > 1) & (high - data.centre > 1) \
+        & (data.total(data.counts) > 0) & (data.total(data.error**2) > 0)
+
+
+def crossing_speed(xtal, bloch, data):
+    """how directly each reflection crosses the Ewald sphere, 1 = at 90 degrees"""
+    g = deviation(xtal, bloch, data, data.hkl, data.centre)[1]
+    return np.abs(g[:, 1]) / np.linalg.norm(g[:, :2], axis=1)
+
+
+def run(here):
+    """
+    Everything for a cRED data set: orientation, stages of the refinement and
+    results.  Returns the data.
+    """
+    xtal, basis, cell, _, bloch, _, rc = here
+    start = time.time()
+    sim.prepare_crystal(xtal, basis, cell, bloch, rc)
+    data = load(xtal, bloch, rc)
+    n = len(data.hkl)
+    data.select(usable(data))
+    if n - len(data.hkl):
+        print(f"  {n - len(data.hkl)} of {n} reflections were not recorded "
+              "completely, not used")
+    find_orientation(xtal, bloch, data, rc.orientation_window)
+    slow = crossing_speed(xtal, bloch, data) < SLOWEST
+    if slow.any():
+        print(f"  {slow.sum()} reflections are nearly parallel to the Ewald "
+              "sphere and not used for the refinement")
+        data.select(~slow)
+    if len(data.hkl) < 5:
+        raise ValueError("Too few reflections")
+    start_refinement(here, data)
+    print(f"  {len(data.hkl)} reflections, {bloch.n_beams} beams on average, "
+          f"{len(data.blocks)} parts of the rotation")
+    check_beams(here, data)
+    if rc.refine_mode == 'S':
+        now, _ = simulate_at(here, data, [], rc.thickness[rc.best_t],
+                             rc.thickness_spread)
+        compare = Comparison(data, rc)
+        data.simulated = now * compare.scale(now)
+        rc.refined_thickness = rc.thickness[rc.best_t]
+        r, wr = compare.r_factors(now)
+        print(f"Simulation: R = {100*r:.2f}%, wR = {100*wr:.2f}%")
+        save(here, data, fit_curves(here, data)[2])
+        return data
+    scan = np.copy(rc.thickness)
+    st.run_stages(here, lambda h: start_refinement(h, data),
+                  lambda h: refine(h, data))
+    st.keep_result(rc)
+    sim.save_structure(xtal, basis, rc)
+    if xtal.structure_factors:
+        pot.save_maps(here)
+    if len(scan) < 4:
+        scan = rc.refined_thickness * np.linspace(0.6, 1.4, 17)
+    rc.thickness_final = (scan, scan_thickness(here, data, scan,
+                                               rc.thickness_spread))
+    data.width = fit_curves(here, data)
+    save(here, data, data.width[2])
+    report.write_cred_report(here, data, time.time() - start)
+    return data

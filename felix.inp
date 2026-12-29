@@ -121,6 +121,21 @@ Space group in felix.cif: any setting, old or new names (Cmca = Cmce).  The symm
     to the name for the choice of origin, e.g. 'F d -3 m:2'
 
 
+Continuous rotation data, cRED (see README.md).  felix.hkl and images are not needed:
+cred_file: the .cif_pets file of PETS2, this switches cRED on.  '' = LACBED patterns (default)
+cred_profiles: the file with rocking curves, reflprofiles_*.dat.  '' = use the intensities in
+    cred_file, one virtual frame for each reflection
+orientation_window: the orientation of each frame is corrected with the reflections in a rolling
+    window of +/- this number of frames (default 25).  0 = one correction for all frames
+thickness_spread: start value for the standard deviation of the thickness, relative, e.g. 0.2.
+    It is refined.  0 = the same thickness everywhere (default)
+scale_points: the scale is linear between this number of points in the rotation.  1 = constant (default)
+cred_error: relative error of each intensity, added to that given by PETS (default 0.05)
+plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = the thickness along
+    the beam is the same for all angles (default)
+    For cRED g_limit is the largest |g| of the beams, 1/A (0 = 3.0), and min_strong_beams the number
+    in each group of 4 frames.  incident_beam_direction and x_direction are not used
+
 Image processing:
     None, 0
     Gaussian blur, 1, given by blur radius

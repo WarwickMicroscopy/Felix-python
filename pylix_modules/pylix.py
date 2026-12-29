@@ -1309,8 +1309,10 @@ def structure_factors(xtal, basis, cell, rc, hkl, velocity=None):
             elastic += f_g[back] * wave
             if rc.absorption_method == 2 and velocity:
                 # only vibrations at right angles to the beam count
-                b = round(4 * np.pi**2 * (cell.u_aniso_m[k, 0, 0]
-                                          + cell.u_aniso_m[k, 1, 1]), 8)
+                u = cell.u_aniso_m[k]
+                b = round(4 * np.pi**2 * (
+                    np.trace(u) * 2 / 3 if rc.cred_file  # all directions
+                    else u[0, 0] + u[1, 1]), 8)
                 if b not in absorbing:
                     absorbing[b] = rc.absorption_scale * f_thomas(
                         g_mag, b, basis.atomic_number[i], velocity)
