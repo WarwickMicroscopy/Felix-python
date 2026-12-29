@@ -22,6 +22,36 @@ from pylix_modules import potential as pot
 from pylix_modules import simulate as sim
 
 
+def find_exchange(xtal, basis, rc):
+    """
+    For cation order: two sites with the same elements, which exchange atoms
+    while the composition of the crystal stays the same (rc.exchange_sites).
+    Makes rc.exchange, for each pair of sites: the atoms on the first site,
+    the same elements on the second one, the number of each in the unit cell,
+    and the multiplicities of the two sites.
+    """
+    rc.exchange = []
+    if 'C' not in rc.refine_mode or 'X' in rc.refine_mode:
+        return
+    for i, j in rc.exchange_sites:
+        first, second = (np.flatnonzero(basis.mult_occ == basis.mult_occ[k])
+                         for k in (i, j))
+        names = [[basis.atomic_number[k] for k in x] for x in (first, second)]
+        if set(first) & set(second) or sorted(names[0]) != sorted(names[1]) \
+                or len(set(names[0])) < max(len(names[0]), 2):
+            raise ValueError(f"exchange_sites: atoms {i} and {j} must be on "
+                             "two different sites, each with the same elements "
+                             "in the .cif (the occupancy may be 0)")
+        second = second[[names[1].index(z) for z in names[0]]]
+        m_1, m_2 = (px.site_multiplicity(
+            xtal.symmetry_matrix, xtal.symmetry_vector, basis.atom_position[k])
+            for k in (i, j))
+        total = m_1 * basis.occupancy[first] + m_2 * basis.occupancy[second]
+        rc.exchange.append((first, second, total, m_1, m_2))
+        print(f"  Atoms {second.tolist()} exchange with {first.tolist()}, the "
+              "composition stays the same")
+
+
 def set_up_variables(xtal, basis, rc):
     """
     Makes the list of variables to refine:
@@ -73,6 +103,8 @@ def set_up_variables(xtal, basis, rc):
 
     occupied = sites if rc.occupancy_sites is None \
         else [int(i) for i in np.ravel(rc.occupancy_sites)]
+    find_exchange(xtal, basis, rc)
+    follow = [k for pair in rc.exchange for k in pair[1]]
     variables = []
 
     def add(value, typ, atom=-1, vec=None):
@@ -96,6 +128,8 @@ def set_up_variables(xtal, basis, rc):
         for i in occupied:
             together = np.flatnonzero(basis.mult_occ == basis.mult_occ[i])
             rest = together[np.argmax(basis.occupancy[together])]
+            if i in follow:  # given by the other site
+                continue
             if len(together) > 1 and i == rest and set(together) <= set(occupied):
                 print(f"  Atom {i}, {basis.atom_label[i]}, has the rest of the "
                       "occupancy of its site")
@@ -139,11 +173,27 @@ def set_up_variables(xtal, basis, rc):
     if 'C' in mode:
         for i in (occupied if 'X' in mode else free_occupancies()):
             add(basis.occupancy[i], 21, i)
+    follow = [basis.mult_occ[k] for group in rc.equal_b for k in group[1:]]
     if 'D' in mode:
         for i in (one_for_each_site("B_iso") if rc.same_b else sites):
+            if basis.mult_occ[i] in follow:
+                print(f"  Atom {i}, {basis.atom_label[i]}, has the B_iso of "
+                      "another site (equal_b)")
+                continue
             add(basis.B_iso[i], 22, i)
     if 'E' in mode:
+        for group in rc.equal_b:
+            allowed = [[(k, m.round(6).tolist()) for k, m in px.allowed_u(
+                xtal, basis.atom_position[i])] for i in group]
+            if any(a != allowed[0] for a in allowed):
+                raise ValueError(f"equal_b in felix.inp: the sites of atoms {group} "
+                                 "have different symmetry, so their U_ij can't "
+                                 "be the same")
         for i in (one_for_each_site("U_ij") if rc.same_b else sites):
+            if basis.mult_occ[i] in follow:
+                print(f"  Atom {i}, {basis.atom_label[i]}, has the U_ij of "
+                      "another site (equal_b)")
+                continue
             for k, matrix in px.allowed_u(xtal, basis.atom_position[i]):
                 if rc.fix_along_beam and not vibrates_in_plane(xtal, matrix):
                     continue
@@ -205,21 +255,32 @@ def set_up_variables(xtal, basis, rc):
 
 
 def along_beam(xtal, v):
-    """True if the direction v (fractional coordinates) is that of the beam"""
-    v = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m)) @ v
-    return np.linalg.norm(v[:2]) < 0.01 * np.linalg.norm(v)
+    """
+    True if the direction v (fractional coordinates) is that of the beam, for
+    the atom in felix.cif and for all of its equivalents.  (In a cubic crystal
+    along [111] one atom moves along the beam, but the others don't.)
+    """
+    direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
+    v = np.array([direct @ m @ v for m in xtal.symmetry_matrix])
+    return bool(np.all(np.linalg.norm(v[:, :2], axis=1)
+                       < 0.01 * np.linalg.norm(v, axis=1)))
 
 
 def vibrates_in_plane(xtal, matrix):
     """
-    False if this component of U_ij only changes the vibration along the beam
+    False if this component of U_ij only changes the vibration along the
+    beam, for the atom in felix.cif and all of its equivalents
     """
     # U_ij refers to the axes a* a etc., so that h U h.T is (2 pi g.u)^2 / 2
     stars = np.column_stack((xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m))
     direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
-    a = direct * np.linalg.norm(stars, axis=0)
-    u = a @ matrix @ a.T
-    return np.abs(u[:2, :2]).max() > 1e-6 * np.abs(u).max()
+    to_microscope = direct * np.linalg.norm(stars, axis=0)
+    for m in xtal.symmetry_matrix:
+        a = direct @ m @ np.linalg.solve(direct, to_microscope)
+        u = a @ matrix @ a.T
+        if np.abs(u[:2, :2]).max() > 1e-6 * np.abs(u).max():
+            return True
+    return False
 
 
 def warn(rc, text):
@@ -387,6 +448,153 @@ def variable_names(basis, rc):
     return names, keys
 
 
+MOST_BEAMS = 800  # auto_beams stops here
+
+
+def enough_beams(here):
+    """
+    Compares the starting simulation with one that has 1.5 times as many beams,
+    at the best thickness, and gives a warning if they are different.  Heavy
+    atoms, thick crystals and short zone axes need more beams, and with too few
+    the wrong structure can fit best.  A superlattice (cation order) needs about
+    twice as many, since its weak reflections are also beams.
+
+    With rc.auto_beams the number is increased until the difference is small.
+    Returns the difference, a figure of merit between the two simulations.
+    """
+    bloch, cbed, rc = here[4:]
+    with unchanged(here):
+        sim.start_refinement(here)
+        sim.figure_of_merit(bloch, cbed, rc)
+        t, images = rc.thickness[rc.best_t], []
+        rc.min_strong_beams = max(rc.min_strong_beams, rc.accurate_beams)
+        rc.accurate_beams = 0
+        bloch.strong_beam_indices = None
+        for more in (False, True):
+            if more:
+                more_beams(here, 1.5)
+            images.append(sim.simulate_at(here, rc.refined_variable, t)[1])
+            number = bloch.n_beams
+        # differences count in the same way as those from the experiment
+        cbed.lacbed_expt = images[1]
+        difference = cbed.weight @ sim.mismatch(cbed, rc, images[0])
+    print(f"Number of beams: with {number} strong beams the simulation changes "
+          f"by {100*difference:.2f}% (as a figure of merit)")
+    if difference > 0.003 and rc.auto_beams and number < MOST_BEAMS:
+        more_beams(here, 1.5)
+        bloch.strong_beam_indices = None
+        print(f"  Using {rc.min_strong_beams} strong beams from a pool of "
+              f"{rc.min_reflection_pool}")
+        return enough_beams(here)
+    if difference > 0.003:
+        warn(rc, f"There are too few beams: with {number} the simulation changes "
+             f"by {100*difference:.1f}%. Increase min_strong_beams (or accurate_beams) "
+             "and min_reflection_pool")
+    return difference
+
+
+def measured_groups(here):
+    """
+    Mode A: a warning for structure factors without a pattern of their own.
+    They only have an effect by multiple scattering, are not determined well
+    and collect errors of the others.  Returns their indices.
+    """
+    xtal, bloch, cbed, rc = here[0], here[4], here[5], here[6]
+    patterns = bloch.hkl_indices[bloch.hkl_output][np.asarray(cbed.weight) > 0]
+    seen = set(map(tuple, patterns.astype(int).tolist()))
+    missing = [g.hkl for g in xtal.structure_factors
+               if not seen & set(map(tuple, g.members.tolist()))]
+    if missing:
+        warn(rc, "Structure factors without a pattern are refined: "
+             + ", ".join(" ".join(map(str, g)) for g in missing)
+             + ". Use ug_list to choose those that were measured")
+    return missing
+
+
+def select_groups(here):
+    """
+    Mode A: chooses the structure factors that the patterns can determine, out
+    of those in rc.ug_list, or the first rc.no_of_ugs.
+
+    The derivatives of the patterns give the effect of each one, and the
+    uncertainties of all of them together, before anything is refined.  The
+    worst are left out one after the other, until all amplitudes have an
+    uncertainty less than rc.ug_max_sigma volts.  Leaving one out changes the
+    others if they are correlated.  The limit is in volts, not relative, because
+    a small structure factor can be measured well.
+
+    Without a pattern of its own a structure factor only has an effect by
+    multiple scattering.  That can be strong enough to measure it, but errors
+    of the model matter more, so the limit is three times lower.
+    """
+    xtal, basis, bloch, cbed, rc = here[0], here[1], here[4], here[5], here[6]
+    groups = xtal.structure_factors
+    patterns = bloch.hkl_indices[bloch.hkl_output][np.asarray(cbed.weight) > 0]
+    seen = set(map(tuple, patterns.astype(int).tolist()))
+    n_v, shape = rc.n_variables, np.copy(cbed.distortion)
+    fom = sim.sim_fom(*here, rc.refined_variable)
+    t = float(rc.thickness[rc.best_t])
+    print(f"Effect of {len(groups)} structure factors on the patterns "
+          f"(figure of merit {100*fom:.2f}%)")
+    sims = sim.simulate_at(here, rc.refined_variable, t)
+    moved = sim.misfit(cbed, rc, sims[1], shape)[1]
+    raw = sim.find_derivatives(here, rc.refined_variable, t, sims[1])
+    sim.thickness_derivatives(rc, raw, sims)
+    matrix, _, vector = sim.equations(cbed, rc, moved, raw, shape,
+                                      sim.pattern_parts(cbed, n_v))
+    vector = vector[np.any(vector, axis=1)]
+    spread, n_g = vector - vector.mean(axis=0), len(vector)
+    owner = np.full(len(matrix), -1)  # the structure factor of each variable
+    amplitude = np.zeros(len(groups), dtype=int)
+    for i in range(n_v):
+        if rc.refined_variable_type[i] in (10, 11):
+            owner[i] = rc.atom_refine_vec[i]
+            if rc.refined_variable_type[i] == 10:
+                amplitude[owner[i]] = i
+
+    def uncertainty(chosen):
+        k = np.flatnonzero((owner < 0) | np.isin(owner, chosen))
+        inverse = np.linalg.pinv(matrix[np.ix_(k, k)], hermitian=True)
+        cov = inverse @ (spread[:, k].T @ spread[:, k]) @ inverse \
+            * n_g / max(n_g - 1, 1)
+        sigma = np.zeros(len(matrix))
+        sigma[k] = np.sqrt(np.diag(cov))
+        # without any effect the inverse is zero, and so is sigma
+        sigma[np.diag(matrix) < 1e-12 * np.diag(matrix).max()] = np.inf
+        return sigma[amplitude]
+
+    chosen, reason = list(range(len(groups))), {}
+    limit = np.array([rc.ug_max_sigma if seen & set(map(
+        tuple, g.members.tolist())) else rc.ug_max_sigma / 3 for g in groups])
+    last = np.full(len(groups), np.nan)
+    while chosen:
+        sigma = uncertainty(chosen)
+        last[chosen] = sigma[chosen]
+        worst = max(chosen, key=lambda k: sigma[k] / limit[k])
+        if sigma[worst] <= limit[worst]:
+            break
+        chosen.remove(worst)
+        reason[worst] = "not determined" if limit[worst] == rc.ug_max_sigma \
+            else "no pattern, not determined"
+    # change of the figure of merit if |V| changes by 0.1 V, nothing else
+    effect = 0.5 * 0.1**2 * np.diag(matrix)[amplitude]
+    rc.ug_table = [dict(hkl=g.hkl, volts=g.amplitude, effect=float(effect[k]),
+                        sigma=float(last[k]), used=k in chosen,
+                        reason=reason.get(k, "")) for k, g in enumerate(groups)]
+    print("    h   k   l     |V|   effect of 0.1 V   expected sigma")
+    for k, r in enumerate(rc.ug_table):
+        print("  " + "".join(f"{x:4d}" for x in r["hkl"])
+              + f"{r['volts']:8.3f}{100*r['effect']:13.4f} %{r['sigma']:13.3f} V  "
+              + (r["reason"] or "refined"
+                 + ("" if limit[k] == rc.ug_max_sigma else ", no pattern")))
+    if not chosen:
+        raise ValueError("None of the structure factors can be determined to "
+                         f"{rc.ug_max_sigma} V, increase ug_max_sigma")
+    rc.ug_list = [list(groups[k].hkl) for k in chosen]
+    set_up_variables(xtal, basis, rc)
+    return rc.ug_table
+
+
 def run_stages(here):
     """
     Refines the modes in rc.refine_stages one after the other, or just
@@ -401,6 +609,8 @@ def run_stages(here):
     method = rc.scatter_factor_method
     charged = [bool(set(mode) & set("JK")) for mode in modes]
     results = rc.stages = []
+    if 'A' not in modes[0]:
+        enough_beams(here)
     for n, mode in enumerate(modes):
         start, count = time.time(), rc.iter_count
         neutral = method > 3 and any(charged) and not any(charged[:n+1])
@@ -416,6 +626,11 @@ def run_stages(here):
             basis.B_iso = px.equivalent_b(xtal, basis.u_aniso)
             set_up_variables(xtal, basis, rc)
         sim.start_refinement(here)
+        if 'A' in mode and rc.ug_max_sigma > 0:
+            select_groups(here)
+            sim.start_refinement(here)
+        elif 'A' in mode:
+            measured_groups(here)
         sim.refine_together(here)
         stage.labels, stage.keys = variable_names(basis, rc)
         stage.values = np.copy(rc.best_var)

@@ -239,20 +239,63 @@ def compare(here):
     return result
 
 
-def all_reflections(here, rows):
+def edge_weight(rc, rows, g):
+    """
+    Weight of the changes of the structure factors in a map, for |g| in 1/A.
+
+    A sudden end at the largest refined |g| gives ripples around the atoms
+    (Gibbs phenomenon) if the changes are not zero there.  So they fade out
+    as cos^2 over a fraction rc.map_taper of the largest |g|, half of it on each
+    side: the outermost reflections have a weight of 1/2.
+    """
+    end = max(r["g"] for r in rows)
+    width = rc.map_taper * end
+    if width <= 0:
+        return np.ones_like(np.asarray(g, dtype=float))
+    x = np.clip((np.asarray(g) - end + width / 2) / width, 0, 1)
+    return np.cos(np.pi / 2 * x)**2
+
+
+def all_reflections(here, rows, limit=None):
     """
     Structure factors for a map, [n, 3] indices and three lists: refined,
-    model and neutral atoms.  Those that were not refined are as in the model.
+    model and neutral atoms.  Those that were not refined are as in the model,
+    and the changes of the others fade out at large |g|, see edge_weight.
+    limit : largest |g|, 1/A
     """
     xtal, basis, rc = here[0], here[1], here[6]
-    limit = 2 * np.pi * max(1.2 * max(r["g"] for r in rows), 1.5)
+    limit = 2 * np.pi * (limit or max(1.2 * max(r["g"] for r in rows), 1.5))
     hkl = reflections(xtal, limit)
     model = coefficients(xtal, basis, rc, hkl)
     neutral = coefficients(xtal, *independent_atoms(xtal, basis, rc), hkl)
     groups = copy.deepcopy(xtal.structure_factors)
     for g, r in zip(groups, rows):
         g.amplitude, g.phase = abs(r["value"]), np.degrees(np.angle(r["value"]))
-    return hkl, apply_groups(groups, hkl, np.copy(model), 1.0), model, neutral
+    refined = apply_groups(groups, hkl, np.copy(model), 1.0)
+    size = np.linalg.norm(hkl @ np.array(
+        [xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m]), axis=1) / (2 * np.pi)
+    refined = model + edge_weight(rc, rows, size) * (refined - model)
+    return hkl, refined, model, neutral
+
+
+def full_potential(here, rows, small=0.003, largest=4.0):
+    """
+    Structure factors of the whole refined potential for a map: refined where
+    they were refined, and those of the model up to the |g| (at most largest,
+    1/A) where they are less than a fraction small of the strongest.  A map with
+    only the refined ones would have strong ripples.  The mean inner potential
+    is not included.  Returns hkl, values, and the last |g|.
+    """
+    limit = max(1.2 * max(r["g"] for r in rows), 1.5)
+    while True:
+        hkl, refined, *_ = all_reflections(here, rows, limit)
+        xtal = here[0]
+        size = np.linalg.norm(hkl @ np.array(
+            [xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m]), axis=1) / (2 * np.pi)
+        edge = np.abs(refined[size > 0.9 * limit]).max(initial=0)
+        if edge < small * np.abs(refined).max() or limit >= largest:
+            return hkl, refined, limit
+        limit = min(1.25 * limit, largest)
 
 
 def electron_density(xtal, hkl, v):
@@ -295,6 +338,7 @@ def map_uncertainty(here, rows, x, y, density=False):
         value = rows[k]["value"]
         unit = value / (abs(value) + 1e-30) if typ == 10 \
             else 1j * np.radians(1) * value
+        unit = unit * edge_weight(rc, rows, rows[k]["g"])
         group.amplitude, group.phase = abs(unit), np.degrees(np.angle(unit))
         v = apply_groups([group], group.members,
                          np.zeros(len(group.members), complex), 1.0)
@@ -362,5 +406,19 @@ def save_maps(here):
             ("refined-neutral", refined - neutral, "refined - neutral atoms"),
             ("model-neutral", model - neutral, "structure model - neutral atoms")):
         write_xplor(f"{start}_{end}.xplor", xtal, hkl, v, f"Potential, V: {title}")
+    hkl, full, limit = full_potential(here, rows)
+    write_xplor(f"{start}_refined.xplor", xtal, hkl, full, "Potential, V: refined, "
+                f"model from {max(r['g'] for r in rows):.2f} to {limit:.2f} 1/A",
+                step=min(0.15, 0.4 / limit))
+    # the changes should be zero where the refined structure factors end
+    end = max(r["g"] for r in rows)
+    outer = [r for r in rows if r["g"] > 0.8 * end]
+    change = [(abs(r["value"]) - r["model"]) / max(r["sigma"], 1e-9) for r in outer]
+    if len(outer) > 1 and np.sqrt(np.mean(np.square(change))) > 3:
+        rc.warnings.append(
+            "The outermost structure factors are still different from the model, so "
+            "the maps depend on where the series ends. Refine more of them, or "
+            "improve the displacement parameters first")
+        print(f"  ***{rc.warnings[-1]}***")
     print(f"Structure factors and maps saved in {folder}")
     return rows

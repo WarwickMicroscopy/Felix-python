@@ -5,6 +5,7 @@ Tests for Felix, about three minutes:   python -m pytest test_felix.py
 They use a made-up crystal and simulated 'experimental' data, so no input
 files are needed.
 """
+import json
 import os
 import re
 import sys
@@ -12,6 +13,7 @@ import numpy as np
 import pytest
 from scipy.linalg import eig, expm, solve
 
+import combine_results
 import felixrefine as felix
 from pylix_modules import pylix as px
 from pylix_modules import pylix_class as pc
@@ -416,6 +418,24 @@ def test_thick_crystal():
             assert np.allclose(result[i, p], np.abs(psi)**2, atol=1e-5)
 
 
+def test_heavy_atoms():
+    """strong absorption and a large range of thickness do not overflow"""
+    rng = np.random.default_rng(2)
+    n, thickness = 20, np.array([700., 0., 2400., 60., 300., 1500.])
+    u = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    w = rng.normal(size=(n, n)) + 1j * rng.normal(size=(n, n))
+    absorption = w @ w.conj().T
+    absorption *= 0.03 / np.linalg.norm(absorption, 2)
+    potential = 0.002 * (u + u.conj().T) + 1j * absorption
+    s_g = rng.uniform(-0.3, 0.3, (3, n))
+    result = sim.propagate(potential, s_g, np.ones((3, n)), thickness,
+                           np.arange(n))
+    for i, t in enumerate(thickness):
+        for p in range(3):
+            psi = expm(1j * (potential + np.diag(s_g[p])) * t)[:, 0]
+            assert np.allclose(result[i, p], np.abs(psi)**2, atol=2e-5)
+
+
 def test_beams_for_each_part(make, monkeypatch):
     """beams chosen for each part of the pattern are better than one list"""
     zone = dict(incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
@@ -654,6 +674,185 @@ def test_occupancy_sites(make):
     occupancy = np.array(rc.refined_variable_type) == 21
     assert occupancy.sum() == 1  # Ca, and Sr has the rest
     assert (~occupancy).sum() == 3
+
+
+def test_edge_weight(make):
+    """less ripple around an atom if the changes fade out"""
+    *_, rc = make()
+    rows = [dict(g=0.5), dict(g=1.0)]
+    rc.map_taper = 0.4
+    weight = pot.edge_weight(rc, rows, np.array([0.1, 0.79, 1.0, 1.21]))
+    assert np.allclose(weight, [1, 1, 0.5, 0])
+    # a narrow peak in one dimension, period 10, from g < 1
+    g, x = np.arange(1, 20) / 10, np.linspace(1.5, 5, 400)
+    waves = np.cos(2 * np.pi * np.outer(x, g))
+    ripple = {}
+    for taper in (0.0, 0.4):
+        rc.map_taper = taper
+        w = pot.edge_weight(rc, rows, g) * ((g <= 1) if taper == 0 else 1)
+        image = waves @ w
+        ripple[taper] = np.ptp(image) / (w.sum())
+    assert ripple[0.4] < 0.6 * ripple[0.0]
+
+
+def test_select_groups(make):
+    """structure factors with little effect are left out"""
+    here = make(refine_mode='A', no_of_ugs=8, min_strong_beams=30,
+                min_reflection_pool=80, ug_max_sigma=1e6)
+    sim.simulate(*here)
+    xtal, basis, bloch, cbed, rc = here[0], here[1], here[4], here[5], here[6]
+    noise = np.random.default_rng(0).normal(size=cbed.lacbed_sim[0].shape)
+    data = cbed.lacbed_sim[0]
+    cbed.lacbed_expt_raw = data * (1 + 0.05 * noise) + 1e-9
+    sim.start_refinement(here)
+    table = st.select_groups(here)
+    seen = set(map(tuple, bloch.hkl_indices[bloch.hkl_output].tolist()))
+    for row, g in zip(table, pot.choose_groups(xtal, basis, rc)):
+        assert np.isfinite(row["effect"])
+    used = [r for r in table if r["used"]]
+    assert used and all(r["used"] or r["reason"] for r in table)
+    assert len(used) == len(xtal.structure_factors)
+    assert not used or any(tuple(m) in seen for g in xtal.structure_factors
+                           for m in g.members.tolist())
+    # a stricter limit leaves fewer
+    limit = np.median([r["sigma"] for r in used])
+    rc.ug_max_sigma = float(limit)
+    sim.start_refinement(here)
+    fewer = [r for r in st.select_groups(here) if r["used"]]
+    assert 0 < len(fewer) < len(used)
+    assert all(r["sigma"] <= limit for r in fewer)
+
+
+def test_measured_groups(make):
+    """a warning for structure factors without a pattern"""
+    here = make(refine_mode='A', no_of_ugs=4)
+    xtal, bloch, cbed, rc = here[0], here[4], here[5], here[6]
+    groups = xtal.structure_factors
+    bloch.hkl_indices = np.array([[0, 0, 0]] + [list(g.hkl) for g in groups])
+    bloch.hkl_output = np.arange(len(groups))  # the last one is missing
+    cbed.weight = np.ones(len(groups))
+    assert st.measured_groups(here) == [groups[-1].hkl]
+    assert len(rc.warnings) == 1
+    bloch.hkl_output = np.arange(len(groups) + 1)
+    cbed.weight = np.ones(len(groups) + 1)
+    assert st.measured_groups(here) == [] and len(rc.warnings) == 1
+
+
+def test_combine_results(tmp_path, capsys):
+    """results that agree are combined, others are found"""
+    rng = np.random.default_rng(3)
+    true, folders = np.array([0.25, 4.0, 0.7]), []
+    for n in range(4):
+        a = rng.normal(size=(4, 4)) * 0.01
+        cov = a @ a.T + 1e-6 * np.eye(4)
+        x = np.append(true, 1.1) + rng.multivariate_normal(np.zeros(4), cov)
+        if n == 3:
+            x[1] += 1
+        folder = tmp_path / str(n)
+        folder.mkdir()
+        (folder / "x_result.json").write_text(json.dumps(dict(
+            names=["O1 x", "Pb1 B", "Sc1 occupancy", "convergence angle"],
+            types=[20, 22, 21, 40], values=x.tolist(), covariance=cov.tolist(),
+            figure_of_merit=0.04)))
+        folders.append(str(folder))
+    names, values, reduced = combine_results.main(folders[:3])
+    assert names == ["O1 x", "Pb1 B", "Sc1 occupancy"] and reduced < 3
+    assert np.allclose(values, true, atol=0.03)
+    assert combine_results.main(folders)[2] > 9
+    assert "NOT the same" in capsys.readouterr().out
+
+
+def test_equal_b(make):
+    """two sites with the same B_iso are one variable"""
+    xtal, basis, *_, rc = make(refine_mode='D', atomic_sites=[],
+                               equal_b=[[2, 3]])
+    assert rc.atom_refine_flag == [0, 2, 4]
+    rc.refined_variable = np.array([1.0, 2.0, 3.0])
+    sim.update_variables(xtal, basis, rc)
+    assert np.allclose(px.equivalent_b(xtal, basis.u_aniso), [1, 1, 2, 2, 3])
+    try:
+        xtal, basis, *_, rc = make(refine_mode='E', atomic_sites=[],
+                                   equal_b=[[2, 3]])
+    except ValueError as error:  # different site symmetry
+        assert "different symmetry" in str(error)
+    else:
+        assert 3 not in rc.atom_refine_flag and 2 in rc.atom_refine_flag
+        rc.refined_variable = 0.01 + 0.001 * np.arange(rc.n_variables)
+        sim.update_variables(xtal, basis, rc)
+        assert np.array_equal(basis.u_aniso[2], basis.u_aniso[3])
+
+
+def test_enough_beams(make):
+    """a warning if more beams change the simulation"""
+    zone = dict(incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
+                x_direction=[1, 0, 0], convergence_angle=0.9, refine_mode='D',
+                final_thickness=0.0)
+    differences = []
+    for strong, pool in ((25, 60), (150, 300)):
+        here = make(min_strong_beams=strong, min_reflection_pool=pool, **zone)
+        sim.simulate(*here)
+        bloch, cbed, rc = here[4:]
+        cbed.lacbed_expt_raw = np.copy(cbed.lacbed_sim[0]) + 1e-9
+        differences.append(st.enough_beams(here))
+        assert (rc.min_strong_beams, rc.min_reflection_pool) == (strong, pool)
+        assert len(rc.warnings) == (strong == 25)
+    assert differences[1] < 0.003 < differences[0]
+    # or it uses more
+    here = make(min_strong_beams=25, min_reflection_pool=60, auto_beams=1, **zone)
+    sim.simulate(*here)
+    bloch, cbed, rc = here[4:]
+    cbed.lacbed_expt_raw = np.copy(cbed.lacbed_sim[0]) + 1e-9
+    assert st.enough_beams(here) < 0.003
+    assert rc.min_strong_beams > 25 and rc.min_reflection_pool > 60
+    assert not rc.warnings
+
+
+def test_equivalents_along_beam(make, monkeypatch):
+    """a move along the beam counts if equivalent atoms move across it"""
+    cubic = "\n".join(f"{n+1} '{t}'" for n, t in enumerate(
+        ("x,y,z", "y,z,x", "z,x,y", "-x,-y,z", "-y,-z,x", "-z,-x,y",
+         "x,-y,-z", "y,-z,-x", "z,-x,-y", "-x,y,-z", "-y,z,-x", "-z,x,-y")))
+    text = CIF[:CIF.index("1 '-x, y, z'")] + cubic + CIF[CIF.index("\nloop_\n_atom_site_label"):]
+    text = text.replace("_cell_length_c 4.05", "_cell_length_c 3.95").replace(
+        "'P 4 m m'", "'P 2 3'").replace("number 99", "number 195")
+    text = text[:text.index("Sr1 Sr2+")] + "Ti1 Ti4+ 1 a 0 0 0 1 0.4\n" \
+        "Pb1 Pb2+ 4 e 0.53 0.53 0.53 0.25 0.8\n"
+    monkeypatch.setitem(globals(), "CIF", text)
+    zone = dict(incident_beam_direction=[1, 1, 1], x_direction=[1, -1, 0],
+                normal=[1, 1, 1], atomic_sites=[1], fix_along_beam=1)
+    *_, rc = make(refine_mode='BD', **zone)
+    assert list(rc.refined_variable_type) == [20, 22]
+    *_, rc = make(refine_mode='E', **zone)
+    assert rc.n_variables == 2  # U11 and U12
+    # with one atom, z of a tetragonal crystal along the beam is still fixed
+    monkeypatch.undo()
+    *_, rc = make(refine_mode='BD', atomic_sites=[0, 2],
+                  incident_beam_direction=[0, 0, 1], x_direction=[1, 0, 0],
+                  normal=[0, 0, 1], fix_along_beam=1)
+    assert 20 not in rc.refined_variable_type
+
+
+def test_exchange(make, monkeypatch):
+    """cations change places and the composition stays the same"""
+    text = CIF.replace("1 b 0.5 0.5 0.52 1 0.4", "1 b 0.5 0.5 0.52 0.2 0.4") \
+        + "Ti2 Ti4+ 2 c 0.5 0 0.55 0.3 0.8\nMg2 Mg2+ 2 c 0.5 0 0.55 0.7 0.8\n" \
+        + "Mg1 Mg2+ 1 b 0.5 0.5 0.52 0.8 0.4\n"
+    text = text.replace("O2 O2- 2 c 0.5 0 0.55 1 0.8\n", "")
+    monkeypatch.setitem(globals(), "CIF", text)
+    xtal, basis, *_, rc = make(refine_mode='C', atomic_sites=[],
+                               occupancy_sites=[2, 4, 5, 6],
+                               exchange_sites=[[2, 4]])
+    assert basis.atom_label[2:] == ["Ti1", "O1", "Ti2", "Mg2", "Mg1"]
+    assert rc.atom_refine_flag == [2]  # one variable for four occupancies
+    assert np.array_equal(rc.exchange[0][1], [4, 5])
+    rc.refined_variable = np.array([0.4])
+    sim.update_variables(xtal, basis, rc)
+    assert np.allclose(basis.occupancy[[2, 6, 4, 5]], [0.4, 0.6, 0.2, 0.8])
+    # there are only 0.8 Ti in the cell
+    assert np.allclose(sim.within_limits(basis, rc, [0.9]), 0.8)
+    rc.covariance, rc.refined_variable_sigma = np.eye(1) * 1e-4, np.array([.01])
+    with pytest.raises(ValueError):
+        make(refine_mode='C', atomic_sites=[], exchange_sites=[[2, 3]])
 
 
 def test_common_scale(make):
@@ -969,7 +1168,16 @@ def test_structure_factor_refinement(make, tmp_path):
     assert np.all(error < 5 * rc.refined_variable_sigma)
     rows = pot.save_maps(e)
     files = os.listdir(tmp_path / "out" / os.listdir(tmp_path / "out")[0])
-    assert sum(f.endswith(".xplor") for f in files) == 3
+    assert sum(f.endswith(".xplor") for f in files) == 4
+    # the outer structure factors were changed on purpose
+    assert any("outermost" in w for w in rc.warnings)
+    # the whole potential goes on until it is negligible, or the limit
+    full_hkl, full, limit = pot.full_potential(e, rows)
+    g = np.linalg.norm(full_hkl @ np.array(
+        [xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m]), axis=1) / (2 * np.pi)
+    assert limit == 4 or np.abs(full[g > 0.9 * limit]).max() \
+        < 0.003 * np.abs(full).max()
+    assert limit > max(r["g"] for r in rows)
     x, y = np.meshgrid(np.linspace(0, 4, 9), np.linspace(0, 4, 8))
     size = pot.map_uncertainty(e, rows, x, y)
     everything, refined, model, _ = pot.all_reflections(e, rows)

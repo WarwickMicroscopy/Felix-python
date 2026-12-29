@@ -809,6 +809,10 @@ def write_cif(filename, xtal, basis, rc):
                 s_occ[j] = sigma
             elif typ == 22:
                 s_b[same_site if rc.same_b else j] = sigma
+                for group in rc.equal_b:
+                    if basis.mult_occ[j] in basis.mult_occ[list(group)]:
+                        s_b[np.isin(basis.mult_occ,
+                                    basis.mult_occ[list(group)])] = sigma
             elif 23 <= typ <= 28:
                 s_u[j] = np.hypot(s_u[j], np.abs(rc.atom_refine_vec[k]) * sigma)
             elif 30 <= typ <= 35:
@@ -826,6 +830,8 @@ def write_cif(filename, xtal, basis, rc):
                 share = basis.site_share[others]
                 s_occ[others] = total * (share / share.sum() if share.sum() > 0
                                          else 1 / len(others))
+        for first, second, _, m_1, m_2 in rc.exchange:
+            s_occ[second] = s_occ[first] * m_1 / m_2
     s_cell[3:] = np.degrees(s_cell[3:])
     cell = [xtal.cell_a, xtal.cell_b, xtal.cell_c, *np.degrees(
         [xtal.cell_alpha, xtal.cell_beta, xtal.cell_gamma])]

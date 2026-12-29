@@ -12,6 +12,7 @@ refine          all variables together by least squares
 
 The order of the refinement and tests of the result are in strategy.py
 """
+import json
 import os
 import re
 import time
@@ -44,7 +45,7 @@ two_colour = LinearSegmentedColormap.from_list(
 # ---------------------------------------------------------------------------
 # simulation
 # ---------------------------------------------------------------------------
-SLICE = 300.0  # Angstroms
+SLICE = 300.0  # Angstroms, or less with strong absorption
 
 
 def propagate(potential, s_g, m, thickness, out, workers=None):
@@ -88,10 +89,19 @@ def propagate(potential, s_g, m, thickness, out, workers=None):
 
     # With absorption the terms get larger with thickness and nearly cancel,
     # and with single precision the small differences between simulations are
-    # lost.  So a thick crystal is divided into slices.
-    n_slices = int(max(thickness.min() - 1e-6, 0) // SLICE)
-    last = series(thickness - n_slices * SLICE)
-    slice_ = series(np.array([SLICE]))[0] if n_slices else None
+    # lost, or for heavy atoms and large thicknesses the numbers overflow.  So
+    # the crystal is divided into slices, thin enough that the terms only
+    # increase by exp(2).
+    growth = np.linalg.norm(middle - middle.conj().T, 2) / 2 * (m**2).max()
+    slice_ = min(SLICE, 2 / max(growth, 1e-9))
+    number = np.maximum(np.ceil(thickness / slice_ - 1e-9), 1).astype(int) - 1
+    steps = []  # which thicknesses end in each slice, and the coefficients
+    for n in range(number.max() + 1):
+        ends = np.flatnonzero(number == n)
+        inside = thickness[ends] - n * slice_
+        if n < number.max():  # and the wave at the end of the slice
+            inside = np.append(inside, slice_)
+        steps.append((ends, series(inside)))
     # pixels are shared between the processor cores in groups
     workers = workers or max((os.cpu_count() or 2) // 2, 1)
     chunk = min(max(int(np.ceil(len(s_g) / workers)), 32), 384)
@@ -117,13 +127,21 @@ def propagate(potential, s_g, m, thickness, out, workers=None):
         # both faces are inclined, the incident wave is divided by m
         psi = np.zeros(d.shape, np.complex64)
         psi[:, 0] = 1 / m_[:, 0]
-        for _ in range(n_slices):
-            psi = sum(c * term for c, term in zip(slice_, terms(psi)))
-        phi = np.empty((last.shape[1], len(d), len(out)), np.complex64)
-        for k, term in zip(range(len(phi)), terms(psi)):
-            phi[k] = term[:, out]
-        psi = np.tensordot(last, phi, 1) * m_[:, out]
-        return psi.real**2 + psi.imag**2
+        result = np.empty((len(thickness), len(d), len(out)), np.float32)
+        for n, (ends, c) in enumerate(steps):
+            phi = np.empty((c.shape[1] if len(ends) else 0, len(d), len(out)),
+                           np.complex64)
+            onward = 0
+            for k, term in zip(range(c.shape[1]), terms(psi)):
+                if len(ends):
+                    phi[k] = term[:, out]
+                if n < len(steps) - 1:
+                    onward = onward + c[-1, k] * term
+            if len(ends):
+                wave = np.tensordot(c[:len(ends)], phi, 1) * m_[:, out]
+                result[ends] = wave.real**2 + wave.imag**2
+            psi = onward
+        return result
 
     starts = range(0, len(s_g), chunk)
     if workers == 1:
@@ -983,6 +1001,13 @@ def within_limits(basis, rc, variables):
         if np.count_nonzero(basis.mult_occ == s) > 1:
             values[k] *= min(1, basis.site_occupancy[s]
                              / max(values[k].sum(), 1e-30))
+    # sites that exchange atoms: there must be enough of them
+    for first, second, total, m_1, m_2 in rc.exchange:
+        for k in occupancy:
+            if rc.atom_refine_flag[k] in first:
+                n = total[first == rc.atom_refine_flag[k]][0]
+                least = (n - m_2 * basis.site_occupancy[second[0]]) / m_1
+                values[k] = min(max(values[k], least), n / m_1)
     # a tensor U_ij with U12^2 > U11 U22 has a negative vibration somewhere
     for i in np.flatnonzero(np.isin(rc.refined_variable_type, (26, 27, 28))):
         a, b = ((0, 1), (0, 2), (1, 2))[rc.refined_variable_type[i] - 26]
@@ -996,6 +1021,19 @@ def within_limits(basis, rc, variables):
         limit = 0.99 * np.sqrt(max(size[a] * size[b], 0))
         values[i] = min(max(values[i], -limit), limit)
     return values
+
+
+def same_b_iso(basis, rc, j):
+    """
+    The atoms that have the same B_iso or U_ij as atom j: those on its site
+    (rc.same_b), and on sites that are linked to it (rc.equal_b)
+    """
+    same = basis.mult_occ == basis.mult_occ[j] if rc.same_b \
+        else np.arange(basis.n_atoms) == j
+    for group in rc.equal_b:
+        if basis.mult_occ[j] in basis.mult_occ[list(group)]:
+            same = same | np.isin(basis.mult_occ, basis.mult_occ[list(group)])
+    return same
 
 
 def update_variables(xtal, basis, rc):
@@ -1036,16 +1074,14 @@ def update_variables(xtal, basis, rc):
                     total - rc.refined_variable[refined].sum(), 0)
             basis.occupancy[j] = value
         elif typ == 22:
-            same = basis.mult_occ == basis.mult_occ[j] if rc.same_b else j
+            same = same_b_iso(basis, rc, j)
             basis.u_aniso[same] = px.isotropic_u(xtal, value / (8 * np.pi**2))
         elif 23 <= typ <= 28:
             a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[typ - 23]
             # other components may have to follow, see px.allowed_u
             basis.u_aniso[j] += (value - basis.u_aniso[j, a, b]) \
                 * rc.atom_refine_vec[i]
-            if rc.same_b:  # atoms on the same site
-                basis.u_aniso[basis.mult_occ == basis.mult_occ[j]] = \
-                    basis.u_aniso[j]
+            basis.u_aniso[same_b_iso(basis, rc, j)] = basis.u_aniso[j]
         elif 30 <= typ <= 35:
             # the ones that have to be the same change too
             names, same = (("cell_a", "cell_b", "cell_c"), xtal.same_lengths) \
@@ -1063,6 +1099,10 @@ def update_variables(xtal, basis, rc):
             basis.kappa[j] = value
         elif typ == 51:
             basis.pv[j] = value
+
+    for first, second, total, m_1, m_2 in rc.exchange:
+        basis.occupancy[second] = np.clip(
+            (total - m_1 * basis.occupancy[first]) / m_2, 0, 1)
 
     j = rc.neutral_atom
     if j is not None:
@@ -1762,6 +1802,19 @@ def save_structure(xtal, basis, rc):
     name, folder = output_names(xtal, rc)
     os.makedirs(folder, exist_ok=True)
     px.write_cif(os.path.join(folder, f"{name}_refined.cif"), xtal, basis, rc)
+    # values and covariance, to compare with other refinements
+    if rc.covariance is None or not rc.stages:
+        return
+    stage, n = rc.stages[-1], rc.n_variables
+    with open(os.path.join(folder, f"{name}_result.json"), "w",
+              encoding="utf-8") as f:
+        json.dump(dict(
+            names=stage.labels, types=[int(t) for t in rc.refined_variable_type],
+            values=stage.values.tolist(),
+            covariance=rc.covariance[:n, :n].tolist(),
+            figure_of_merit=float(stage.misfit),
+            thickness=float(rc.refined_thickness),
+            beam=np.asarray(rc.incident_beam_direction).tolist()), f, indent=1)
 
 
 def finish_plot(ax, x_label, y_label, percent=False):
