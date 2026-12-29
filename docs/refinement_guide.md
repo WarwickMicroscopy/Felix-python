@@ -111,6 +111,11 @@ pattern before and after.
   electrons (O⁻) and the rest from neutrality. The last atom in `charge_sites` balances the charge
   of the others. An atom without valence electrons (Li⁺, Mg²⁺) can't be refined and needs a small
   number such as 0.001, since 0 means a neutral atom.
+* *Charge of heavy atoms* (Cs to Lr). Their orbitals (Koga et al., 2000) are not relativistic, so they only give the
+  change from the neutral atom, which is relativistic. The outer s shell of atoms like Pb and Bi is really somewhat smaller, and
+  a refined kappa includes this. The 4f and 5f electrons of the lanthanides and actinides are part of the core.
+* *Charge on a mixed site*, e.g. Na and Bi: only the total charge of the site matters. Leave one of the elements out of
+  `charge_sites`.
 * `common_scale = 1` is needed for composition and charge. It is only right for patterns that were
   processed together from one data set, as `dlacbed_process.py` does. The check `'model'` gives a
   warning if it is wrong.
@@ -229,6 +234,30 @@ These are not independent of the other variables. The cell, the convergence angl
 all change the scale of the pattern, so refine only one of F, H and I unless you have a reason, and
 look at the correlations. The result can't be better than the calibration of the data: if the
 patterns were made with a fixed axial ratio or angle, that is what will be found.
+
+## Continuous rotation data (cRED)
+
+Process the data with PETS2 as usual, and export the file for dynamical refinement (`.cif_pets`) and the
+reflection profiles. Then, in a new folder outside the Felix folder:
+
+1. **Orientation and thickness.** Use `refine_mode = 'S'` and a range of thicknesses, e.g. 20 to 300 nm in steps of
+   10 nm. Look at the error of the Bragg positions first. With the rolling window it should be a small part of the
+   angle of a frame. The value printed is for reflections left out of the fit, so if a smaller `orientation_window` makes
+   it larger the window is too narrow. If it is still large, look at `*_reflections.txt` for the frames where it goes wrong.
+2. **Beams.** The change with more beams is printed. More than 1% is too much: increase `min_strong_beams` and
+   `g_limit`. High-angle reflections need a large `g_limit`, at least 3 Å⁻¹.
+3. **Refine** *B* first (`'D'`), then the coordinates (`'BD'`), with `refine_stages`.
+4. **Scale and shape of the crystal.** Try `scale_points = 8` and `thickness_spread = 0.2`. Keep them if *wR* is clearly
+   better. They can change *B*, so compare the values with and without.
+5. **Angular spread of the beam.** `beam_spread = 0.02` averages over a Lorentzian range of beam directions, and refines
+   its width. It is slow, so add it when the rest is right. A good starting value is the angle of the rocking
+   curves, which is printed at the end of a refinement without it. Afterwards that angle is only what is still missing,
+   and should be small.
+6. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
+   for charge. They need a very good match before, since the effect is on a few reflections with small |g|.
+
+The uncertainties come from the scatter between groups of equivalent reflections. Systematic errors, for example
+of the intensities from PETS or diffuse scattering, are not included.
 
 ## An example of `felix.inp`
 

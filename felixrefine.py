@@ -36,6 +36,7 @@ from pylix_modules import simulate as sim  # simulation control and output
 from pylix_modules import strategy as st  # variables, stages and checks
 from pylix_modules import potential as pot  # structure factors and maps
 from pylix_modules import report  # the report, a .pdf
+from pylix_modules import cred  # continuous rotation data
 from pylix_modules import pylix_dicts as fu  # dictionaries
 from pylix_modules import pylix_class as pc  # classes
 
@@ -186,9 +187,17 @@ def read_inputs(path):
     rc.path = path
     # crystal variables and basis variables extracted from cif
     cif, xtal, basis = read_crystal(path)
-    px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
     settings = px.read_inp_file(os.path.join(path, 'felix.inp'))
     rc.update_from_dict(settings)
+    if rc.cred_file:  # the crystal turns, so these can be any directions
+        rc.incident_beam_direction, rc.x_direction = [0, 0, 1], [1, 0, 0]
+        rc.image_processing = rc.correlation_type = 0
+        used = set(rc.refine_mode).union(*rc.refine_stages)
+        if used & set('HTOX'):
+            raise ValueError("Refine modes H, T, O and X are for LACBED "
+                             "patterns, not cRED data")
+    else:
+        px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
     if settings.get('refine_method', 1) != 1:
         print("  refine_method 0 (parabolas) no longer exists, using least squares")
     rc.iter_count = 0  # initialise iteration count
@@ -202,7 +211,7 @@ def read_inputs(path):
     else:
         rc.thickness = np.array([rc.initial_thickness], dtype=float)
     rc.n_thickness = len(rc.thickness)
-    if (2 * rc.image_radius) % rc.image_binning != 0:
+    if not rc.cred_file and (2 * rc.image_radius) % rc.image_binning != 0:
         raise ValueError("image_binning must divide the image size, "
                          f"{2*rc.image_radius} pixels")
 
@@ -215,7 +224,8 @@ def read_inputs(path):
 
     # set up reference frames
     px.reference_frames(xtal, cell, rc)
-    print(f"Zone axis: {rc.incident_beam_direction.astype(int)}")
+    if not rc.cred_file:
+        print(f"Zone axis: {rc.incident_beam_direction.astype(int)}")
     displacement_parameters(cif, xtal, basis, rc)
     find_shared_sites(xtal, basis)
 
@@ -256,7 +266,8 @@ def read_inputs(path):
         if rc.refine_stages and not set(rc.refine_mode) & set('OX'):
             rc.refine_mode = rc.refine_stages[0]
         st.set_up_variables(xtal, basis, rc)
-        print(f"  Using {names[rc.correlation_type]}")
+        if not rc.cred_file:
+            print(f"  Using {names[rc.correlation_type]}")
     print(f"{rc.n_thickness} thicknesses: "
           f"{', '.join(f'{t/10:g}' for t in rc.thickness)} nm")
     return xtal, basis, cell, hkl, bloch, cbed, rc
@@ -316,7 +327,10 @@ if __name__ == '__main__':
         everything = (xtal, basis, cell, hkl, bloch, cbed, rc)
         print("-------------------------------")
 
-        if 'O' in rc.refine_mode:
+        if rc.cred_file:
+            cred.run(everything)
+
+        elif 'O' in rc.refine_mode:
             print("*** Beam pool optimisation ***")
             sim.optimise_pool(*everything)
 

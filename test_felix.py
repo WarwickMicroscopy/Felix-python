@@ -127,6 +127,38 @@ def test_scattering_factors():
             assert np.allclose(f, px.f_kirkland(z, g).ravel(), rtol=0.04), z
 
 
+def test_heavy_atom_orbitals():
+    """orbitals of Cs to Lr: number of electrons, neutral atoms and ions"""
+    q = np.array([0, 0.5, 2.0, 6.0])  # 1/Bohr
+    xtal, rc = pc.Crystal(), pc.RunControl()
+    rc.plot, rc.scatter_factor_method = 0, 4
+    for z in range(55, 104):
+        atom = px.orb(z)
+        occ, shells = atom['occupation'], atom['core_orbitals'] + atom['valence_orbitals']
+        assert sum(occ.values()) == z and atom['pc'] + atom['pv'] == z, z
+        # f_x(0) is the number of electrons if the orbitals are normalised
+        f_x = px.shell_factor(z, shells, occ, 4, q)
+        assert np.isclose(f_x[0], z, rtol=1e-5), z
+        g = q[1:] / xtal.bohr_radius
+        if z < 99:  # the whole atom, not relativistic, against the median of
+            # three tables: Po is 8% low in Kirkland's and Ir in Lobato's
+            table = np.median([f(z, g).ravel() for f in (
+                px.f_kirkland, px.f_lobato, px.f_peng)], axis=0)
+            f_e = 16 * np.pi**2 * xtal.mott * (z - f_x[1:]) / g**2
+            assert np.allclose(f_e, table, rtol=0.12), z
+        basis = pc.Basis(atomic_number=[z], kappa=np.ones(1),
+                         pv=np.array([float(atom["pv"])]), atom_label=["x"])
+        assert np.allclose(px.f_kappa(xtal, basis, rc, g, 0),
+                           px.f_kirkland(z, g).ravel()), z
+        # an ion at small g is a point charge, at large g the same as the atom
+        basis.pv -= 0.5
+        g = np.array([1e-3, 25.0])
+        change = px.f_kappa(xtal, basis, rc, g, 0) - px.f_kirkland(z, g).ravel()
+        point = 0.5 * 16 * np.pi**2 * xtal.mott / g**2
+        assert np.isclose(change[0], point[0], rtol=1e-3), z
+        assert abs(change[1]) < 0.01 * point[1], z
+
+
 def test_absorption():
     """f' for Sr, compared with the integral of Bird & King at 200 kV"""
     s = np.array([0, .125, .25, .5])

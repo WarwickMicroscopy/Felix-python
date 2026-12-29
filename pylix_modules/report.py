@@ -20,11 +20,13 @@ import numpy as np
 from matplotlib.backends.backend_pdf import PdfPages
 from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.figure import Figure
-from matplotlib.ticker import FormatStrFormatter, LogLocator, NullFormatter
+from matplotlib.ticker import (
+    FormatStrFormatter, LogLocator, MaxNLocator, NullFormatter)
 from pylix_modules import pylix as px
 from pylix_modules import simulate as sim
 from pylix_modules import strategy as st
 from pylix_modules import potential as pot
+from pylix_modules import cred
 
 INK, GREY, LINE = '#191919', '#666666', '#d9d9d9'
 BLUE, ORANGE, RED = '#257de0', '#f47230', '#dc3c3d'
@@ -159,7 +161,12 @@ def summary(page, here, seconds):
          f"{px_vector(rc.x_direction)}"),
         ("Remaining distortion", f"{np.linalg.norm(rc.best_distortion):.2f} pixels"
          if rc.best_distortion is not None else "none")], (0.45, 0.39))
+    result_tables(page, here)
 
+
+def result_tables(page, here):
+    """the refined variables, the structure, and warnings"""
+    xtal, basis, rc = here[0], here[1], here[6]
     page.heading("Refined variables")
     names, _ = st.variable_names(basis, rc)
     results = rc.check_results or []
@@ -174,7 +181,7 @@ def summary(page, here, seconds):
     page.table(("", Left("variable"), "value", "uncertainty", "specific",
                 "effect of model"), rows, (0.05, 0.25, 0.14, 0.14, 0.11, 0.15))
     page.text("Uncertainty: one standard deviation, from the scatter between "
-              "patterns. It does not include errors of the model; 'effect of "
+              f"{'reflections' if rc.cred_file else 'patterns'}. It does not include errors of the model; 'effect of "
               "model' is the largest change found by the checks 'model' and "
               "'beams'. Specific: the part of the effect of a variable that "
               "can't be imitated by the others.", 8, GREY)
@@ -616,6 +623,192 @@ def settings_page(page, rc):
     settings = px.read_inp_file(os.path.join(rc.path, 'felix.inp'))
     for name, value in settings.items():
         page.text(f"{name} = {value!r}", 8)
+
+
+# ---------------------------------------------------------------------------
+# cRED data
+# ---------------------------------------------------------------------------
+def cred_summary(page, here, data, seconds):
+    """first page for cRED data"""
+    xtal, bloch, rc = here[0], here[4], here[6]
+    page.new(f"{xtal.chemical_formula}: cRED refinement report")
+    page.text(f"{time.strftime('%d %B %Y, %H:%M')}.  Felix {px.get_git()[:8]}.  "
+              f"{seconds/60:.1f} minutes, {rc.iter_count} simulations.", 8, GREY)
+    page.text(os.path.join(rc.path, rc.cred_file), 8, GREY)
+    compare = cred.Comparison(data, rc)
+    fit, f = data.simulated, np.sqrt(np.maximum(compare.measured, 0))
+    r = np.abs(f - np.sqrt(np.maximum(fit, 0))).sum() / f.sum()
+    error = np.abs(cred.bragg_error(xtal, bloch, data)[0])
+    angle = np.degrees(data.angle)
+    page.table(("Match, thickness, orientation", ""), [
+        ("R factor of the amplitudes", f"{100*r:.2f} %"),
+        ("wR of the intensities", f"{100*np.sqrt(rc.misfit_final):.2f} %"),
+        ("Thickness" + ("" if rc.plate == 0 else " of the plate"),
+         f"{rc.refined_thickness/10:.2f} +/- {rc.thickness_sigma/10:.2f} nm"),
+        ("Spread of thickness, standard deviation",
+         f"{100*rc.thickness_spread:.1f} +/- {100*rc.spread_sigma:.1f} %"
+         if rc.thickness_spread else "none"),
+        ("Angular width of the beam, half width",
+         f"{rc.beam_spread:.4f} +/- {rc.beam_sigma:.4f} degrees"
+         if rc.beam_spread else "none"),
+        ("Reflections (crossings of the Ewald sphere)", len(data.hkl)),
+        ("Frames, angles", f"{len(angle)}, {angle[0]:.1f} to {angle[-1]:.1f} "
+         "degrees"),
+        ("Difference of Bragg positions, median and 90%",
+         f"{np.median(error):.4f}, {np.percentile(error, 90):.4f} degrees"),
+        ("Beams, mean", bloch.n_beams),
+        ("Space group", f"{xtal.space_group}, number "
+         f"{xtal.space_group_number}")], (0.45, 0.39))
+    result_tables(page, here)
+
+
+def cred_orientation_page(page, here, data):
+    """corrections of the orientation, and what is left"""
+    error, frames = cred.bragg_error(here[0], here[4], data)
+    page.new("Orientation")
+    page.text("The rotation of the crystal that the observed Bragg positions "
+              "need in addition to the constant speed and the orientation matrix "
+              "in the .cif_pets file.", 8, GREY)
+    number_ = np.arange(len(data.angle)) + 1
+    for k, name in enumerate(("about the rotation axis",
+                              "at right angles to it and to the beam")):
+        page.heading("Correction " + name)
+        ax = page.axes(0.15, below=0.045)
+        ax.plot(number_, np.degrees(data.turn[:, k]), color=BLUE, linewidth=1.5)
+        ax.set_xlabel("frame", size=8, color=GREY)
+        ax.set_ylabel("degrees", size=8, color=GREY)
+    page.heading("Remaining difference of each reflection")
+    ax = page.axes(0.2, below=0.045)
+    ax.plot(data.centre + 1, error, '.', color=BLUE, markersize=4)
+    limit = 1.3 * np.percentile(np.abs(error), 99)
+    ax.set_ylim(-limit, limit)
+    ax.set_xlabel("frame", size=8, color=GREY)
+    ax.set_ylabel("degrees", size=8, color=GREY)
+    page.text(f"Predicted - observed frame: median size {np.median(np.abs(frames)):.2f}"
+              f", 90% below {np.percentile(np.abs(frames), 90):.2f} frames. "
+              f"{np.sum(np.abs(error) > limit)} reflections are outside the "
+              "graph.", 8, GREY)
+
+
+def cred_match_page(page, here, data):
+    """observed and calculated amplitudes, and the worst reflections"""
+    xtal, rc = here[0], here[6]
+    compare = cred.Comparison(data, rc)
+    measured = np.maximum(compare.measured, 0)
+    f, f_c = np.sqrt(measured), np.sqrt(np.maximum(data.simulated, 0))
+    f, f_c = 100 * f / f.max(), 100 * f_c / f.max()
+    g = np.linalg.norm(data.hkl @ xtal.t_mat_cr2or.T, axis=1) / (2 * np.pi)
+    page.new("Match of the reflections")
+    page.heading("Amplitudes, relative to the largest")
+    ax = page.axes(0.3, width=0.44, below=0.05)
+    ax.plot([0, 105], [0, 105], color=LINE, linewidth=1)
+    ax.plot(f_c, f, '.', color=BLUE, markersize=4)
+    ax.set_xlabel("calculated", size=8, color=GREY)
+    ax.set_ylabel("observed", size=8, color=GREY)
+    edges = np.quantile(g, np.linspace(0, 1, 7))
+    rows = []
+    for a, b in zip(edges[:-1], edges[1:]):
+        k = (g >= a) & (g <= b)
+        rows.append((f"{a:.2f} - {b:.2f}", k.sum(), f"{100*np.abs(f-f_c)[k].sum()/f[k].sum():.1f} %",
+                     f"{f[k].sum()/f_c[k].sum():.3f}"))
+    page.table((Left("|g|, 1/\u00c5"), "reflections", "R", "observed/calculated"),
+               rows, (0.2, 0.15, 0.15, 0.2))
+    miss = (data.simulated - compare.measured) * np.sqrt(compare.weight)
+    page.heading("Largest differences")
+    worst = np.argsort(-np.abs(miss))[:14]
+    page.table((Left("h k l"), "frame", "observed", "calculated",
+                "difference / error"), [
+        (" ".join(map(str, data.hkl[i])), f"{data.centre[i]+1:.0f}",
+         f"{f[i]:.1f}", f"{f_c[i]:.1f}", f"{miss[i]:+.1f}") for i in worst],
+        (0.2, 0.12, 0.15, 0.15, 0.2))
+
+
+def cred_thickness_page(page, here, data):
+    """misfit against thickness, for ranges of |g| and for all reflections"""
+    rc = here[6]
+    page.new("Figure of merit and thickness")
+    g = np.linalg.norm(data.hkl @ here[0].t_mat_cr2or.T, axis=1) / (2 * np.pi)
+    edges = np.quantile(g, np.linspace(0, 1, 9))
+    for title, scan in (("Refined structure", rc.thickness_final),
+                        ("First comparison, before the refinement",
+                         rc.thickness_scan)):
+        if scan is None or scan[1].shape[1] != len(g):
+            continue
+        page.heading(title)
+        ax = page.axes(0.33, below=0.055)
+        t, foms = scan[0] / 10, 100 * scan[1]
+        for i in range(8):
+            k = (g >= edges[i]) & (g <= edges[i+1])
+            ax.plot(t, foms[:, k].mean(axis=1), color=blues(0.15 + i / 9),
+                    linewidth=1.2, label=f"{edges[i]:.2f}-{edges[i+1]:.2f}")
+        ax.plot(t, foms.mean(axis=1), 'o-', color=RED, markersize=4,
+                label="all")
+        ax.legend(title="|g|, 1/\u00c5", fontsize=7, title_fontsize=7,
+                  frameon=False)
+        ax.set_xlabel("thickness, nm", size=8, color=GREY)
+        ax.set_ylabel("figure of merit (wR\u00b2), %", size=8, color=GREY)
+
+
+def cred_curves_page(page, here, data, columns=4, rows=6):
+    """rocking curves of the strongest reflections"""
+    constant, mosaic, curves = data.width
+    page.new("Rocking curves")
+    page.text("Points: observed intensity in each frame, line: simulation. The "
+              "area of a simulated curve has the common scale. The widths come "
+              "from all curves together and were not used in the refinement: "
+              f"Lorentzians with half widths {1000*constant:.2f}e-3 1/\u00c5 and "
+              f"{mosaic:.4f} degrees"
+              + (" in addition to beam_spread" if here[6].beam_spread else "")
+              + ". Every "
+              "tenth of the reflections in order of intensity.", 8, GREY)
+    total = data.total(data.counts)
+    order = np.argsort(-total)
+    chosen = order[::max(min(10, len(order) // (columns * rows)), 1)]
+    for n, i in enumerate(chosen[:columns * rows]):
+        k = slice(data.first[i], data.first[i+1])
+        frame, counts, curve = data.frame[k] + 1, data.counts[k], curves[k]
+        near = np.abs(frame - 1 - data.centre[i]) < 25
+        ax = page.fig.add_axes([0.08 + 0.225 * (n % columns),
+                                0.75 - 0.135 * (n // columns), 0.18, 0.095])
+        top = counts.max()
+        ax.plot(frame[near], counts[near] / top, '.', color=INK, markersize=3)
+        by = np.argsort(frame[near])
+        ax.plot(frame[near][by], curve[near][by] / top, color=BLUE,
+                linewidth=1.2)
+        tidy(ax)
+        ax.xaxis.set_major_locator(MaxNLocator(4, integer=True))
+        ax.tick_params(labelsize=6)
+        ax.set_title(" ".join(map(str, data.hkl[i])), size=7, color=INK)
+    page.y = 0.05
+
+
+def write_cred_report(here, data, seconds):
+    """writes *_report.pdf for cRED data, see cred.run"""
+    xtal, rc = here[0], here[6]
+    name, folder = sim.output_names(xtal, rc)
+    path = os.path.join(folder, f"{name}_report.pdf")
+    try:
+        with PdfPages(path) as pdf:
+            page = Pages(pdf)
+            cred_summary(page, here, data, seconds)
+            stages_page(page, here)
+            cred_orientation_page(page, here, data)
+            cred_match_page(page, here, data)
+            cred_curves_page(page, here, data)
+            cred_thickness_page(page, here, data)
+            if rc.n_variables > 1:
+                correlation_page(page, here)
+            if xtal.structure_factors:
+                structure_factor_page(page, here)
+                page.close()
+                potential_pages(pdf, here)
+            settings_page(page, rc)
+            page.close()
+    except PermissionError:
+        print(f"***{path} is open in another program, no report written***")
+        return None
+    print(f"Report saved in {path}")
+    return path
 
 
 def write_report(here, seconds):

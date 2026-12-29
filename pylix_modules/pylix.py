@@ -15,6 +15,7 @@ import os
 import sys
 import shutil
 import subprocess
+import zipfile
 
 
 def read_inp_file(filename):
@@ -1308,8 +1309,10 @@ def structure_factors(xtal, basis, cell, rc, hkl, velocity=None):
             elastic += f_g[back] * wave
             if rc.absorption_method == 2 and velocity:
                 # only vibrations at right angles to the beam count
-                b = round(4 * np.pi**2 * (cell.u_aniso_m[k, 0, 0]
-                                          + cell.u_aniso_m[k, 1, 1]), 8)
+                u = cell.u_aniso_m[k]
+                b = round(4 * np.pi**2 * (
+                    np.trace(u) * 2 / 3 if rc.cred_file  # all directions
+                    else u[0, 0] + u[1, 1]), 8)
                 if b not in absorbing:
                     absorbing[b] = rc.absorption_scale * f_thomas(
                         g_mag, b, basis.atomic_number[i], velocity)
@@ -1481,8 +1484,44 @@ def f_peng(z, g_pool_mag):
     return f_g
 
 
+@functools.lru_cache(maxsize=None)
+def heavy_atom(Z):
+    """
+    Orbitals and numbers of electrons of the atoms Cs to Lr, Z = 55-103, from
+    the tables of Koga et al., Theor. Chem. Acc. 104, 411 (2000), file
+    k00heavy.zip (https://ajit.ext.unb.ca/download.htm).  Hartree-Fock, not
+    relativistic.  Returns two dictionaries, {orbital: [n, zeta, C]} and
+    {orbital: number of electrons}
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'k00heavy.zip')
+    with zipfile.ZipFile(path) as tables:
+        name = next((n for n in tables.namelist() if n.startswith(f"{Z:03d}")), None)
+        if name is None:
+            raise ValueError(f"No orbitals for atomic number {Z}")
+        lines = tables.read(name).decode('latin1').splitlines()
+    rows, columns = {}, []
+    for words in (line.split() for line in lines):
+        if len(words) > 1 and re.fullmatch('[SPDF]', words[0]) \
+                and re.fullmatch(r'\d[SPDF]', words[1]):
+            columns = [w.lower() for w in words[1:]]  # a new block, s, p, d or f
+            rows.update({orbital: [] for orbital in columns})
+        elif columns and len(words) == len(columns) + 2 \
+                and re.fullmatch(r'\d[SPDF]', words[0]):
+            for orbital, value in zip(columns, words[2:]):
+                rows[orbital].append([float(words[0][0]), float(words[1]),
+                                      float(value)])
+    orbitals = {orbital: np.array(row).T for orbital, row in rows.items()}
+    # the closed shells are full, the others are listed, e.g. 6S(2)5D(10)6P(3)
+    electrons = {orbital: fu.orbital_capacity[orbital[1]] for orbital in rows}
+    electrons.update({(n + l).lower(): int(count) for n, l, count in
+                      re.findall(r'(\d)([SPDF])\((\d+)\)', lines[0])})
+    return orbitals, electrons
+
+
 def electron_configuration(Z):
     """shells and numbers of electrons of a neutral atom"""
+    if Z > 54:
+        return dict(heavy_atom(Z)[1])
     occ = {}
     remaining = Z
 
@@ -1502,8 +1541,6 @@ def electron_configuration(Z):
         45: ('4d', '5s', 8, 1),   # Rh
         46: ('4d', '5s', 10, 0),  # Pd
         47: ('4d', '5s', 10, 1),  # Ag
-        78: ('5d', '6s', 9, 1),   # Pt
-        79: ('5d', '6s', 10, 1),  # Au
     }
 
     if Z in exceptions:
@@ -1521,7 +1558,7 @@ def core_valence(occ, Z):
     max_n = max(int(o[0]) for o in orbitals)
 
     # Main group
-    if Z <= 20 or 31 <= Z <= 36 or Z == 46 or 49 <= Z <= 54 or Z >= 81:
+    if Z <= 20 or 31 <= Z <= 36 or Z == 46 or 49 <= Z <= 54 or 81 <= Z <= 88:
         valence = [o for o in orbitals if int(o[0]) == max_n]
     else:
         # Transition / f-block
@@ -1559,16 +1596,19 @@ def slater(Z, orbital, method):
     C * N * r^(n-1) * exp(-zeta*r), with r in Bohr radii.
     method 4: Coppens et al., https://harker.chem.buffalo.edu/group/wavtable.html
     method 5: Bunge et al., Atomic Data and Nuclear Data Tables 53, 113 (1993)
+    Both use the tables of Koga et al. for atoms heavier than Xe (heavy_atom).
     returns C*N, zeta, n
     """
-    table = fu.coppens_coefficients if method == 4 else fu.bunge_coefficients
-    if Z not in table:
-        raise ValueError(f"No orbitals for atomic number {Z}")
-    data = table[Z][orbital]
-    zeta = np.asarray(data['Z_jl'], dtype=float)
-    n = np.asarray(data['n'], dtype=float)
+    if Z > 54:
+        n, zeta, c_jln = heavy_atom(Z)[0][orbital]
+    else:
+        table = fu.coppens_coefficients if method == 4 else fu.bunge_coefficients
+        data = table[Z][orbital]
+        zeta = np.asarray(data['Z_jl'], dtype=float)
+        n = np.asarray(data['n'], dtype=float)
+        c_jln = np.asarray(data['C_jln'], dtype=float)
     norm = (2*zeta)**(n + 0.5) / np.sqrt(np.exp(gammaln(2*n + 1)))
-    return np.asarray(data['C_jln'], dtype=float) * norm, zeta, n
+    return c_jln * norm, zeta, n
 
 
 def shell_density(Z, orbitals, occupation, method, r):
@@ -1638,6 +1678,10 @@ def f_kappa(xtal, basis, rc, g_pool_mag, i):
     factors of core and valence shells (analytical integrals of the
     Slater-type functions), converted with the Mott-Bethe formula.
 
+    The orbitals of atoms heavier than Xe are not relativistic.  For these the
+    neutral atom is that of Kirkland, which is relativistic, and the orbitals
+    only give the change made by pv and kappa.
+
     g_pool_mag : 1D array of g magnitudes (including 2 pi), 1/A
     i : index of the atom in the basis
     """
@@ -1646,7 +1690,6 @@ def f_kappa(xtal, basis, rc, g_pool_mag, i):
     occ, method = orbi['occupation'], rc.scatter_factor_method
     # the orbitals are in units of the Bohr radius
     q = g_pool_mag * xtal.bohr_radius
-    f_core = shell_factor(Z, orbi['core_orbitals'], occ, method, q)
     # expansion of the valence shell by kappa changes the scale of q
     f_valence = shell_factor(Z, orbi['valence_orbitals'], occ, method,
                              q / basis.kappa[i])
@@ -1657,8 +1700,15 @@ def f_kappa(xtal, basis, rc, g_pool_mag, i):
     f_k = f_kirkland(Z, g_pool_mag).ravel()
     far = g_pool_mag > 1e-6
     f_e = np.array(f_k)
-    f_e[far] = 16 * np.pi**2 * xtal.mott * \
-        (Z - f_core[far] - f_valence[far]) / g_pool_mag[far]**2
+    convert = 16 * np.pi**2 * xtal.mott / g_pool_mag[far]**2
+    if Z > 54:
+        neutral = shell_factor(Z, orbi['valence_orbitals'], occ, method, q)
+        f_e[far] += convert * (neutral[far] - f_valence[far])
+        f_core = Z - neutral  # only for the plot
+        f_core[far] -= f_k[far] / convert
+    else:
+        f_core = shell_factor(Z, orbi['core_orbitals'], occ, method, q)
+        f_e[far] = convert * (Z - f_core[far] - f_valence[far])
 
     if rc.plot > 2:
         s = g_pool_mag / (4 * np.pi)

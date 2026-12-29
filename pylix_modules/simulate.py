@@ -276,15 +276,12 @@ def pattern_symmetry(xtal, bloch, n_pix, wanted=None, symmetric=True):
     return pixels, find, np.array(outputs)[which[wanted]]
 
 
-def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
+def prepare_crystal(xtal, basis, cell, bloch, rc):
     """
-    Calculates cbed.lacbed_sim [n_thickness, n_pix, n_pix, n_out] for the
-    current values in xtal, basis and rc.  Everything is brought up to date
-    each time, it takes much less time than the Bloch wave calculation.
+    Everything that does not depend on the pattern, for the current values in
+    xtal, basis and rc: the wave vector, reference frames and atoms of the unit
+    cell.  Returns the sum of the scattering factors at g = 0.
     """
-    first = rc.iter_count == 0
-    start = time.time()
-
     # electron velocity, wavelength and wave vector
     volts = rc.accelerating_voltage_kv * 1000.0
     bloch.relativistic_correction = 1.0 + e * volts / (m_e * c**2)
@@ -307,6 +304,18 @@ def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
     u_0 = bloch.relativistic_correction * f_0 / (np.pi * xtal.cell_volume)
     bloch.big_k_mag = 2 * np.pi * np.sqrt(1 / wavelength**2 + u_0)
     bloch.big_k = np.array([0.0, 0.0, bloch.big_k_mag])
+    return f_0
+
+
+def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
+    """
+    Calculates cbed.lacbed_sim [n_thickness, n_pix, n_pix, n_out] for the
+    current values in xtal, basis and rc.  Everything is brought up to date
+    each time, it takes much less time than the Bloch wave calculation.
+    """
+    first = rc.iter_count == 0
+    start = time.time()
+    f_0 = prepare_crystal(xtal, basis, cell, bloch, rc)
 
     # beam pool, structure factors, deviation parameters
     px.hkl_make(xtal, hkl, bloch, rc)

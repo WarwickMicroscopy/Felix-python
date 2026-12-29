@@ -114,8 +114,8 @@ def unique_groups(xtal, hkl):
 def choose_groups(xtal, basis, rc):
     """
     The structure factors to refine: rc.ug_list, or the first rc.no_of_ugs in
-    order of |g| of those at right angles to the beam.  The ones with small
-    |g| depend most on the bonding.  Values start at those of the structure.
+    order of |g| of those at right angles to the beam (all of them for cRED
+    data).  The ones with small |g| depend most on the bonding.  Values start at those of the structure.
     """
     px.reference_frames(xtal, pc.Cell(), rc)
     if len(rc.ug_list):
@@ -124,7 +124,8 @@ def choose_groups(xtal, basis, rc):
         wanted, limit = int(rc.no_of_ugs or 10), 2 * np.pi * 0.5
         while True:
             groups = unique_groups(xtal, reflections(
-                xtal, limit, rc.incident_beam_direction))
+                xtal, limit, None if rc.cred_file
+                else rc.incident_beam_direction))
             if len(groups) >= wanted or limit > 2 * np.pi * 5:
                 break
             limit *= 1.3
