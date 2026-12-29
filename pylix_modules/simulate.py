@@ -725,6 +725,8 @@ def fit_blur(cbed, rc):
             options={"xatol": 0.02}).x), SMALLEST_BLUR)
         last = i
     print(f"  Best blur {rc.blur_radius:.2f} pixels")
+    if rc.refined_variable is not None:  # start from there
+        rc.refined_variable[rc.refined_variable_type == 44] = rc.blur_radius
 
 
 LARGEST_BLUR = 8.0  # pixels
