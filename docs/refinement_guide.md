@@ -111,6 +111,11 @@ pattern before and after.
   electrons (O⁻) and the rest from neutrality. The last atom in `charge_sites` balances the charge
   of the others. An atom without valence electrons (Li⁺, Mg²⁺) can't be refined and needs a small
   number such as 0.001, since 0 means a neutral atom.
+* *Charge of heavy atoms* (Cs to Lr). Their orbitals (Koga et al., 2000) are not relativistic, so they only give the
+  change from the neutral atom, which is relativistic. The outer s shell of atoms like Pb and Bi is really somewhat smaller, and
+  a refined kappa includes this. The 4f and 5f electrons of the lanthanides and actinides are part of the core.
+* *Charge on a mixed site*, e.g. Na and Bi: only the total charge of the site matters. Leave one of the elements out of
+  `charge_sites`.
 * `common_scale = 1` is needed for composition and charge. It is only right for patterns that were
   processed together from one data set, as `dlacbed_process.py` does. The check `'model'` gives a
   warning if it is wrong.

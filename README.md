@@ -230,7 +230,8 @@ Calculations that do not depend on the experiment.
 | `electron_configuration` | Shells and numbers of electrons of a neutral atom |
 | `core_valence` | Divides the electrons of an atom into core and valence shells |
 | `orb` | The core and valence orbitals of an element, for the kappa formalism |
-| `slater` | Coefficients of an orbital as a sum of Slater-type functions, from Coppens et al. or Bunge et al. |
+| `slater` | Coefficients of an orbital as a sum of Slater-type functions, from Coppens et al. or Bunge et al., and Koga et al. for atoms heavier than Xe |
+| `heavy_atom` | Orbitals and numbers of electrons of the atoms Cs to Lr, from the tables of Koga et al. |
 | `shell_density` | Radial electron density of a set of orbitals; r in Bohr radii |
 | `shell_factor` | X-ray scattering factor of a set of orbitals; q in 1/Bohr radius |
 | `electron_density` | Sets up the core and valence populations pc and pv, and the radial electron densities of both for plotting (electrons per A^3, r in A) |
