@@ -102,6 +102,11 @@ pattern before and after.
   light one, or a small amount of anything, may be impossible to find.
 * *Occupancy and charge.* If the bonding is ignored, its effect may be explained by a false
   composition. So refine charge before occupancy when both are possible.
+* *An occupancy that goes to zero* may only mean that the model scatters too much. In covalent crystals bonding changes the
+  low-order structure factors by 1-5 %, as much as several % of another element. Refine a standard of known composition from the
+  same session in the same way: first with one element on the site and its occupancy free (`occupancy_sites = [0]`), then with
+  mode A. The ratio of each |V| times the cell volume to that of the standard, against |g|, gives the composition and the
+  change of B, and most of the effect of bonding cancels.
 * *Charge* needs starting values: use the ionic model with some covalency, e.g. O with 7 valence
   electrons (O⁻) and the rest from neutrality. The last atom in `charge_sites` balances the charge
   of the others. An atom without valence electrons (Li⁺, Mg²⁺) can't be refined and needs a small
