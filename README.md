@@ -130,7 +130,7 @@ It needs `felix.cif` and `felix.inp`, not `felix.hkl` or images. Settings in `fe
 | `accelerating_voltage_kv` | e.g. 20.0 |
 | `incident_beam_direction`, `x_direction`, `normal` | The zone axis at the centre, the direction that points up, and the surface normal (pointing into the crystal, like the beam) |
 | `ecp_angle` | Half the width of the pattern, degrees, default 10 |
-| `ecp_depth` | Mean depth of the electrons that carry the contrast, Å, along the beam. A list gives a pattern for each depth in the same calculation, e.g. `[100.0, 300.0, 1000.0]`. Default 300 |
+| `ecp_depth` | Mean depth of the electrons that carry the contrast, Å, along the beam. A list gives a pattern for each depth in the same calculation, e.g. `[100.0, 300.0, 1000.0]`. 0 (default) = calculate it |
 | `ecp_blur` | Standard deviation of the beam directions, degrees, default 0 |
 | `image_radius` | Half the size of the pattern in pixels |
 | `g_limit` | Largest \|g\| of the beams, 1/Å (0 = 2.0) |
@@ -142,8 +142,12 @@ exp(−*z*/`ecp_depth`). Electrons that have been lost from the wave by thermal 
 the yield relative to a crystal without channelling, which is 1. The files are `*_ecp_{zone}_{kV}_{depth}.tif` (32 bit) and
 `.png`, which also shows the edges of the strongest bands with their indices.
 
-* The mean depth is a choice, it is not calculated from the energy loss. It changes the contrast and sharpness of the
-  pattern but not the positions of the bands.
+* The mean depth changes the contrast and sharpness of the pattern but not the positions of the bands. With `ecp_depth = 0`
+  an electron contributes until its first inelastic collision, with the mean free path of the TPP-2M formula
+  ([Tanuma et al. 2011](https://doi.org/10.1002/sia.3522)), and a small Monte Carlo simulation gives the probability that it
+  escapes after a large-angle collision at each depth. The result is mostly the inelastic mean free path, e.g. 25 nm for Si
+  at 20 kV. This is an estimate: electrons may still channel after a collision that changes their direction very little, so
+  the real depth can be larger. A comparison with other depths shows what it affects.
 * The pattern is a map of the direction of the beam, seen along the beam: tilting the beam towards `x_direction` moves up. An
   image from a microscope may be rotated, or a mirror image of this.
 * The crystal is thicker than the depth of the electrons. A thin film on a substrate is not included.
@@ -669,6 +673,11 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 
 | Function | What it does |
 |---|---|
+| `valence_electrons` | Number of valence electrons of an element, for the inelastic mean free path |
+| `inelastic_mean_free_path` | TPP-2M formula |
+| `turn` | Directions of electrons after scattering |
+| `escaped_energy` | Monte Carlo simulation: the energy of electrons that leave the crystal, from any depth and direction |
+| `mean_depth` | Mean depth of the collisions that give the contrast, for `ecp_depth = 0` |
 | `directions` | Wave vector of each pixel |
 | `deviations` | Deviation parameters of all beams |
 | `choose_pool` | The reflections that matter somewhere in the pattern |

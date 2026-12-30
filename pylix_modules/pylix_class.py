@@ -178,7 +178,8 @@ class RunControl:
     # electron channelling patterns, see ecp.py
     ecp = 0  # 1 = calculate a channelling pattern
     ecp_angle = 10.0  # half of its width, degrees
-    ecp_depth = (300.0,)  # mean depths of the backscattered electrons, Angstroms
+    ecp_depth = (0.0,)  # mean depths of the backscattered electrons, Angstroms,
+    #                     0 = calculate it
     ecp_blur = 0.0  # standard deviation of the beam directions, degrees
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)

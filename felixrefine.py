@@ -201,8 +201,8 @@ def read_inputs(path):
         rc.refine_mode, rc.refine_stages = 'S', []
         rc.image_processing = rc.correlation_type = 0
         depths = np.ravel(rc.ecp_depth)
-        if len(depths) == 0 or min(depths) <= 0 or not 0 < rc.ecp_angle < 45:
-            raise ValueError("ecp_depth has to be positive, and ecp_angle "
+        if len(depths) == 0 or min(depths) < 0 or not 0 < rc.ecp_angle < 45:
+            raise ValueError("ecp_depth has to be positive or 0, and ecp_angle "
                              "between 0 and 45 degrees")
     else:
         px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))

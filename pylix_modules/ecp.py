@@ -17,8 +17,8 @@ channelling, is
 
 P is the matrix of the atoms and w(z) = exp(-z/depth)/depth the probability that
 an electron scattered back at the depth z reaches the detector with its
-contrast.  The mean depth is a setting, it is not calculated from the energy
-loss.  Depths are measured along the beam.
+contrast.  The mean depth is calculated (mean_depth) or a setting.  Depths are
+measured along the beam.
 """
 import os
 import time
@@ -36,6 +36,134 @@ WEAK = 0.005  # and between these two limits a perturbation.  Fewer beams than
 #   this lose fine lines: see test_ecp.py for the accuracy
 LARGE = 0.2  # as STRONG, for the waves that weak beams form together
 BLOCK = 0.6  # degrees, the distance between the parts that have the same beams
+
+
+def valence_electrons(z):
+    """
+    Number of valence electrons of an element, as counted for inelastic mean
+    free paths: all outside the noble gas core and full p, d and f shells below
+    them, but with the d electrons of groups 11 and 12, and 9 for lanthanides
+    """
+    if 57 <= z <= 71:
+        return 9
+    n = z - max((core for core in (0, 2, 10, 18, 36, 54, 86) if core < z))
+    if z > 71 and z <= 86:
+        n -= 14
+    return n - 10 if n > 12 else n
+
+
+def inelastic_mean_free_path(energy, atoms, volume):
+    """
+    TPP-2M formula, in Angstroms, for an energy in keV and atoms = [(Z, number
+    in the cell)] (Tanuma, Powell & Penn, Surf. Interface Anal. 21, 165 (1994);
+    43, 689 (2011) for the relativistic form).  A band gap would change it very
+    little and is left out
+    """
+    mass = 0
+    for z, number in atoms:  # from the line of stability, good enough here
+        a = 2.0 * z
+        for _ in range(20):
+            a = z * (1.98 + 0.0155 * a**(2/3))
+        mass += number * (1.0 if z == 1 else a)
+    rho = 1.66054 * mass / volume  # g/cm^3
+    n = sum(number * valence_electrons(z) for z, number in atoms) / volume
+    plasmon = 37.13 * np.sqrt(n)  # eV
+    u = plasmon**2 / 829.4
+    beta = -0.10 + 0.944 / plasmon + 0.069 * rho**0.1
+    ev = 1000 * energy
+    alpha = (1 + ev / 1021999) / (1 + ev / 510999)**2
+    return alpha * ev / (plasmon**2 * (
+        beta * np.log(0.191 / np.sqrt(rho) * alpha * ev)
+        - (1.97 - 0.91*u) / ev + (53.4 - 20.8*u) / ev**2))
+
+
+def turn(w, cosine, rng):
+    """unit vectors [n, 3] after scattering by angles with these cosines"""
+    phi = 2 * np.pi * rng.random(len(w))
+    sine = np.sqrt(np.clip(1 - cosine**2, 0, 1))
+    p, q = sine * np.cos(phi), sine * np.sin(phi)
+    x, y, z = w.T
+    # two vectors at right angles to w (Duff et al., J. Comput. Graph. Tech. 6, 2017)
+    sign = np.where(z < 0, -1.0, 1.0)
+    a = -1 / (sign + z)
+    b = x * y * a
+    return np.column_stack((
+        cosine * x + p * (1 + sign * x**2 * a) + q * b,
+        cosine * y + p * sign * b + q * (sign + y**2 * a),
+        cosine * z - p * sign * x - q * y))
+
+
+def escaped_energy(depth, direction, energy, atoms, volume, rng):
+    """
+    Monte Carlo simulation of electrons that start at some depths [n], below
+    the surface z = 0, in the given directions [n, 3].  Returns the energy with
+    which each leaves the surface, 0 if it does not (or below 20 % of its energy).  Single scattering with
+    screened Rutherford cross sections, and Bethe energy loss (D. C. Joy, Monte
+    Carlo Modeling for Electron Microscopy and Microanalysis, 1995)
+    """
+    z_atom = np.array([a[0] for a in atoms], float)
+    number = np.array([a[1] for a in atoms]) / volume  # per Angstrom^3
+    mean = 1e-3 * (9.76 * z_atom + 58.5 / z_atom**0.19)
+    result = np.zeros(len(depth))
+    index = np.arange(len(depth))
+    e = np.full(len(depth), float(energy))
+    z, w = depth.astype(float), direction.copy()
+    while len(index):
+        screen = 3.4e-3 * z_atom**0.67 / e[:, None]
+        rate = number * 5.21e-5 * (z_atom / e[:, None])**2 * 4 * np.pi \
+            / (screen * (1 + screen)) * ((e + 511) / (e + 1024))[:, None]**2
+        total = np.cumsum(rate, axis=1)
+        loss = (1.3035e-3 * number * z_atom / e[:, None] * np.log(
+            1.166 * (e[:, None] + 0.85 * mean) / mean)).sum(axis=1)
+        step = rng.exponential(size=len(index)) / total[:, -1]
+        after = z + w[:, 2] * step
+        out = after < 0
+        left = e[out] + loss[out] * z[out] / w[out, 2]
+        result[index[out]] = np.where(left > 0.2 * energy, left, 0)
+        e = e - loss * step
+        # the loss per length only increases, so the others can't return
+        go = ~out & (e > 0.2 * energy) & (after * loss < e - 0.2 * energy)
+        kind = np.argmax(total[go] > (rng.random(len(index)) * total[:, -1])[go, None],
+                         axis=1)
+        index, z, w, e = index[go], after[go], w[go], e[go]
+        a = 3.4e-3 * z_atom[kind]**0.67 / e
+        r = rng.random(len(index))
+        w = turn(w, 1 - 2 * a * r / (1 + a - r), rng)
+    return result
+
+
+def mean_depth(here, electrons=2000):
+    """
+    Mean depth, along the beam in Angstroms, of the collisions that give the
+    contrast.  An electron can take part until its first inelastic collision, so
+    the weight of the depth z is exp(-z/inelastic mean free path), times the
+    additional energy that leaves the crystal if there is a large-angle
+    collision (> 60 degrees) at z.
+    """
+    xtal, basis, cell, _, bloch, _, rc = here
+    atoms = {}
+    for i in cell.basis_atom_index:
+        z = int(basis.atomic_number[i])
+        atoms[z] = atoms.get(z, 0) + basis.occupancy[i]
+    atoms = [(z, n) for z, n in atoms.items() if n > 0]
+    energy = rc.accelerating_voltage_kv
+    free = inelastic_mean_free_path(energy, atoms, xtal.cell_volume)
+    rng = np.random.default_rng(1)  # the same result every time
+    z = np.linspace(0, 8, 17) * free
+    # z is along the beam; the direction of the beam relative to the surface
+    cosine = min(xtal.norm_dir_m[2] / np.linalg.norm(xtal.norm_dir_m), 1.0)
+    start = np.repeat(z, electrons) * cosine
+    beam = np.tile([np.sqrt(1 - cosine**2), 0, cosine], (len(start), 1))
+    # Rutherford scattering by more than 60 degrees
+    large = turn(beam, 1 - 2 / rng.uniform(1, 4, len(start)), rng)
+    signal = [escaped_energy(start, w, energy, atoms, xtal.cell_volume,
+                             rng).reshape(-1, electrons).mean(axis=1)
+              for w in (large, beam)]
+    weight = np.maximum(signal[0] - signal[1], 0) * np.exp(-z / free)
+    depth = np.trapezoid(weight * z, z) / np.trapezoid(weight, z)
+    print(f"  Inelastic mean free path {free/10:.1f} nm, mean depth of the "
+          f"contrast {depth/10:.1f} nm")
+    return depth
 
 
 def directions(bloch, rc):
@@ -287,6 +415,9 @@ def simulate(here):
     k, table = prepare(here)
     n_pix = 2 * rc.image_radius
     depths = np.ravel(rc.ecp_depth).astype(float)
+    if np.any(depths == 0):  # to be calculated
+        depths[depths == 0] = np.round(mean_depth(here))
+        rc.ecp_depth = depths
     pixels, back = different_pixels(xtal, n_pix)
     size = max(int(n_pix * BLOCK / (2 * rc.ecp_angle)), 1)
     parts = overlapping_blocks(pixels, n_pix, size)
