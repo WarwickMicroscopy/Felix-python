@@ -253,6 +253,7 @@ Calculations that do not depend on the experiment.
 | `row_reduce` | Reduced row echelon form without empty rows, and the pivot columns |
 | `site_symmetry` | Rotation matrices of the operations that leave a position unchanged |
 | `allowed_moves` | The directions in which an atom can move without changing its site symmetry, as unit vectors in fractional coordinates |
+| `right_angles` | Independent unit vectors for the same moves, at right angles in fractional coordinates |
 | `allowed_u` | Independent anisotropic displacement parameters for the site symmetry |
 
 **Geometry and structure factors**
@@ -455,8 +456,8 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `enough_beams` | Compares the starting simulation with one that has 1.5 times as many beams, and gives a warning if they are different, or uses more (`auto_beams`) |
 | `find_exchange` | For cation order: two sites with the same elements, which exchange atoms while the composition stays the same (`exchange_sites`) |
 | `set_up_variables` | Makes the list of variables for a refine mode: values, types, step sizes, and how each atom may move |
-| `along_beam` | True if the direction v (fractional coordinates) is that of the beam |
-| `vibrates_in_plane` | False if this component of U\_ij only changes the vibration along the beam |
+| `moves_across_beam`, `u_across_beam` | Leave out the coordinates and U\_ij along the beam, also when that is a combination such as *x* + *y* (beam along [110]) |
+| `seen_across_beam` | The linear algebra for these two |
 | `warn` | Prints a warning and keeps it for the report |
 
 **Symmetry and indices**

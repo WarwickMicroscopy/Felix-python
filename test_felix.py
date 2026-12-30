@@ -552,6 +552,45 @@ def test_fix_along_beam(make):
     assert np.sum(types(fix_along_beam=1) == 20) == 3
 
 
+def test_fix_along_beam_combination(make, monkeypatch):
+    """with the beam along [110] neither x nor y is along it, but x + y is"""
+    text = CIF[:CIF.index("1 '-x, y, z'")] + "1 'x,y,z'\n2 '-x,-y,z'" \
+        + CIF[CIF.index("\nloop_\n_atom_site_label"):]
+    text = text.replace("'P 4 m m'", "'P 1 1 2'").replace("number 99", "number 3")
+    text = text[:text.index("Sr1 Sr2+")] + "Ti1 Ti4+ 1 a 0 0 0 1 0.4\n" \
+        "Pb1 Pb2+ 2 e 0.2 0.3 0.4 1 0.8\n"
+    monkeypatch.setitem(globals(), "CIF", text)
+    zone = dict(incident_beam_direction=[1, 1, 0], x_direction=[1, -1, 0],
+                normal=[1, 1, 0], atomic_sites=[1])
+    *_, rc = make(refine_mode='B', **zone)
+    assert rc.n_variables == 3
+    xtal, basis, *_, rc = make(refine_mode='B', fix_along_beam=1, **zone)
+    direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
+    assert rc.n_variables == 2
+    assert np.allclose((direct @ np.transpose(rc.atom_refine_vec))[2], 0)
+    before = basis.atom_position[1].copy()
+    rc.refined_variable = rc.refined_variable + [0.01, 0.02]
+    sim.update_variables(xtal, basis, rc)
+    moved = direct @ (basis.atom_position[1] - before)
+    assert abs(moved[2]) < 1e-9 and np.linalg.norm(moved[:2]) > 0.05
+
+    xtal, basis, *_, rc = make(refine_mode='E', fix_along_beam=1, **zone)
+    assert list(rc.refined_variable_type) == [23, 25, 27]  # U11, U33 and U13
+    # all of the atoms: the polar axis z is across the beam and has to be fixed
+    both = dict(zone, atomic_sites=[0, 1])
+    *_, rc = make(refine_mode='B', fix_along_beam=1, **both)
+    assert rc.n_variables == 2
+
+    # a space group without a polar axis, and an atom that can't move
+    text = text.replace("2 '-x,-y,z'", "2 '-x,-y,z'\n3 '-x,-y,-z'\n4 'x,y,-z'").replace(
+        "'P 1 1 2'", "'P 1 1 2/m'").replace("number 3", "number 10").replace(
+        "Pb1 Pb2+ 2 e", "Pb1 Pb2+ 4 o")
+    monkeypatch.setitem(globals(), "CIF", text)
+    for mode, n in (('B', 2), ('E', 5)):  # Ti has U11 and U33, Pb also U13
+        *_, rc = make(refine_mode=mode, fix_along_beam=1, **both)
+        assert rc.n_variables == n
+
+
 def test_limits_of_uij(make):
     """U_ij can't become a tensor with negative vibrations"""
     here = make(refine_mode='E', atomic_sites=[4])
