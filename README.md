@@ -673,8 +673,9 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `deviations` | Deviation parameters of all beams |
 | `choose_pool` | The reflections that matter somewhere in the pattern |
 | `Differences` | Tables of the potential and of the atoms for all **g** − **h**, and matrices from them |
-| `channelling` | Yield for one direction and all depths, from the eigenvectors |
-| `one_block` | Chooses the strong and weak beams for directions that are close together, and calculates their yield |
+| `Block` | The beams and matrices for directions that are close together. Weak beams are replaced by the modes that they form together. `Block.channelling` gives the yield for one direction and all depths |
+| `one_block` | Yield for all directions in a block |
+| `overlapping_blocks` | Divides the pattern into blocks that overlap and are blended |
 | `different_pixels` | Pixels that are not equivalent by symmetry |
 | `prepare` | Wave vectors, beams and tables |
 | `simulate` | The patterns |

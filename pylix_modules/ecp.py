@@ -31,11 +31,11 @@ from pylix_modules import pylix as px
 from pylix_modules import simulate as sim
 
 G_LIMIT = 2.0  # 1/Angstrom, the largest |g| if g_limit = 0
-STRONG = 0.15  # beams with a larger (potential / deviation) are strong
+STRONG = 0.3  # beams with a larger (potential / deviation) are strong
 WEAK = 0.005  # and between these two limits a perturbation.  Fewer beams than
 #   this lose fine lines: see test_ecp.py for the accuracy
-LARGE = 0.4  # a weak beam with a larger amplitude than this becomes strong
-BLOCK = 0.6  # degrees, the size of the parts that have the same beams
+LARGE = 0.2  # as STRONG, for the waves that weak beams form together
+BLOCK = 0.6  # degrees, the distance between the parts that have the same beams
 
 
 def directions(bloch, rc):
@@ -131,85 +131,102 @@ class Differences:
         return table[d[..., 0], d[..., 1], d[..., 2]]
 
 
-def channelling(matrix, atoms, norm, m_0, depths):
+class Block:
     """
-    Yield for one direction of the beam [n_depths].  With the eigenvectors of
-    the structure matrix the integral over the depth is exact.
+    Everything that directions that are close together have in common.
 
-    matrix : the structure matrix, beam 0 is the incident beam
-    atoms : the matrix P
-    norm : the intensity of a wave psi, with its weak beams, is psi* norm psi
-    m_0 : correction for an inclined surface, for the incident beam
+    Strong beams are included fully.  The others are replaced by the waves
+    (modes) that they form together, the eigenvectors of their part of the
+    structure matrix.  A mode with an eigenvalue near zero is close to a Bragg
+    condition, even if none of its beams is, and is included fully as well.  The
+    rest are a perturbation with two parts.  They follow the strong waves, psi_w
+    = t psi_s, and since they are zero at the surface there is also a part -t
+    psi_s(0) that goes on by itself.
     """
-    n = len(matrix)
-    start = np.zeros((n, 1), np.complex64)
-    start[0] = 1 / m_0
-    solved = np.linalg.solve(norm, np.hstack((matrix, start)))
-    gamma, c = np.linalg.eig(solved[:, :n])
-    a = np.linalg.solve(c, solved[:, n])
-    q = (c.conj().T @ ((atoms - norm) @ c)) * np.outer(a.conj(), a)
-    change = 1j * (gamma - gamma.conj()[:, None])
-    return np.array([1 + (q / (1 - depth * change)).sum().real
-                     for depth in depths])
+
+    def __init__(self, xtal, bloch, table, k, depths):
+        s = deviations(bloch, k)
+        s[:, 0] = 0
+        smallest = np.where((s.min(axis=0) < 0) & (s.max(axis=0) > 0), 0,
+                            np.abs(s).min(axis=0))
+        strong = bloch.strength > STRONG * smallest
+        strong[0] = True
+        weak = ~strong & (bloch.strength > WEAK * smallest)
+        n = np.count_nonzero(strong)
+        beams = np.concatenate((np.flatnonzero(strong), np.flatnonzero(weak)))
+        # m is the correction for an inclined surface, as in simulate.propagate
+        middle = k.mean(axis=0)
+        m = 1 / np.sqrt(1 + bloch.g_pool[beams] @ xtal.norm_dir_m
+                        / (middle @ xtal.norm_dir_m))
+        self.s = (s[:, beams] * m**2).astype(np.float32)  # [len(k), n_beams]
+        self.middle = self.s.mean(axis=0)
+        h = bloch.hkl_indices[beams]
+        v = (m[:, None] * table(table.potential, h, h) * m).astype(np.complex64)
+        atoms = (m[:, None] * table(table.atoms, h, h) * m).astype(np.complex64)
+        atoms[np.arange(len(h)), np.arange(len(h))] -= 1
+        absorbed = (v - v.conj().T) / 2j
+        v = (v + v.conj().T) / 2
+
+        value, mode = np.linalg.eigh(v[n:, n:] + np.diag(self.middle[n:]))
+        couple = mode.conj().T @ v[n:, :n]
+        near = np.linalg.norm(couple, axis=1) > LARGE * np.abs(value)
+        far, value_far = mode[:, ~near], value[~near]
+        self.t = -couple[~near] / value_far[:, None]
+        self.n = n + np.count_nonzero(near)
+        both = np.zeros((len(h), self.n), np.complex64)
+        both[:n, :n] = np.eye(n)
+        both[n:, :n] = far @ self.t
+        both[n:, n:] = mode[:, near]
+        self.t = np.hstack((self.t, np.zeros((len(self.t), self.n - n), self.t.dtype)))
+        self.both, self.back = both, both.conj().T
+        self.norm = self.back @ both
+        self.potential = self.back[:, :n] @ v[:n] @ both \
+            + self.back[:, n:] @ (v[n:] @ both) + self.back @ (absorbed @ both) * 1j \
+            + self.back @ (self.middle[:, None] * both)
+        side = atoms @ both
+        self.atoms = self.back @ side
+        # the part that goes on by itself
+        self.depths = depths
+        self.side = side[n:].conj().T @ far
+        self.value = value_far + 1j * np.einsum(
+            'ij,ij->j', far.conj(), absorbed[n:, n:] @ far).real
+        q = far.conj().T @ (atoms[n:, n:] @ far)
+        change = 1j * (self.value - self.value.conj()[:, None])
+        self.free = [(q / (1 - depth * change)).astype(np.complex64)
+                     for depth in depths]
+
+    def channelling(self, j):
+        """
+        Yield for direction number j of the block [n_depths].  With the
+        eigenvectors of the structure matrix the integral over the depth is exact.
+        """
+        matrix = self.potential + (self.back * (self.s[j] - self.middle)) @ self.both
+        start = np.zeros((self.n, 1), np.complex64)
+        start[0] = 1
+        solved = np.linalg.solve(self.norm, np.hstack((matrix, start)))
+        gamma, c = np.linalg.eig(solved[:, :-1])
+        start = solved[:, -1]
+        a = np.linalg.solve(c, start)
+        back = (c * a).conj().T
+        q = back @ self.atoms @ (c * a)
+        change = 1j * (gamma - gamma.conj()[:, None])
+        free = -self.t @ start
+        q_f = (back @ self.side) * free
+        change_f = 1j * (self.value - gamma.conj()[:, None])
+        return np.array([
+            1 + (q / (1 - depth * change)).sum().real
+            + 2 * (q_f / (1 - depth * change_f)).sum().real
+            + (free.conj() @ self.free[i] @ free).real
+            for i, depth in enumerate(self.depths)])
 
 
 def one_block(xtal, bloch, table, k, depths):
     """
-    Yield [n_depths, len(k)] for some wave vectors that are close together.
-    Also returns the number of strong beams.
-
-    The weak beams follow the strong ones, psi_w = t psi_s.  They also scatter
-    into each other: one by one that is a small effect, but together they make
-    the wave at the centre of the atoms.  So t comes from the matrix of all of
-    them, for the middle of the block.  Together they can be close to a Bragg
-    condition although none of them is alone.  Then t is large, and the beams
-    that cause it are included as strong ones.
+    Yield [n_depths, len(k)] for some wave vectors that are close together, and
+    the number of waves that are included fully
     """
-    s = deviations(bloch, k)
-    s[:, 0] = 0
-    smallest = np.where((s.min(axis=0) < 0) & (s.max(axis=0) > 0), 0,
-                        np.abs(s).min(axis=0))
-    strong = bloch.strength > STRONG * smallest
-    strong[0] = True
-    weak = ~strong & (bloch.strength > WEAK * smallest)
-    n = np.count_nonzero(strong)
-    beams = np.concatenate((np.flatnonzero(strong), np.flatnonzero(weak)))
-    h, s = bloch.hkl_indices[beams], s[:, beams]
-    v, atoms = table(table.potential, h, h), table(table.atoms, h, h)
-    absorbed = ((v - v.conj().T) / 2j).astype(np.complex64)
-    v = ((v + v.conj().T) / 2).astype(np.complex64)
-    atoms = atoms.astype(np.complex64)
-
-    while True:
-        middle = s[:, n:].mean(axis=0)
-        t = -np.linalg.solve(v[n:, n:] + np.diag(middle), v[n:, :n])
-        large = np.linalg.norm(t, axis=1) > LARGE
-        if not large.any():
-            break
-        order = np.concatenate((np.arange(n), n + np.flatnonzero(large),
-                                n + np.flatnonzero(~large)))
-        n += np.count_nonzero(large)
-        beams, s = beams[order], s[:, order]
-        v, atoms, absorbed = (x[np.ix_(order, order)] for x in (v, atoms, absorbed))
-    s, t, middle = (x.astype(y) for x, y in (
-        (s, np.float32), (t, np.complex64), (middle, np.float32)))
-    both = np.concatenate((np.eye(n, dtype=np.complex64), t))
-    back = both.conj().T
-    # The absorption and the atoms act on all of them.  (With the strong beams
-    # alone the absorption can become negative.)
-    potential = v[:n, :n] + v[:n, n:] @ t + 1j * (back @ (absorbed @ both))
-    atoms, norm = back @ (atoms @ both), back @ both
-
-    g_n = bloch.g_pool[beams[:n]] @ xtal.norm_dir_m
-    result = np.empty((len(depths), len(k)))
-    for j in range(len(k)):
-        m = (1 / np.sqrt(1 + g_n / (k[j] @ xtal.norm_dir_m))).astype(np.float32)
-        # the change of the weak beams from the middle to this pixel
-        matrix = potential + (back[:, n:] * (s[j, n:] - middle)) @ t
-        matrix[np.arange(n), np.arange(n)] += s[j, :n]
-        result[:, j] = channelling(m[:, None] * matrix * m,
-                                   m[:, None] * atoms * m, norm, m[0], depths)
-    return result, n
+    block = Block(xtal, bloch, table, k, depths)
+    return np.array([block.channelling(j) for j in range(len(k))]).T, block.n
 
 
 def different_pixels(xtal, n_pix):
@@ -241,6 +258,27 @@ def prepare(here):
     return k, Differences(xtal, basis, cell, bloch, rc)
 
 
+def overlapping_blocks(pixels, n_pix, size):
+    """
+    Blocks of pixels, each with a border of half its size that it shares with
+    the next ones: a list of (which of the pixels, their weights).  The weights of
+    a pixel add up to 1 and change gradually, so blocks have no visible edges.
+    """
+    place = [(pixels // n_pix + 0.5) / size, (pixels % n_pix + 0.5) / size]
+    count = int(np.ceil(n_pix / size))
+    weight = []
+    for x in place:
+        w = np.clip(1.5 - 2 * np.abs(x[:, None] - np.arange(count) - 0.5), 0, 1)
+        weight.append(w / w.sum(axis=1, keepdims=True))
+    parts = []
+    for i in range(count):
+        for j in range(count):
+            w = weight[0][:, i] * weight[1][:, j]
+            if np.any(w > 0):
+                parts.append((np.flatnonzero(w > 0), w[w > 0]))
+    return parts
+
+
 def simulate(here):
     """
     Channelling patterns [n_depths, n_pix, n_pix], 1 = no channelling
@@ -251,17 +289,17 @@ def simulate(here):
     depths = np.ravel(rc.ecp_depth).astype(float)
     pixels, back = different_pixels(xtal, n_pix)
     size = max(int(n_pix * BLOCK / (2 * rc.ecp_angle)), 1)
-    block = pixels // n_pix // size * n_pix + pixels % n_pix // size
-    parts = [np.flatnonzero(block == b) for b in np.unique(block)]
-    result, beams = np.empty((len(depths), len(pixels))), []
+    parts = overlapping_blocks(pixels, n_pix, size)
+    result, beams = np.zeros((len(depths), len(pixels))), []
 
     def run(part):
-        result[:, part], n = one_block(xtal, bloch, table, k[pixels[part]], depths)
-        beams.append(n)
+        return one_block(xtal, bloch, table, k[pixels[part[0]]], depths)
 
     workers = max((os.cpu_count() or 2) // 2, 1)
     with sim.threadpool_limits(1, "blas"), ThreadPoolExecutor(workers) as pool:
-        list(pool.map(run, parts))
+        for (which, weight), (found, n) in zip(parts, pool.map(run, parts)):
+            result[:, which] += weight * found
+            beams.append(n)
     print(f"  Beam pool: {bloch.n_hkl} reflexions, {min(beams)} to {max(beams)} "
           "strong beams in different parts of the pattern")
     print(f"  {len(pixels)} of {n_pix**2} pixels are different by symmetry")

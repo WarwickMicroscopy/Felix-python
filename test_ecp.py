@@ -66,7 +66,7 @@ def test_yield(make, changes):
     some = np.random.default_rng(1).choice(len(k), 12, replace=False)
     right = np.array([slow_yield(here, k[i]) for i in some]).T
     error = np.abs(images.reshape(2, -1)[:, some] - right).mean(axis=1)
-    assert np.all(error < 0.12 * images.std(axis=(1, 2)))
+    assert np.all(error < 0.06 * images.std(axis=(1, 2)))
 
 
 def test_exact(make, monkeypatch):
@@ -74,10 +74,13 @@ def test_exact(make, monkeypatch):
     here = make(g_limit=0.6, normal=[1, 0, 3])
     monkeypatch.setattr(ecp, "STRONG", 0)
     k, table = ecp.prepare(here)
-    result, n = ecp.one_block(here[0], here[4], table, k[[17, 401]], [100., 500.])
-    assert n == here[4].n_hkl
+    result = []
+    for i in (17, 401):
+        found, n = ecp.one_block(here[0], here[4], table, k[[i]], [100., 500.])
+        assert n == here[4].n_hkl
+        result.append(found[:, 0])
     right = np.array([slow_yield(here, k[i], 0.5) for i in (17, 401)]).T
-    assert np.allclose(result, right, atol=1e-3)
+    assert np.allclose(np.transpose(result), right, atol=1e-3)
 
 
 def test_many_weak_beams(make, monkeypatch):
@@ -109,6 +112,21 @@ def test_symmetry(make, monkeypatch):
     every = ecp.simulate(here)[0]
     # the blocks do not have the symmetry, so small differences are possible
     assert np.abs(few - every).mean() < 0.05 * every.std()
+
+
+def test_blocks():
+    """blocks overlap, and the weights add up to 1 and have no steps"""
+    n, size = 40, 12
+    pixels = np.arange(n * n)
+    total, largest = np.zeros(n * n), 0
+    for which, weight in ecp.overlapping_blocks(pixels, n, size):
+        total[which] += weight
+        image = np.zeros(n * n)
+        image[which] = weight
+        image = image.reshape(n, n)
+        largest = max(largest, np.abs(np.diff(image, axis=0)).max(),
+                      np.abs(np.diff(image, axis=1)).max())
+    assert np.allclose(total, 1) and largest < 0.2
 
 
 def test_orientation(make):
