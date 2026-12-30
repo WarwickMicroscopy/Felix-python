@@ -205,6 +205,7 @@ Calculations that do not depend on the experiment.
 | `row_reduce` | Reduced row echelon form without empty rows, and the pivot columns |
 | `site_symmetry` | Rotation matrices of the operations that leave a position unchanged |
 | `allowed_moves` | The directions in which an atom can move without changing its site symmetry, as unit vectors in fractional coordinates |
+| `right_angles` | Independent unit vectors for the same moves, at right angles in fractional coordinates |
 | `allowed_u` | Independent anisotropic displacement parameters for the site symmetry |
 
 **Geometry and structure factors**
