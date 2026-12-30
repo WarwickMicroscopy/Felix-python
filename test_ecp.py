@@ -1,0 +1,130 @@
+# -*- coding: utf-8 -*-
+"""
+Tests for electron channelling patterns:   python -m pytest test_ecp.py
+"""
+import numpy as np
+import pytest
+from skimage.io import imread
+
+import felixrefine as felix
+from pylix_modules import ecp
+from test_felix import CIF, INP
+
+SETTINGS = dict(ecp=1, accelerating_voltage_kv=20.0, image_radius=15, g_limit=0.8,
+                ecp_angle=5.0, ecp_depth=[100.0, 500.0],
+                incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
+                x_direction=[1, 0, 0])
+
+
+@pytest.fixture
+def make(tmp_path):
+    """returns a function that prepares a calculation, without felix.hkl"""
+    def f(**changes):
+        (tmp_path / "felix.cif").write_text(CIF)
+        (tmp_path / "felix.inp").write_text(INP + "".join(
+            f"{key} = {value!r}\n" for key, value in
+            {**SETTINGS, **changes}.items()))
+        return felix.read_inputs(str(tmp_path))
+    return f
+
+
+def slow_yield(here, k, step=2.0):
+    """
+    All beams included fully, and a sum over many thin slices of the crystal
+    [n_depths]
+    """
+    xtal, basis, cell, _, bloch, _, rc = here
+    table = ecp.Differences(xtal, basis, cell, bloch, rc)
+    h = bloch.hkl_indices
+    v, p = table(table.potential, h, h), table(table.atoms, h, h)
+    s = ecp.deviations(bloch, k[None])[0]
+    normal = k @ xtal.norm_dir_m
+    m = 1 / np.sqrt(1 + bloch.g_pool @ xtal.norm_dir_m / normal)
+    gamma, c = np.linalg.eig(m[:, None] * v * m + np.diag(s * m**2))
+    slab = c @ np.diag(np.exp(1j * gamma * step)) @ np.linalg.inv(c)
+    psi = np.zeros(len(h), complex)
+    psi[0] = 1
+    depths = np.array(rc.ecp_depth)
+    z = np.arange(int(12 * depths.max() / step) + 1) * step
+    result = np.empty(len(z))
+    for i in range(len(z)):
+        atoms = (m * psi).conj() @ p @ (m * psi)
+        result[i] = atoms.real + 1 - np.linalg.norm(psi)**2
+        psi = slab @ psi
+    w = np.exp(-z / depths[:, None])
+    w[:, 0] /= 2
+    return w @ result * step / depths
+
+
+@pytest.mark.parametrize("changes", [{}, dict(normal=[1, 0, 2]),
+                                     dict(absorption_method=1)])
+def test_yield(make, changes):
+    """the same as a simple calculation with all beams"""
+    here = make(**changes)
+    images = ecp.simulate(here)
+    k = ecp.directions(here[4], here[6])
+    some = np.random.default_rng(1).choice(len(k), 12, replace=False)
+    right = np.array([slow_yield(here, k[i]) for i in some]).T
+    error = np.abs(images.reshape(2, -1)[:, some] - right).mean(axis=1)
+    assert np.all(error < 0.12 * images.std(axis=(1, 2)))
+
+
+def test_exact(make, monkeypatch):
+    """no difference if there are no weak beams"""
+    here = make(g_limit=0.6, normal=[1, 0, 3])
+    monkeypatch.setattr(ecp, "STRONG", 0)
+    k, table = ecp.prepare(here)
+    result, n = ecp.one_block(here[0], here[4], table, k[[17, 401]], [100., 500.])
+    assert n == here[4].n_hkl
+    right = np.array([slow_yield(here, k[i], 0.5) for i in (17, 401)]).T
+    assert np.allclose(result, right, atol=1e-3)
+
+
+def test_symmetry(make, monkeypatch):
+    """equivalent pixels: the same pattern as from all pixels"""
+    here = make(ecp_depth=[300.0])
+    pixels, back = ecp.different_pixels(here[0], 30) \
+        if hasattr(here[0], "norm_dir_m") else (None, None)
+    few = ecp.simulate(here)[0]
+    pixels, back = ecp.different_pixels(here[0], 30)
+    assert len(pixels) < 900 / 6 and np.array_equal(pixels[back.ravel()][pixels], pixels)
+    monkeypatch.setattr(ecp, "different_pixels", lambda xtal, n: (
+        np.arange(n * n), np.arange(n * n)))
+    every = ecp.simulate(here)[0]
+    # the blocks do not have the symmetry, so small differences are possible
+    assert np.abs(few - every).mean() < 0.05 * every.std()
+
+
+def test_orientation(make):
+    """bands are at the Bragg angle, x_direction is up and y to the right"""
+    here = make(x_direction=[1, 0, 0])
+    ecp.prepare(here)
+    xtal, bloch, rc = here[0], here[4], here[6]
+    k = ecp.directions(bloch, rc).reshape(30, 30, 3)
+    assert np.all(np.diff(k[:, 5, 0]) < 0) and np.all(np.diff(k[5, :, 1]) > 0)
+    tilt = np.degrees(np.arctan(k[..., 0] / k[..., 2]))
+    assert np.isclose(tilt[0, 3], 5 * 29 / 30, atol=0.2)
+    wavelength = 0.08588  # Angstroms, 20 kV
+    angle = np.arcsin(wavelength / 2 / 3.95)
+    j = np.flatnonzero(np.all(bloch.hkl_indices == [-1, 0, 0], axis=1))
+    at = bloch.big_k_mag * np.array([[np.sin(angle), 0, np.cos(angle)]])
+    assert np.isclose(ecp.deviations(bloch, at)[0, j] / bloch.big_k_mag, 0, atol=1e-5)
+
+
+def test_run(make, tmp_path):
+    """files, blur, and the mean yield"""
+    here = make(ecp_blur=0.3, ecp_depth=300.0)
+    images = ecp.run(here)
+    assert images.shape == (1, 30, 30) and np.all(images > 0)
+    file, = tmp_path.rglob("*_ecp_001_20kV_30nm.tif")
+    assert np.allclose(imread(file), images[0]) and file.with_suffix(".png").exists()
+    here[6].ecp_blur = 0
+    assert ecp.simulate(here).std() > images.std()
+
+
+def test_wrong_settings(make):
+    for wrong in (dict(ecp_depth=[0.0]), dict(ecp_depth=[]), dict(ecp_angle=60.0)):
+        with pytest.raises(ValueError, match="ecp_depth"):
+            make(**wrong)
+    with pytest.raises(ValueError, match="surface"):
+        ecp.simulate(make(normal=[1, 0, 0]))

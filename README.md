@@ -2,10 +2,11 @@
 
 Bloch-wave simulation of electron diffraction, and refinement of crystal structures from digital
 large-angle convergent-beam electron diffraction (D-LACBED) patterns, or continuous rotation data
-([cRED](#continuous-rotation-data-cred)).
+([cRED](#continuous-rotation-data-cred)). It also simulates
+[electron channelling patterns](#electron-channelling-patterns) in an SEM.
 
 Contents: [quick start](#quick-start), [input files](#input-files),
-[strategy options](#strategy-options), [cRED](#continuous-rotation-data-cred), [output](#output), [how it works](#how-it-works),
+[strategy options](#strategy-options), [cRED](#continuous-rotation-data-cred), [channelling patterns](#electron-channelling-patterns), [output](#output), [how it works](#how-it-works),
 [the code, file by file](#the-code-file-by-file), [old versions](#results-from-old-versions).
 
 How to do a refinement, step by step, is in **[docs/refinement_guide.md](docs/refinement_guide.md)**.
@@ -118,6 +119,38 @@ starting value for `beam_spread`; otherwise it is only what is needed in additio
 
 The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
 
+## Electron channelling patterns
+
+The backscattered intensity of a perfect crystal in an SEM against the direction of the beam, for ECCI. Simulation only.
+It needs `felix.cif` and `felix.inp`, not `felix.hkl` or images. Settings in `felix.inp`:
+
+| Setting | Meaning |
+|---|---|
+| `ecp` | 1 = calculate a channelling pattern |
+| `accelerating_voltage_kv` | e.g. 20.0 |
+| `incident_beam_direction`, `x_direction`, `normal` | The zone axis at the centre, the direction that points up, and the surface normal (pointing into the crystal, like the beam) |
+| `ecp_angle` | Half the width of the pattern, degrees, default 10 |
+| `ecp_depth` | Mean depth of the electrons that carry the contrast, Å, along the beam. A list gives a pattern for each depth in the same calculation, e.g. `[100.0, 300.0, 1000.0]`. Default 300 |
+| `ecp_blur` | Standard deviation of the beam directions, degrees, default 0 |
+| `image_radius` | Half the size of the pattern in pixels |
+| `g_limit` | Largest \|g\| of the beams, 1/Å (0 = 2.0) |
+
+The probability that an atom scatters an electron back is taken as proportional to *Z*² and to the intensity of the
+electron wave at the atom, smeared by its thermal vibration
+([Picard et al. 2014](https://doi.org/10.1016/j.ultramic.2014.07.006)). This is added up over the depth *z* with the weight
+exp(−*z*/`ecp_depth`). Electrons that have been lost from the wave by thermal diffuse scattering give no contrast. The result is
+the yield relative to a crystal without channelling, which is 1. The files are `*_ecp_{zone}_{kV}_{depth}.tif` (32 bit) and
+`.png`, which also shows the edges of the strongest bands with their indices.
+
+* The mean depth is a choice, it is not calculated from the energy loss. It changes the contrast and sharpness of the
+  pattern but not the positions of the bands.
+* The pattern is a map of the direction of the beam, seen along the beam: tilting the beam towards `x_direction` moves up. An
+  image from a microscope may be rotated, or a mirror image of this.
+* The crystal is thicker than the depth of the electrons. A thin film on a substrate is not included.
+* The surface can be inclined, but not nearly parallel to the beam.
+* With `g_limit = 0` the finest lines are not quite right. For Si at 10 kV the rms error is 20 % of the contrast in
+  single pixels of 0.1°, and 9 % with `ecp_blur = 0.1`. `g_limit = 3.0` makes this 7 % and 4 %, but is slow for large unit cells.
+
 ## Output
 
 In `output_folder`, in a folder with the name of the material:
@@ -173,6 +206,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/simulate.py` | Simulation, comparison with experiment, refinement, plots |
 | `pylix_modules/strategy.py` | Choice of variables, stages, test of the indices, checks |
 | `pylix_modules/cred.py` | Continuous rotation data: orientation, simulation, refinement |
+| `pylix_modules/ecp.py` | Electron channelling patterns |
 | `pylix_modules/potential.py` | Refined structure factors, maps of the potential and electron density |
 | `pylix_modules/report.py` | The report |
 | `pylix_modules/pylix_class.py` | The classes that hold the data |
@@ -184,6 +218,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `combine_results.py` | `python combine_results.py folder1 folder2 ...` compares the structures from several refinements, and tests if they agree, before they are combined |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
 | `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 1 minute |
+| `test_ecp.py` | Tests for channelling patterns, `python -m pytest test_ecp.py`, less than 1 minute |
 
 ### `felixrefine.py`
 
@@ -629,6 +664,24 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `fit_curves` | Finds the width of the rocking curves |
 | `save` | Tables of the reflections, the orientation of each frame, and the rocking curves |
 | `run` | Everything for a cRED data set, called by the main program |
+
+### `pylix_modules/ecp.py`
+
+| Function | What it does |
+|---|---|
+| `directions` | Wave vector of each pixel |
+| `deviations` | Deviation parameters of all beams |
+| `choose_pool` | The reflections that matter somewhere in the pattern |
+| `Differences` | Tables of the potential and of the atoms for all **g** − **h**, and matrices from them |
+| `channelling` | Yield for one direction and all depths, from the eigenvectors |
+| `one_block` | Chooses the strong and weak beams for directions that are close together, and calculates their yield |
+| `different_pixels` | Pixels that are not equivalent by symmetry |
+| `prepare` | Wave vectors, beams and tables |
+| `simulate` | The patterns |
+| `strongest_bands` | Which bands to label |
+| `draw` | A pattern with axes in degrees and indexed bands |
+| `save` | Writes the `.tif` and `.png` files |
+| `run` | Everything, called by the main program |
 
 ### `pylix_modules/pylix_class.py`
 

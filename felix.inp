@@ -139,6 +139,15 @@ plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = t
     For cRED g_limit is the largest |g| of the beams, 1/A (0 = 3.0), and min_strong_beams the number
     in each group of 4 frames.  incident_beam_direction and x_direction are not used
 
+Electron channelling patterns in an SEM (see README.md).  felix.hkl and images are not needed:
+ecp: 1 = calculate a channelling pattern, 0 = LACBED patterns (default)
+ecp_angle: half the width of the pattern in degrees (default 10).  image_radius is half its width
+    in pixels.  incident_beam_direction is at the centre and x_direction points up
+ecp_depth: mean depth of the backscattered electrons with contrast, Angstroms along the beam, e.g.
+    [100.0, 300.0, 1000.0] for three patterns (default 300)
+ecp_blur: standard deviation of the beam directions in degrees (default 0)
+    Here g_limit is the largest |g| of the beams, 1/A (0 = 2.0)
+
 Image processing:
     None, 0
     Gaussian blur, 1, given by blur radius
