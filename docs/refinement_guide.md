@@ -243,7 +243,8 @@ reflection profiles. Then, in a new folder outside the Felix folder:
 0. **Check the integration in PETS.** The `reflection size` has to be larger than the spots, with all of their tails. If
    it is too small, the part that is lost is different for each reflection, and no refinement can correct this. Integrate
    with two sizes: the ratio of the intensities should be nearly constant. Check also that the smallest d\* includes the
-   strong reflections with low angles.
+   strong reflections with low angles. Or let Felix measure the frames again, with `cred_frames` and `pixel_size`. This
+   doesn't depend on the settings of the integration in PETS, only on its unit cell and orientation.
 1. **Orientation and thickness.** Use `refine_mode = 'S'` and a range of thicknesses, e.g. 20 to 300 nm in steps of
    10 nm. Look at the error of the Bragg positions first. With the rolling window it should be a small part of the
    angle of a frame. The value printed is for reflections left out of the fit, so if a smaller `orientation_window` makes

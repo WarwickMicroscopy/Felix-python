@@ -6,12 +6,15 @@ The data are simulated, for a made-up crystal with a known structure, thickness
 and orientation, and written in the format of PETS2.
 """
 import os
+import re
+import shutil
 import numpy as np
 import pytest
 from scipy.linalg import expm
 
 import felixrefine as felix
 from pylix_modules import cred
+from pylix_modules import frames as fr
 from pylix_modules import potential as pot
 from pylix_modules import pylix as px
 from pylix_modules import report
@@ -77,9 +80,8 @@ def write_profiles(path, curves):
     path.write_text(text)
 
 
-@pytest.fixture
-def make(tmp_path):
-    """returns a function that prepares a calculation"""
+def make_in(tmp_path):
+    """returns a function that prepares a calculation in this folder"""
     def f(cif=CIF, **changes):
         (tmp_path / "felix.cif").write_text(cif)
         if not (tmp_path / "data.cif_pets").exists():
@@ -89,6 +91,12 @@ def make(tmp_path):
             {**SETTINGS, **changes}.items()))
         return felix.read_inputs(str(tmp_path))
     return f
+
+
+@pytest.fixture
+def make(tmp_path):
+    """returns a function that prepares a calculation"""
+    return make_in(tmp_path)
 
 
 def prepared(here):
@@ -802,6 +810,158 @@ def test_plot_of_all_curves(make, tmp_path):
         assert file.read().count(b"/Type /Page ") == -(-n // 40)
     with pytest.raises(ValueError, match="plot_curves"):
         make(plot_curves='size')
+
+
+# ---------------------------------------------------------------------------
+# detector frames
+# ---------------------------------------------------------------------------
+PIXEL = 0.0075  # 1/Angstrom
+SPOT = 1.2  # pixels, standard deviation
+
+
+def detector_position(g, frame):
+    """mirror image, rotation axis at 62 degrees, centre that moves"""
+    c, s = np.cos(np.radians(62)), np.sin(np.radians(62))
+    t = np.asarray(frame) / N_FRAMES
+    centre = np.column_stack((163.3 + 1.5 * t, 148.6 - 1.0 * t**2))
+    return centre + g[:, :2] / (2 * np.pi * PIXEL) @ np.array([[c, s], [s, -c]]).T
+
+
+@pytest.fixture(scope="module")
+def recorded(tmp_path_factory):
+    """the data are simulated once, returns a folder and the true data"""
+    folder = tmp_path_factory.mktemp("frames")
+    return folder, write_frames(make_in(folder), folder)
+
+
+def copy_frames(recorded, tmp_path):
+    """the recorded data in the folder of a test, returns the true data"""
+    folder, true = recorded
+    for name in ("frames.npy", "curves.dat", "data.cif_pets"):
+        shutil.copy(folder / name, tmp_path)
+    return true
+
+
+def write_frames(make, tmp_path, counts=2e4):
+    """
+    Frames with counting noise, a direct beam and a steep background, and
+    starting intensities with large errors.  Returns the true data.
+    """
+    data = simulated_data(make, tmp_path, turn=wobble(), blur=0.05,
+                          cred_frames='frames.npy', pixel_size=PIXEL)
+    here = prepared(make())
+    curves = cred.read_profiles(tmp_path / "curves.dat")
+    data.counts = np.maximum(np.concatenate([c[:, 1] for _, c in curves]), 0)
+    data.counts *= counts / np.median(data.total(data.counts))
+    y, x = np.mgrid[:300, :320]
+    rng = np.random.default_rng(5)
+    g = cred.deviation(here[0], here[4], data, data.hkl[data.reflection],
+                       data.frame)[1]
+    position = detector_position(g, data.frame)
+    stack = np.zeros((N_FRAMES, 300, 320), dtype=np.uint32)
+    for f in range(N_FRAMES):
+        centre = detector_position(np.zeros((1, 3)), [f])[0]
+        r = np.hypot(x - centre[0], y - centre[1])
+        image = 2 + 300 / (1 + (r / 12)**2) + 5e4 * np.exp(-r**2 / 8)
+        for i in np.flatnonzero(data.frame == f):
+            a, b = position[i]
+            i0, j0 = int(b), int(a)
+            if not (10 < i0 < 289 and 10 < j0 < 309):
+                continue
+            part = np.s_[i0-9:i0+11, j0-9:j0+11]
+            image[part] += data.counts[i] / (2 * np.pi * SPOT**2) * np.exp(
+                -((x[part] - a)**2 + (y[part] - b)**2) / (2 * SPOT**2))
+        stack[f] = rng.poisson(image)
+    np.save(tmp_path / "frames.npy", stack)
+    # as from an integration with a wrong size
+    wrong = rng.uniform(0.5, 1, len(data.hkl))
+    write_profiles(tmp_path / "curves.dat", [
+        (data.hkl[i], data.frame[k], wrong[i] * data.counts[k] + 1,
+         np.ones(k.stop - k.start))
+        for i in range(len(data.hkl))
+        for k in [slice(data.first[i], data.first[i+1])]])
+    return data
+
+
+def matching(data, true):
+    """pairs of the same reflection, in the same part of the rotation"""
+    return np.array([(i, j) for i in range(len(data.hkl)) for j in np.flatnonzero(
+        np.all(true.hkl == data.hkl[i], axis=1)
+        & (np.abs(true.centre - data.centre[i]) < 5))])
+
+
+def test_integration_of_frames(recorded, make, tmp_path, capsys):
+    true = copy_frames(recorded, tmp_path)
+    here = prepared(make(cred_frames='frames.npy', pixel_size=PIXEL))
+    data = cred.load(here[0], here[4], here[6])
+    out = capsys.readouterr().out
+    assert "mirror image" in out
+    assert abs(float(re.search(r"axis at ([\d.]+)", out)[1]) - 62) < 0.05
+    pairs = matching(data, true)
+    # the simulation of a reflection is for the same frames too
+    expected = np.array([sum(
+        true.counts[k] for k in range(true.first[j], true.first[j+1])
+        if true.frame[k] in data.frame[data.first[i]:data.first[i+1]])
+        for i, j in pairs])
+    found = data.total(data.counts)[pairs[:, 0]]
+    sigma = np.sqrt(data.total(data.error**2))[pairs[:, 0]]
+    assert len(pairs) > 0.8 * len(true.hkl) and len(pairs) > 100
+    # nothing is found where there is no spot
+    assert len(data.hkl) - len(pairs) <= 0.02 * len(data.hkl)
+    part = np.median(found / expected)
+    assert 0.88 < part < 0.97  # radius for 93%
+    # no more scatter than the counting errors, and 1% for the edge
+    pull = (found - part * expected) / np.hypot(sigma, 0.01 * found)
+    assert 0.6 < np.std(pull) < 1.4 and np.abs(np.mean(pull)) < 0.3
+    # the file that is written has the same data
+    path = [os.path.join(a, f) for a, _, c in os.walk(tmp_path) for f in c
+            if f.endswith("_profiles.dat")]
+    here = prepared(make(cred_profiles=path[0]))
+    again = cred.load(here[0], here[4], here[6])
+    assert np.array_equal(again.hkl, data.hkl)
+    assert np.array_equal(again.frame, data.frame)
+    assert np.allclose(again.counts, data.counts, atol=1e-3)
+    assert np.allclose(again.centre, data.centre, atol=1e-3)
+
+
+def test_wrong_frames(recorded, make, tmp_path):
+    copy_frames(recorded, tmp_path)
+    for change, message in ((dict(pixel_size=0.0), "pixel_size is needed"),
+                            (dict(pixel_size=1.3 * PIXEL), "calculated positions"),
+                            (dict(cred_frames='none*.tif'), "no frames")):
+        here = prepared(make(**{**dict(cred_frames='frames.npy',
+                                       pixel_size=PIXEL), **change}))
+        with pytest.raises(ValueError, match=message):
+            cred.load(here[0], here[4], here[6])
+    stack = np.load(tmp_path / "frames.npy")
+    np.save(tmp_path / "short.npy", stack[:-1])
+    here = prepared(make(cred_frames='short.npy', pixel_size=PIXEL))
+    with pytest.raises(ValueError, match="299 frames"):
+        cred.load(here[0], here[4], here[6])
+
+
+def test_reading_tif_frames(tmp_path):
+    tifffile = pytest.importorskip("tifffile")
+    images = np.random.default_rng(0).integers(0, 900, (12, 20, 30)).astype(np.int32)
+    for i, image in enumerate(images):
+        tifffile.imwrite(tmp_path / f"a_{i+1:04d}.tif", image)
+    for largest in (3e9, 0):  # in memory or not
+        frames = fr.Frames(str(tmp_path / "a_*.tif"), largest)
+        assert len(frames) == 12 and frames.shape == (20, 30)
+        assert np.array_equal(np.array([frames[i] for i in range(12)]), images)
+        assert np.array_equal(frames[3], images[3])
+
+
+def test_background_with_other_spots():
+    y, x = np.mgrid[-14:15, -14:15]
+    away = np.tile(x.astype(float), (200, 1, 1))
+    truth = 20 - 1.5 * x + 0.05 * x**2
+    boxes = np.random.default_rng(1).poisson(np.tile(np.maximum(truth, 0), (200, 1, 1))
+                                             ).astype(float)
+    boxes[:, 20:25, 14:18] += 500  # a strong spot on the ring
+    ring = (np.hypot(x, y) > 5) & (np.abs(x) < 5)
+    c, _, _ = fr.background(boxes, np.tile(ring, (200, 1, 1)), away)
+    assert np.abs(c[:, 0].mean() - 20) < 0.4
 
 
 def test_modes_not_for_cred(make):

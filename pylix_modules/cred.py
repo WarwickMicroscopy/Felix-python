@@ -231,8 +231,20 @@ def load(xtal, bloch, rc):
     """
     Reads the data named in rc.cred_file and rc.cred_profiles.  With only the
     .cif_pets file each crossing is measured once, in the virtual frame that
-    has the Bragg position closest to its centre.
+    has the Bragg position closest to its centre.  If there are detector frames
+    (rc.cred_frames) these intensities are only a start, see frames.py.
     """
+    data = load_pets(xtal, bloch, rc)
+    if rc.cred_frames:
+        from pylix_modules import frames
+        name, folder = sim.output_names(xtal, rc)
+        frames.run(xtal, bloch, rc, data, rc.path,
+                   os.path.join(folder, name + "_profiles.dat"))
+    return data
+
+
+def load_pets(xtal, bloch, rc):
+    """the data as they were integrated by PETS, see load"""
     def find(name):
         return name if os.path.isabs(name) else os.path.join(rc.path, name)
 

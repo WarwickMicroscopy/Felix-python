@@ -169,6 +169,12 @@ class RunControl:
     # continuous rotation data (cRED), see cred.py
     cred_file = ''  # .cif_pets with the orientation.  '' = LACBED patterns
     cred_profiles = ''  # .dat with rocking curves, '' = use those in cred_file
+    cred_frames = ''  # detector frames, e.g. 'frames/*.tif', see frames.py
+    pixel_size = 0.0  # of the detector, 1/A
+    beam_centre = (0.0, 0.0)  # x, y, pixels.  0, 0 = the brightest spot
+    spot_radius = 0.0  # pixels, 0 = find it
+    cred_resolution = 0.0  # 1/A, largest |g| to integrate.  0 = as in PETS
+    cred_signal = 10.0  # smallest intensity to use, in sigma
     orientation_window = 25  # frames, see cred.refine_orientation
     cred_error = 0.05  # relative error of an intensity, added to sigma
     fit_frames = 0  # 1: fit every frame, 0: only integrated intensities

@@ -90,6 +90,12 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 |---|---|
 | `cred_file` | Name of the `.cif_pets` file. This is what switches cRED on |
 | `cred_profiles` | Name of the file with rocking curves |
+| `cred_frames` | Name of the detector frames, e.g. `'frames/*.tif'`. Felix then measures the rocking curves itself, see below. Default `''`, use those of PETS |
+| `pixel_size` | With `cred_frames`: size of a pixel in 1/Å, `aperpixel` in the `.pts` file of PETS. It is refined, but has to be right within a few % |
+| `beam_centre` | With `cred_frames`: position (x, y) of the direct beam in pixels. Default (0, 0) = find the brightest spot. Needed if there is a beam stop |
+| `spot_radius` | With `cred_frames`: radius of the spots in pixels. Default 0 = find it |
+| `cred_resolution` | With `cred_frames`: largest \|g\| to measure, 1/Å. Default 0 = the same as in the PETS data |
+| `cred_signal` | With `cred_frames`: smallest intensity to use, relative to its error, default 10 |
 | `orientation_window` | Half the width, in frames, of the rolling window that is used to correct the orientation, default 25. 0 = one correction for all frames |
 | `g_limit`, `min_strong_beams` | The beams: largest \|g\| in 1/Å (0 = 3.0), and how many are included fully in each group of 4 frames |
 | `thickness_spread` | Standard deviation of the thickness, relative. A value above 0 is a starting value and is refined. Default 0, the same thickness everywhere |
@@ -101,6 +107,18 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 | `position_error` | With `fit_frames`: error of the position of a curve, in degrees of rotation, default 0.01 |
 | `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
 | `plot_curves` | Writes `*_rocking_curves.pdf`, with simulated and observed rocking curves of every reflection, in this order: `'frame'`, `'hkl'`, `'intensity'` or `'misfit'` (worst first). Default `''`, no plot. Also for `refine_mode = 'S'`. Reflections that were not used are at the end |
+
+**Detector frames.** With `cred_frames` only the unit cell, the orientation and a first list of strong reflections are
+taken from PETS. The positions of the spots are calculated from the orientation, for all reflections that cross the
+Ewald sphere, so weak ones and those with small angles are not lost. The direction of the rotation axis on the detector
+(also for a mirror image), the pixel size, distortions and a drift of the direct beam are found by least squares. Each
+spot is added up inside a circle, and the background comes from a ring around it, at the same distance from the direct
+beam. Reflections that touch the direct beam are left out, and the error includes 2% of strong spots nearby. Check the
+lines that are printed: spots should be less than about half a pixel from the calculated positions. The curves are
+written to `*_profiles.dat`, which can be used as `cred_profiles` (without `cred_frames`) to save time. The frames are read
+in the order of their names, and there must be as many as in PETS. `.tif` needs the package `tifffile`, a `.npy` file
+with all frames needs nothing, other formats need `fabio`. Bad pixels are not treated, and the counts should be
+linear, without saturation.
 
 **Orientation.** The frame where each reflection should be is predicted from the orientation matrix, and compared with
 the centre of its rocking curve. The stage does not turn with a perfectly constant speed about a fixed axis, so the
@@ -187,6 +205,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/simulate.py` | Simulation, comparison with experiment, refinement, plots |
 | `pylix_modules/strategy.py` | Choice of variables, stages, test of the indices, checks |
 | `pylix_modules/cred.py` | Continuous rotation data: orientation, simulation, refinement |
+| `pylix_modules/frames.py` | Rocking curves from the detector frames of cRED data |
 | `pylix_modules/potential.py` | Refined structure factors, maps of the potential and electron density |
 | `pylix_modules/report.py` | The report |
 | `pylix_modules/pylix_class.py` | The classes that hold the data |
@@ -510,6 +529,26 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `run_checks` | Does the checks in rc.checks after the last stage |
 | `judge` | Warnings that follow from the checks |
 
+### `pylix_modules/frames.py`
+
+Rocking curves from detector frames, with the unit cell and orientation of PETS.
+
+| Function | What it does |
+|---|---|
+| `Frames` | The detector frames as a sequence of arrays |
+| `each` | Applies a function to all items, in parallel |
+| `Geometry` | Position on the detector of a g-vector |
+| `direct_beam` | Centre of the brightest spot |
+| `spot_centres` | Centroids of the spots near calculated positions |
+| `find_geometry` | Finds the direction of the rotation axis, and refines the geometry |
+| `predict` | All reflections that cross the Ewald sphere, and their frames |
+| `background` | Background around each spot, without the pixels of other spots |
+| `integrate` | Counts of each reflection in each frame, and their errors |
+| `neighbours` | Counts of other reflections close to each one |
+| `find_radius` | The radius of the spots |
+| `write_profiles` | Writes rocking curves in the format of PETS |
+| `run` | Everything, called by `cred.load` |
+
 ### `pylix_modules/potential.py`
 
 Refinement of structure factors (mode A), and the difference of the potential from that of the model and of neutral atoms.
@@ -587,7 +626,8 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `read_profiles` | Reads the rocking curves written by PETS2 |
 | `bragg_position` | Centroid of a rocking curve, only using the part around the maximum |
 | `crystal_orientation` | The rotation from the orthogonal frame of the crystal to that of the microscope at angle 0 |
-| `load` | Reads the data named in felix.inp |
+| `load` | Reads the data named in felix.inp, and measures the frames if there are any |
+| `load_pets` | The data as they were integrated by PETS |
 | `set_rows` | Puts a list of rocking curves into the data |
 | `usable` | True for reflections that were recorded completely |
 

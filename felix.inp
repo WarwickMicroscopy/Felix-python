@@ -125,6 +125,13 @@ Continuous rotation data, cRED (see README.md).  felix.hkl and images are not ne
 cred_file: the .cif_pets file of PETS2, this switches cRED on.  '' = LACBED patterns (default)
 cred_profiles: the file with rocking curves, reflprofiles_*.dat.  '' = use the intensities in
     cred_file, one virtual frame for each reflection
+cred_frames: detector frames, e.g. 'frames/*.tif', to measure the rocking curves again with the cell
+    and orientation from PETS.  '' = use the intensities from PETS (default)
+pixel_size: for cred_frames, 1/A for each pixel (aperpixel in the .pts file of PETS)
+beam_centre: for cred_frames, x and y of the direct beam, pixels.  (0, 0) = the brightest spot (default)
+spot_radius: for cred_frames, pixels.  0 = find it (default)
+cred_resolution: for cred_frames, largest |g| to measure, 1/A.  0 = as in PETS (default)
+cred_signal: for cred_frames, smallest intensity to use relative to its error (default 10)
 orientation_window: the orientation of each frame is corrected with the reflections in a rolling
     window of +/- this number of frames (default 25).  0 = one correction for all frames
 thickness_spread: start value for the standard deviation of the thickness, relative, e.g. 0.2.
