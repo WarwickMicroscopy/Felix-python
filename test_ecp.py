@@ -2,6 +2,10 @@
 """
 Tests for electron channelling patterns:   python -m pytest test_ecp.py
 """
+import os
+import shutil
+import textwrap
+
 import numpy as np
 import pytest
 from skimage.io import imread
@@ -199,6 +203,62 @@ def test_mean_depth(make):
     # the same as this depth as a setting
     again = ecp.simulate(make(ecp_depth=[float(depth[0])]))
     assert np.allclose(again[0], images[0])
+
+
+def test_example_in_guide(tmp_path):
+    """the felix.inp in the guide is complete, and has no thickness"""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "docs", "refinement_guide.md"), encoding="utf-8") as f:
+        text = f.read().split("## Electron channelling patterns")[1]
+    text = textwrap.dedent(text.split("```python\n")[1].split("```")[0])
+    assert "= 100\n" in text
+    (tmp_path / "felix.inp").write_text(text.replace("= 100\n", "= 10\n"))
+    shutil.copy(os.path.join(here, "felix.cif"), tmp_path)
+    images = ecp.run(felix.read_inputs(str(tmp_path)))
+    assert images.shape == (2, 20, 20) and images.std() > 0.05
+
+
+TRICLINIC = """data_x
+_cell_length_a 4.1
+_cell_length_b 5.3
+_cell_length_c 6.2
+_cell_angle_alpha 82
+_cell_angle_beta 97
+_cell_angle_gamma 105
+_space_group_name_H-M_alt 'P 1'
+_space_group_IT_number 1
+loop_
+_space_group_symop_operation_xyz
+'x, y, z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_symmetry_multiplicity
+_atom_site_Wyckoff_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_B_iso_or_equiv
+_atom_site_occupancy
+Nb1 Nb 1 a 0 0 0 0.4 1.
+Ti1 Ti 1 a {0}0.31 {0}0.42 {0}0.27 0.4 1.
+O1 O 1 a {0}0.63 {0}0.18 {0}0.71 0.5 1.
+"""
+
+
+def test_opposite_domain(make, monkeypatch):
+    """
+    The inverted structure gives the same as the beam, normal and x_direction
+    reversed, with the pattern flipped left to right
+    """
+    def pattern(sign_of_atoms, sign):
+        monkeypatch.setitem(globals(), "CIF", TRICLINIC.format(sign_of_atoms))
+        return ecp.simulate(make(incident_beam_direction=[0, 0, sign],
+                                 normal=[0, 0, sign], x_direction=[sign, 0, 0],
+                                 ecp_depth=[100.0]))[0]
+    domain, opposite, reverse = pattern("", 1), pattern("-", 1), pattern("", -1)
+    assert np.allclose(reverse[:, ::-1], opposite, atol=1e-4)
+    assert np.abs(domain - opposite).max() > 0.02
 
 
 def test_wrong_settings(make):

@@ -9,7 +9,8 @@ Contents: [quick start](#quick-start), [input files](#input-files),
 [strategy options](#strategy-options), [cRED](#continuous-rotation-data-cred), [channelling patterns](#electron-channelling-patterns), [output](#output), [how it works](#how-it-works),
 [the code, file by file](#the-code-file-by-file), [old versions](#results-from-old-versions).
 
-How to do a refinement, step by step, is in **[docs/refinement_guide.md](docs/refinement_guide.md)**.
+How to do a refinement or calculate a channelling pattern, step by step, is in
+**[docs/refinement_guide.md](docs/refinement_guide.md)**.
 
 ## Quick start
 
@@ -122,18 +123,25 @@ The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED 
 ## Electron channelling patterns
 
 The backscattered intensity of a perfect crystal in an SEM against the direction of the beam, for ECCI. Simulation only.
-It needs `felix.cif` and `felix.inp`, not `felix.hkl` or images. Settings in `felix.inp`:
+It needs `felix.cif` and `felix.inp`, not `felix.hkl` or images. The
+[guide](docs/refinement_guide.md#electron-channelling-patterns) has a complete `felix.inp`, how to choose the settings, and how to
+compare two domains. Settings in `felix.inp`:
 
 | Setting | Meaning |
 |---|---|
 | `ecp` | 1 = calculate a channelling pattern |
 | `accelerating_voltage_kv` | e.g. 20.0 |
-| `incident_beam_direction`, `x_direction`, `normal` | The zone axis at the centre, the direction that points up, and the surface normal (pointing into the crystal, like the beam) |
+| `incident_beam_direction` | The zone axis at the centre, [*uvw*], the way the electrons travel |
+| `x_direction` | What points up. This is a **reciprocal** lattice vector, (*hkl*), at right angles to the beam. In a hexagonal or low-symmetry crystal it is not parallel to [*uvw*] with the same numbers |
+| `normal` | The surface normal, [*uvw*], pointing into the crystal, like the beam |
 | `ecp_angle` | Half the width of the pattern, degrees, default 10 |
 | `ecp_depth` | Mean depth of the electrons that carry the contrast, Å, along the beam. A list gives a pattern for each depth in the same calculation, e.g. `[100.0, 300.0, 1000.0]`. 0 (default) = calculate it |
 | `ecp_blur` | Standard deviation of the beam directions, degrees, default 0 |
 | `image_radius` | Half the size of the pattern in pixels |
-| `g_limit` | Largest \|g\| of the beams, 1/Å (0 = 2.0) |
+| `g_limit` | Largest \|g\| of the beams, 1/Å, without 2π (0 = 2.0) |
+| `scatter_factor_method`, `absorption_method`, `debye_waller_constant` | As for LACBED patterns. *B* factors are important here, since thermal vibration smears the atoms |
+
+The thickness, `min_reflection_pool` and `min_strong_beams` have no effect.
 
 The probability that an atom scatters an electron back is taken as proportional to *Z*² and to the intensity of the
 electron wave at the atom, smeared by its thermal vibration
@@ -222,7 +230,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `combine_results.py` | `python combine_results.py folder1 folder2 ...` compares the structures from several refinements, and tests if they agree, before they are combined |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
 | `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 1 minute |
-| `test_ecp.py` | Tests for channelling patterns, `python -m pytest test_ecp.py`, less than 1 minute |
+| `test_ecp.py` | Tests for channelling patterns, `python -m pytest test_ecp.py`, about 1 minute |
 
 ### `felixrefine.py`
 

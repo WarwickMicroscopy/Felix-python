@@ -100,8 +100,8 @@ class RunControl:
     min_weak_beams = None
     g_limit = None
 
-    debug = None
-    plot = None
+    debug = 0
+    plot = 0
     n_output_reflexions = None
 
     # sample:
@@ -120,11 +120,11 @@ class RunControl:
 
     # output
     image_radius = None
-    plot = None
+    plot = 0
     image_processing = None
     blur_radius = None
     print_flag = None
-    debug = None
+    debug = 0
 
     # refinement:
     refine_mode = 'S'

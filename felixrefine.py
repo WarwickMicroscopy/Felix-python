@@ -199,6 +199,8 @@ def read_inputs(path):
                              "patterns, not cRED data")
     elif rc.ecp:
         rc.refine_mode, rc.refine_stages = 'S', []
+        # the crystal is thicker than the depth of the electrons
+        rc.initial_thickness = rc.final_thickness = rc.delta_thickness = 0.0
         rc.image_processing = rc.correlation_type = 0
         depths = np.ravel(rc.ecp_depth)
         if len(depths) == 0 or min(depths) < 0 or not 0 < rc.ecp_angle < 45:
