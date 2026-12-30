@@ -34,6 +34,7 @@ G_LIMIT = 2.0  # 1/Angstrom, the largest |g| if g_limit = 0
 STRONG = 0.15  # beams with a larger (potential / deviation) are strong
 WEAK = 0.005  # and between these two limits a perturbation.  Fewer beams than
 #   this lose fine lines: see test_ecp.py for the accuracy
+LARGE = 0.4  # a weak beam with a larger amplitude than this becomes strong
 BLOCK = 0.6  # degrees, the size of the parts that have the same beams
 
 
@@ -160,7 +161,9 @@ def one_block(xtal, bloch, table, k, depths):
     The weak beams follow the strong ones, psi_w = t psi_s.  They also scatter
     into each other: one by one that is a small effect, but together they make
     the wave at the centre of the atoms.  So t comes from the matrix of all of
-    them, for the middle of the block.
+    them, for the middle of the block.  Together they can be close to a Bragg
+    condition although none of them is alone.  Then t is large, and the beams
+    that cause it are included as strong ones.
     """
     s = deviations(bloch, k)
     s[:, 0] = 0
@@ -171,14 +174,25 @@ def one_block(xtal, bloch, table, k, depths):
     weak = ~strong & (bloch.strength > WEAK * smallest)
     n = np.count_nonzero(strong)
     beams = np.concatenate((np.flatnonzero(strong), np.flatnonzero(weak)))
-    h, s = bloch.hkl_indices[beams], s[:, beams].astype(np.float32)
+    h, s = bloch.hkl_indices[beams], s[:, beams]
     v, atoms = table(table.potential, h, h), table(table.atoms, h, h)
     absorbed = ((v - v.conj().T) / 2j).astype(np.complex64)
     v = ((v + v.conj().T) / 2).astype(np.complex64)
     atoms = atoms.astype(np.complex64)
 
-    middle = s[:, n:].mean(axis=0)
-    t = -np.linalg.solve(v[n:, n:] + np.diag(middle), v[n:, :n])
+    while True:
+        middle = s[:, n:].mean(axis=0)
+        t = -np.linalg.solve(v[n:, n:] + np.diag(middle), v[n:, :n])
+        large = np.linalg.norm(t, axis=1) > LARGE
+        if not large.any():
+            break
+        order = np.concatenate((np.arange(n), n + np.flatnonzero(large),
+                                n + np.flatnonzero(~large)))
+        n += np.count_nonzero(large)
+        beams, s = beams[order], s[:, order]
+        v, atoms, absorbed = (x[np.ix_(order, order)] for x in (v, atoms, absorbed))
+    s, t, middle = (x.astype(y) for x, y in (
+        (s, np.float32), (t, np.complex64), (middle, np.float32)))
     both = np.concatenate((np.eye(n, dtype=np.complex64), t))
     back = both.conj().T
     # The absorption and the atoms act on all of them.  (With the strong beams

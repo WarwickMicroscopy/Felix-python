@@ -80,6 +80,22 @@ def test_exact(make, monkeypatch):
     assert np.allclose(result, right, atol=1e-3)
 
 
+def test_many_weak_beams(make, monkeypatch):
+    """
+    weak beams that are together close to a Bragg condition.  With too few
+    strong beams this happens often, and the yield was sometimes -2 or 25
+    """
+    here = make(ecp_depth=[100.0, 500.0])
+    monkeypatch.setattr(ecp, "STRONG", 1.0)
+    images = ecp.simulate(here)
+    k = ecp.directions(here[4], here[6])
+    some = np.random.default_rng(2).choice(len(k), 12, replace=False)
+    right = np.array([slow_yield(here, k[i]) for i in some]).T
+    error = np.abs(images.reshape(2, -1)[:, some] - right)
+    assert np.all(error.mean(axis=1) < 0.25 * images.std(axis=(1, 2)))
+    assert images.min() > 0 and images.max() < 4
+
+
 def test_symmetry(make, monkeypatch):
     """equivalent pixels: the same pattern as from all pixels"""
     here = make(ecp_depth=[300.0])
