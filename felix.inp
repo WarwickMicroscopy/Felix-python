@@ -1,5 +1,8 @@
 # Input file for Felix version :main: :15 December 2025:
 # ------------------------------------
+All settings for D-LACBED, cRED and electron channelling patterns are explained here.  The values
+are at the end, for a D-LACBED refinement.  The folder examples has a short file for each type.
+
 Scatter factor method:
     Kirkland, 0
     Lobato, 1
@@ -121,7 +124,7 @@ Space group in felix.cif: any setting, old or new names (Cmca = Cmce).  The symm
     to the name for the choice of origin, e.g. 'F d -3 m:2'
 
 
-Continuous rotation data, cRED (see README.md).  felix.hkl and images are not needed:
+Continuous rotation data, cRED (see docs/reference.md and examples).  felix.hkl and images are not needed:
 cred_file: the .cif_pets file of PETS2, this switches cRED on.  '' = LACBED patterns (default)
 cred_profiles: the file with rocking curves, reflprofiles_*.dat.  '' = use the intensities in
     cred_file, one virtual frame for each reflection
@@ -138,6 +141,16 @@ plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = t
     the beam is the same for all angles (default)
     For cRED g_limit is the largest |g| of the beams, 1/A (0 = 3.0), and min_strong_beams the number
     in each group of 4 frames.  incident_beam_direction and x_direction are not used
+
+Electron channelling patterns in an SEM (see docs/reference.md and examples).  felix.hkl and images are not needed:
+ecp: 1 = calculate a channelling pattern, 0 = LACBED patterns (default)
+ecp_angle: half the width of the pattern in degrees (default 10).  image_radius is half its width
+    in pixels.  incident_beam_direction [uvw] is at the centre and x_direction (hkl), a
+    reciprocal lattice vector, points up.  The thickness is not used
+ecp_depth: mean depth of the backscattered electrons with contrast, Angstroms along the beam, e.g.
+    [100.0, 300.0, 1000.0] for three patterns.  0 = calculate it (default)
+ecp_blur: standard deviation of the beam directions in degrees (default 0)
+    Here g_limit is the largest |g| of the beams, 1/A (0 = 2.0)
 
 Image processing:
     None, 0

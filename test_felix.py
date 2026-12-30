@@ -2,11 +2,11 @@
 """
 Tests for Felix, about three minutes:   python -m pytest test_felix.py
 
-They use a made-up crystal and simulated 'experimental' data, so no input
-files are needed.
+Most use a made-up crystal and simulated 'experimental' data, and no input files.
 """
 import json
 import os
+import pathlib
 import re
 import sys
 import numpy as np
@@ -15,6 +15,7 @@ from scipy.linalg import eig, expm, solve
 
 import combine_results
 import felixrefine as felix
+from pylix_modules import cred
 from pylix_modules import pylix as px
 from pylix_modules import pylix_class as pc
 from pylix_modules import pylix_dicts as fu
@@ -1297,16 +1298,51 @@ def test_total_occupancy(make, tmp_path, capsys):
     assert "total occupancy of 1.05" in capsys.readouterr().out
 
 
-def test_readme_lists_every_function():
+def test_documentation_lists_every_function():
     folder = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(folder, "README.md"), encoding="utf-8") as f:
-        readme = f.read()
+    with open(os.path.join(folder, "docs", "code.md"), encoding="utf-8") as f:
+        documented = f.read()
     files = ["felixrefine.py"] + [os.path.join("pylix_modules", f) for f in os.listdir(
         os.path.join(folder, "pylix_modules")) if f.endswith(".py")]
     for name in files:
         with open(os.path.join(folder, name), encoding="utf-8") as f:
             for found in re.findall(r"^(?:def|class) (\w+)", f.read(), re.M):
-                assert f"`{found}`" in readme, f"{found} in {name}"
+                assert f"`{found}`" in documented, f"{found} in {name}"
+
+
+def test_links_in_documentation():
+    """files and headings exist"""
+    folder = pathlib.Path(__file__).resolve().parent
+    pages = [folder / "README.md", *(folder / "docs").glob("*.md")]
+
+    def anchors(page):
+        titles = re.findall(r"(?m)^#+ (.*)", page.read_text(encoding="utf-8"))
+        return [re.sub(r"[^\w\- ]", "", x.lower()).replace(" ", "-") for x in titles]
+    for page in pages:
+        for link in re.findall(r"\]\(([^)]+)\)", page.read_text(encoding="utf-8")):
+            if not link.startswith("http"):
+                name, _, anchor = link.partition("#")
+                target = (page.parent / name).resolve() if name else page
+                assert target.exists(), f"{link} in {page.name}"
+                assert not anchor or anchor in anchors(target), f"{link} in {page.name}"
+
+
+@pytest.mark.parametrize("name", ["D-LACBED", "cRED", "ECCI"])
+def test_examples(name):
+    """the input is complete and is for the right type of calculation"""
+    folder = pathlib.Path(__file__).resolve().parent / "examples" / name
+    here = felix.read_inputs(str(folder))
+    rc = here[6]
+    assert (bool(rc.cred_file), bool(rc.ecp)) == (name == "cRED", name == "ECCI")
+    if name == "D-LACBED":
+        rc.image_radius, rc.thickness = 8, rc.thickness[:1]
+        sim.simulate(*here)
+        assert here[5].lacbed_sim.shape == (1, 16, 16, 9)
+        assert 0.1 < here[5].lacbed_sim.sum(axis=3).mean() < 1.01
+    if name == "cRED":
+        sim.prepare_crystal(*here[:3], here[4], rc)
+        assert len(cred.load(here[0], here[4], rc).hkl) > 500
+
 
 def test_blur(make):
     """the derivative for the blur is right, and it is refined with the rest"""

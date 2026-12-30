@@ -1,0 +1,28 @@
+# D-LACBED patterns of silicon along [110], simulation.  Needs felix.cif and felix.hkl
+# All settings are explained in felix.inp in the main folder.  An example of a refinement is there too
+
+refine_mode             = 'S'           # simulation only
+
+# crystal
+incident_beam_direction = [1, 1, 0]     # [uvw], the way the electrons travel
+x_direction             = [0, 0, 1]     # (hkl), a reciprocal lattice vector, points up
+normal                  = [1, 1, 0]     # [uvw], surface normal
+initial_thickness       = 500.0         # Angstroms, from
+final_thickness         = 1501.0        # to
+delta_thickness         = 500.0         # in steps of
+debye_waller_constant   = 0.5           # only for atoms without B or U in felix.cif
+
+# microscope
+accelerating_voltage_kv = 200.0
+convergence_angle       = 0.5           # half the width of a pattern, 1/Angstrom
+image_radius            = 64            # half the width of a pattern, pixels
+
+# calculation
+scatter_factor_method   = 0             # Kirkland
+absorption_method       = 2             # Bird & King
+min_reflection_pool     = 300
+min_strong_beams        = 100
+g_limit                 = 0.0
+image_processing        = 0
+correlation_type        = 0
+plot                    = 0             # 1 = show the patterns

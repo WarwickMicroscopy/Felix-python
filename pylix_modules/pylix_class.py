@@ -85,7 +85,7 @@ class RunControl:
     All other attributes are populated from felix.inp.
     """
     # control
-    write_flag = None
+    write_flag = 0
     scatter_factor_method = None
     holz_flag = None
     absorption_method = None
@@ -100,8 +100,8 @@ class RunControl:
     min_weak_beams = None
     g_limit = None
 
-    debug = None
-    plot = None
+    debug = 0
+    plot = 0
     n_output_reflexions = None
 
     # sample:
@@ -120,11 +120,11 @@ class RunControl:
 
     # output
     image_radius = None
-    plot = None
+    plot = 0
     image_processing = None
     blur_radius = None
     print_flag = None
-    debug = None
+    debug = 0
 
     # refinement:
     refine_mode = 'S'
@@ -175,6 +175,12 @@ class RunControl:
     beam_spread = 0.0  # half width of the range of beam directions, degrees
     thickness_spread = 0.0  # standard deviation / thickness.  0 = one thickness
     plate = 0  # 1: the crystal is a plate with the direction normal
+    # electron channelling patterns, see ecp.py
+    ecp = 0  # 1 = calculate a channelling pattern
+    ecp_angle = 10.0  # half of its width, degrees
+    ecp_depth = (0.0,)  # mean depths of the backscattered electrons, Angstroms,
+    #                     0 = calculate it
+    ecp_blur = 0.0  # standard deviation of the beam directions, degrees
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 
