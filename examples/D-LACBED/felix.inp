@@ -24,5 +24,4 @@ min_reflection_pool     = 300
 min_strong_beams        = 100
 g_limit                 = 0.0
 image_processing        = 0
-correlation_type        = 0
 plot                    = 0             # 1 = show the patterns

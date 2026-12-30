@@ -139,7 +139,6 @@ Calculations that do not depend on the experiment.
 
 | Function | What it does |
 |---|---|
-| `read_mask` | Loads images in the Masks folder into cbed.lacbed\_mask\_i (files 0\_) and cbed.lacbed\_mask\_j (files 1\_), size [n\_correlations, d, d, n\_out] |
 | `read_dm3` | Reads a .dm3 file, finds tags (ignores their structure and content), and extracts image data |
 | `get_git` | The version of the code, the git commit |
 | `hkl_string` | Indices as in the file names, e.g. +1-1+0 |
@@ -190,8 +189,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `zncc` | Zero-mean normalised cross correlation of two sets of images, both [pix\_x, pix\_y, n], using only valid pixels |
 | `one_scale` | The scale A of the simulation, the same for all patterns, that gives the best match with experiment, A\*sim + background (one for each pattern) |
 | `mismatch` | Figure of merit of each pattern, 0 = perfect |
-| `dotc` | As zncc, but the mean is not subtracted |
-| `best_shift` | The shift (rows, columns) of a simulated image, up to +/- limit pixels in each direction, that gives the best correlation with experiment |
 | `blur` | Gaussian blur of a set of images [..., pix\_x, pix\_y, n] |
 | `total_blur` | Radius of the blur in binned pixels, with the average over a binned pixel |
 | `blur_derivative` | dI/d(blur\_radius), from the diffusion equation, without a simulation |
@@ -206,7 +203,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `normal_equations` | Least-squares equations for the parameters and the distortion |
 | `fit_distortion` | Finds the smooth distortion, common to all patterns, that gives the best match with the simulation, including the penalty |
 | `figure_of_merit` | Compares cbed.lacbed\_sim [n\_thickness, pix\_x, pix\_y, n\_out] with experiment and returns a figure of merit, 0 = perfect, for the best thickness (rc.best\_t) |
-| `edges` | Size of the gradient for a set of images [pix\_x, pix\_y, n] |
 
 **Variables**
 
@@ -225,7 +221,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | Function | What it does |
 |---|---|
 | `sim_fom` | Simulation and figure of merit for an array of variables |
-| `refine` | One refinement of the variables in rc, ending with a simulation at the best point without binning |
 | `start_refinement` | Prepares the experiment and clears the record of the refinement |
 | `compare_thickness` | Figure of merit of every pattern against thickness, for the refined structure and the thicknesses in scan (20 nm on each side of the refined one if there are fewer than four) |
 | `final_simulation` | Simulation of the refined structure with all pixels, for the refined thickness and the values in scan that are close to it |
@@ -253,9 +248,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | Function | What it does |
 |---|---|
 | `optimise_pool` | Simulations with decreasing numbers of strong beams, compared with the largest number, to help choose min\_strong\_beams for a refinement |
-| `correlations` | Changes each variable and gives the correlation of the changes in each LACBED pattern |
-| `remove_outliers` | Replaces pixels that differ from a median filtered image by more than 100 times the median difference |
-| `save_masks` | Saves weighting masks, mask\_i (0\_) and mask\_j (1\_) |
 
 **Output files**
 
@@ -274,7 +266,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `print_montage` | Images [pix\_x, pix\_y, n], labelled with their indices |
 | `print_LACBED` | All patterns in a montage: 0 = simulation, 1 = experiment, 2 = difference, 3 = specific changes |
 | `variable_label` | Name of variable i for graphs and text |
-| `print_sig_pattern` | Signature (dI/dp) of variable i, pattern j |
 | `plot_unit_cell` | Drawing of the unit cell seen along the beam |
 | `plot_beam_pool` | The beam pool, coloured by Laue zone; strong beams are larger |
 | `draw_thickness` | Figure of merit against thickness, a line for each pattern and red points for the average. scan: thickness, figure of merit [n\_thickness, n\_out] |
@@ -283,7 +274,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `plot_charge_density` | Radial electron density of the core and valence shells |
 | `plot_f_e` | Electron scattering factors |
 | `plot_f_x` | Utility subroutine to plot x-ray scattering factors |
-| `plot_correlation` | Correlations between variables for each reflection, as a coloured table |
 
 ## `pylix_modules/strategy.py`
 

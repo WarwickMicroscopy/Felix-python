@@ -663,7 +663,6 @@ def find_symmetry(xtal, symbols, number, hall, symops, positions, multiplicity):
                       f"but there are {len(group)}, please check the .cif***")
     xtal.space_group, xtal.space_group_number = name, number or 0
     xtal.space_group_symbol = symbols[0] if symbols else name
-    xtal.lattice_type = name[:1]
     xtal.symmetry_matrix, xtal.symmetry_vector = matrix, vector
 
 
@@ -1761,26 +1760,6 @@ def f_thomas(g, B, Z, v):
     w = (B - B_table[hi-1]) / (B_table[hi] - B_table[hi-1])
     f_p = (1 - w) * values[hi-1] + w * values[hi]
     return np.maximum(f_p, 0) * c / v
-
-
-def read_mask(cbed, bloch, rc):
-    """
-    loads images in the Masks folder into cbed.lacbed_mask_i (files 0_) and
-    cbed.lacbed_mask_j (files 1_), size [n_correlations, d, d, n_out]
-    """
-    folder = os.path.join(rc.path, rc.output_folder, 'Masks')
-    if not os.path.isdir(folder):
-        raise ValueError('No Masks folder found, run a correlation analysis (X)')
-    d = 2*rc.image_radius
-    n = max(rc.n_variables * (rc.n_variables - 1) // 2, 1)
-    masks = np.zeros((2, n, d, d, bloch.n_out))
-    for i, g in enumerate(bloch.hkl_indices[bloch.hkl_output]):
-        for j in range(n):
-            for k in range(2):
-                fname = os.path.join(folder, f"{k}_{j}_{hkl_string(g)}.bin")
-                masks[k, j, :, :, i] = np.fromfile(
-                    fname, dtype=np.float64).reshape(d, d)
-    cbed.lacbed_mask_i, cbed.lacbed_mask_j = masks
 
 
 def read_dm3(file_path, x, debug):

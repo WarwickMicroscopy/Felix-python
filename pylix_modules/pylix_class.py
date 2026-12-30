@@ -15,7 +15,7 @@ Crystal  (xtal)
 Basis  (basis)
     The asymmetric unit: the minimal set of atoms needed to generate the
     full unit cell when the symmetry operations in xtal are applied.
-    Owns scattering-factor parameters (kappa, pv, f_g), occupancies, and
+    Owns scattering-factor parameters (kappa, pv), occupancies, and
     anisotropic displacement parameters in the CIF/fractional frame.
 
 Cell  (cell)
@@ -51,10 +51,6 @@ CBED  (cbed)
         lacbed_expt  [imgX, imgY, n_out]                — experimental patterns
         lacbed_diff  [n_thickness, imgX, imgY, n_out]   — sim − expt
         lacbed_sig   [n_variables, imgX, imgY, n_out]   — sensitivity images dI/dp
-        lacbed_mask  [n_variables, imgX, imgY, n_out]   — thresholded sensitivity
-                                                        — analytical gradient dI/dp
-                     n_grad_vars = number of coordinate refinement variables
-                     (indexed by position in grad_var_indices, not by var_idx)
 """
 import numpy as np
 from numpy.typing import NDArray
@@ -130,7 +126,7 @@ class RunControl:
     refine_mode = 'S'
     weighting_flag = 0
     precision = None
-    correlation_type = None
+    correlation_type = 4
     atomic_sites = None
     no_of_ugs = None  # mode A, how many structure factors
     auto_beams = 0  # 1 = increase the number of beams at the start until the
@@ -192,7 +188,7 @@ class RunControl:
     ecp_depth = (0.0,)  # mean depths of the backscattered electrons, Angstroms,
     #                     0 = calculate it
     ecp_blur = 0.0  # standard deviation of the beam directions, degrees
-    max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
+    max_shift = 5.0  # pixels that are not compared at the edges
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 
     def update_from_dict(self, data):
@@ -212,8 +208,6 @@ class RunControl:
     specific: NDArray[np.floating] | None = None  # see specific_changes
     covariance: NDArray[np.floating] | None = None
     refined_variable_scale: NDArray[np.floating] | None = None
-    refined_variable_fom: NDArray[np.floating] | None = None
-    lacbed_fit_sigma: NDArray[np.floating] | None = None
     fom_array: NDArray[np.floating] | None = None  # [n_thickness, n_out]
     best_t: int = 0  # index of the best thickness
     refined_thickness: float = 0.0
@@ -242,7 +236,6 @@ class RunControl:
     n_variables: int = 0
     structure_factor_names: list | None = None  # mode A
     best_fit: float = 0.0
-    last_fit: float = 0.0
     best_var: NDArray[np.floating] | None = None
     fit_log: NDArray[np.floating] | None = None
     param_log: NDArray[np.floating] | None = None
@@ -325,9 +318,6 @@ class Cbed:
                    rows, columns, then (rows, columns) proportional to g
     background   : for each pattern (n_valid, n_terms), or None = a constant
     terms        : (n_terms, imgX, imgY)   orthogonal polynomials for these
-
-    lacbed_mask_i, lacbed_mask_j : used in correlation analysis (mode X).
-    correlation_matrix           : (n_correlations, n_out).
     """
     # arrays of images
     lacbed_sim: NDArray[np.floating] | None = None  # simulation
@@ -337,9 +327,6 @@ class Cbed:
     lacbed_diff: NDArray[np.floating] | None = None  # difference sim:expt
     lacbed_sig: NDArray[np.floating] | None = None  # signature
     derivatives: NDArray[np.floating] | None = None  # dI/dp, dI/dt
-    lacbed_mask_i: NDArray[np.floating] | None = None  # masks for i
-    lacbed_mask_j: NDArray[np.floating] | None = None  # masks for j
-    correlation_matrix: NDArray[np.floating] | None = None  # correlations 
     # comparison
     valid: NDArray[np.bool_] | None = None
     weight: NDArray[np.floating] | None = None
@@ -454,7 +441,6 @@ class Crystal:
     structure_factors: list = field(default_factory=list)  # refined, mode A
     space_group_symbol: str = ""  # as written in felix.cif
     chemical_formula: str = ""
-    lattice_type: str = ""
     space_group_number: int = 0
     # groups of axes with the same length or angle, see px.cell_constraints
     same_lengths: list | None = None
@@ -504,13 +490,11 @@ class Basis:
     u_aniso          : ndarray (n_atoms, 3, 3)  ADPs in CIF frame
     kappa            : ndarray (n_atoms,)
     pv               : ndarray (n_atoms,)
-    f_g              : ndarray — scattering factors on the g-grid
     core, valence    : ndarray — RHF radial densities (kappa method)
     """
     n_atoms: int = 0
     atom_label: list | None = None
     atom_name: list | None = None
-    oxno: NDArray[np.integer] | None = None
     atomic_number: NDArray[np.integer] | None = None
     wyckoff: list | None = None
     type_symbol: list | None = None  # as written in felix.cif
@@ -523,9 +507,6 @@ class Basis:
     u_aniso: NDArray[np.floating] | None = None
     u_iso: NDArray[np.floating] | None = None
     B_iso: NDArray[np.floating] | None = None
-    atom_delta: NDArray[np.floating] | None = None
-    f_g: NDArray[np.complex128] | None = None
-    f_g_prime: NDArray[np.complex128] | None = None
     # kappa model
     kappa: NDArray[np.floating] | None = None
     core: NDArray[np.floating] | None = None
@@ -567,14 +548,10 @@ class Cell:
     occupancy        : ndarray (n_atoms,)
     u_aniso          : ndarray (n_atoms, 3, 3)  ADPs (CIF frame)
     u_aniso_m        : ndarray (n_atoms, 3, 3)  ADPs (microscope frame)
-    f_g              : ndarray (n_atoms, n_hkl, n_hkl) complex
-                       scattering factors on the g-difference grid,
-                       populated by px.Fg_matrix
     """
     n_atoms: int = 0
     atom_label: list | None = None
     atom_name: list | None = None
-    oxno: NDArray[np.integer] | None = None
     atomic_number: NDArray[np.integer] | None = None
     wyckoff: list | None = None
     atom_position: NDArray[np.floating] | None = None  # in cell
@@ -589,15 +566,12 @@ class Cell:
     basis_atom_index: NDArray[np.integer] | None = None
     # symop_index[k] = which symmetry operation was applied
     symop_index:      NDArray[np.integer] | None = None
-    atom_delta: NDArray[np.floating] | None = None
-    f_g: NDArray[np.complex128] | None = None
     # kappa model
     kappa: NDArray[np.floating] | None = None
     core: NDArray[np.floating] | None = None
     valence: NDArray[np.floating] | None = None
     pc: NDArray[np.floating] | None = None
     pv: NDArray[np.floating] | None = None
-    mean_sq_r2: NDArray[np.floating] | None = None
 
 
 # -----------------------------------------------

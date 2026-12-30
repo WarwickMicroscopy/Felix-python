@@ -190,12 +190,17 @@ def read_inputs(path):
     cif, xtal, basis = read_crystal(path)
     settings = px.read_inp_file(os.path.join(path, 'felix.inp'))
     rc.update_from_dict(settings)
+    used = set(rc.refine_mode).union(*rc.refine_stages)
+    if 'X' in used:
+        raise ValueError(
+            "refine_mode X (correlation analysis) no longer exists.  Every "
+            "refinement gives the correlations, and the part of the change "
+            "of the patterns that is specific to each variable")
     if rc.cred_file:  # the crystal turns, so these can be any directions
         rc.incident_beam_direction, rc.x_direction = [0, 0, 1], [1, 0, 0]
-        rc.image_processing = rc.correlation_type = 0
-        used = set(rc.refine_mode).union(*rc.refine_stages)
-        if used & set('HTOX'):
-            raise ValueError("Refine modes H, T, O and X are for LACBED "
+        rc.image_processing = 0
+        if used & set('HTO'):
+            raise ValueError("Refine modes H, T and O are for LACBED "
                              "patterns, not cRED data")
         if rc.plot_curves and rc.plot_curves not in report.CURVE_ORDERS:
             raise ValueError("plot_curves must be one of "
@@ -204,7 +209,7 @@ def read_inputs(path):
         rc.refine_mode, rc.refine_stages = 'S', []
         # the crystal is thicker than the depth of the electrons
         rc.initial_thickness = rc.final_thickness = rc.delta_thickness = 0.0
-        rc.image_processing = rc.correlation_type = 0
+        rc.image_processing = 0
         depths = np.ravel(rc.ecp_depth)
         if len(depths) == 0 or min(depths) < 0 or not 0 < rc.ecp_angle < 45:
             raise ValueError("ecp_depth has to be positive or 0, and ecp_angle "
@@ -217,8 +222,7 @@ def read_inputs(path):
     rc.warnings = []
 
     # thickness
-    if rc.final_thickness > rc.initial_thickness + rc.delta_thickness \
-            and 'X' not in rc.refine_mode:
+    if rc.final_thickness > rc.initial_thickness + rc.delta_thickness:
         rc.thickness = np.arange(rc.initial_thickness, rc.final_thickness,
                                  rc.delta_thickness, dtype=float)
     else:
@@ -263,23 +267,21 @@ def read_inputs(path):
     else:
         raise ValueError("Invalid absorption method !(0,1,2) chosen in felix.inp")
 
-    names = ("phase correlation", "Pearson correlation",
-             "Pearson correlation, with a shift for each pattern",
-             "dot product correlation, with a shift for each pattern",
-             "Pearson correlation, with one distortion for all patterns",
-             "Pearson correlation with Sobel filter",
-             "Pearson correlation with mask")
-    if rc.correlation_type not in range(len(names)):
-        raise ValueError("Correlation type invalid in felix.inp")
-
     rc.refined_variable_type = np.array([], dtype=int)  # simulation only
     if 'S' in rc.refine_mode:
         print("Simulation only, S")
     else:
-        if rc.refine_stages and not set(rc.refine_mode) & set('OX'):
+        if rc.refine_stages and 'O' not in rc.refine_mode:
             rc.refine_mode = rc.refine_stages[0]
         st.set_up_variables(xtal, basis, rc)
-        if not rc.cred_file:
+        if not rc.cred_file and 'O' not in rc.refine_mode:
+            names = {1: "Pearson correlation", 4: "Pearson correlation, with "
+                     "one distortion for all patterns"}
+            if rc.correlation_type not in names:
+                raise ValueError(
+                    "correlation_type must be 4 (one smooth distortion for all "
+                    "patterns) or 1 (none).  Types 0, 2, 3, 5 and 6 no longer "
+                    "exist")
             print(f"  Using {names[rc.correlation_type]}")
     if not rc.ecp:
         print(f"{rc.n_thickness} thicknesses: "
@@ -351,18 +353,12 @@ if __name__ == '__main__':
             print("*** Beam pool optimisation ***")
             sim.optimise_pool(*everything)
 
-        elif 'S' in rc.refine_mode or 'X' in rc.refine_mode:
+        elif 'S' in rc.refine_mode:
             print("Baseline simulation:")
             rc.image_binning = 1
             sim.simulate(*everything)
             # print_LACBED has options 0=sim, 1=expt, 2=difference
             sim.print_LACBED(bloch, cbed, rc, 0)
-            if 'X' in rc.refine_mode:
-                print("*** Correlation analysis ***")
-                sim.correlations(*everything)
-                sim.print_LACBED(bloch, cbed, rc, 3)  # signature
-                if rc.plot > 0:
-                    sim.plot_correlation(rc, bloch, basis, cbed)
             sim.save_LACBED(xtal, bloch, cbed, rc)
 
         else:
@@ -370,8 +366,6 @@ if __name__ == '__main__':
             # beam pool and list of patterns
             sim.simulate(*everything)
             sim.load_experiment(bloch, cbed, rc)
-            if rc.correlation_type == 6:
-                px.read_mask(cbed, bloch, rc)
             st.compare_symmetry(xtal, rc)
             if rc.indexing_test:
                 print("Other ways to index the patterns:")

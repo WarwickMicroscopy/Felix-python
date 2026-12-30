@@ -31,7 +31,7 @@ def find_exchange(xtal, basis, rc):
     and the multiplicities of the two sites.
     """
     rc.exchange = []
-    if 'C' not in rc.refine_mode or 'X' in rc.refine_mode:
+    if 'C' not in rc.refine_mode:
         return
     for i, j in rc.exchange_sites:
         first, second = (np.flatnonzero(basis.mult_occ == basis.mult_occ[k])
@@ -84,7 +84,7 @@ def set_up_variables(xtal, basis, rc):
              'H': "Convergence Angle", 'I': "Accelerating Voltage",
              'T': "Thickness gradient"}
     mode = rc.refine_mode
-    unknown = set(mode) - set(modes) - set('OX')
+    unknown = set(mode) - set(modes) - set('O')
     if unknown:
         raise ValueError(f"Refine mode {unknown} in felix.inp not recognised")
     print("Refining " + ", ".join(text for key, text in modes.items()
@@ -175,7 +175,7 @@ def set_up_variables(xtal, basis, rc):
                       f"{np.round(axis, 3)}")
                 del variables[k]
     if 'C' in mode:
-        for i in (occupied if 'X' in mode else free_occupancies()):
+        for i in free_occupancies():
             add(basis.occupancy[i], 21, i)
     follow = [basis.mult_occ[k] for group in rc.equal_b for k in group[1:]]
     if 'D' in mode:
@@ -220,7 +220,7 @@ def set_up_variables(xtal, basis, rc):
     if 'T' in mode:
         add(rc.thickness_gradient[0], 42)
         add(rc.thickness_gradient[1], 43)
-    if rc.image_processing == 2 and variables and not set(mode) & set('OX'):
+    if rc.image_processing == 2 and variables and 'O' not in mode:
         add(rc.blur_radius, 44)
     rc.neutral_atom = None
     charged = sites if rc.charge_sites is None \
@@ -246,8 +246,6 @@ def set_up_variables(xtal, basis, rc):
     rc.n_variables = len(variables)
     if rc.n_variables == 0 and 'O' not in mode:
         raise ValueError("No refinement variables! Check refine_mode in felix.inp")
-    if 'X' in mode and rc.n_variables < 2:
-        raise ValueError(" ## Too few variables to correlate! ##")
     rc.refined_variable = np.array([v[0] for v in variables], dtype=float)
     rc.refined_variable_type = np.array([v[1] for v in variables], dtype=int)
     rc.atom_refine_flag = [v[2] for v in variables]
