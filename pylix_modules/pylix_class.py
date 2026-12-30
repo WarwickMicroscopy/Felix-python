@@ -175,6 +175,8 @@ class RunControl:
     beam_spread = 0.0  # half width of the range of beam directions, degrees
     thickness_spread = 0.0  # standard deviation / thickness.  0 = one thickness
     plate = 0  # 1: the crystal is a plate with the direction normal
+    plot_curves = ''  # rocking curves of all reflections in this order:
+    #                   'frame', 'hkl', 'intensity' or 'misfit'.  '' = no
     max_shift = 5.0  # pixels, limit for each pattern (correlation 0, 2, 3)
     distortion_sigma = 1.0  # rms distortion (pixels) that costs 1% (type 4)
 

@@ -196,6 +196,9 @@ def read_inputs(path):
         if used & set('HTOX'):
             raise ValueError("Refine modes H, T, O and X are for LACBED "
                              "patterns, not cRED data")
+        if rc.plot_curves and rc.plot_curves not in report.CURVE_ORDERS:
+            raise ValueError("plot_curves must be one of "
+                             + ", ".join(report.CURVE_ORDERS) + ", or ''")
     else:
         px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
     if settings.get('refine_method', 1) != 1:

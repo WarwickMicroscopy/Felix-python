@@ -14,6 +14,7 @@ import felixrefine as felix
 from pylix_modules import cred
 from pylix_modules import potential as pot
 from pylix_modules import pylix as px
+from pylix_modules import report
 from pylix_modules import simulate as sim
 from pylix_modules import strategy as st
 from test_felix import CIF, INP
@@ -633,6 +634,41 @@ def test_cred_simulation_only(make, tmp_path, capsys):
     data.blocks = None  # the beams were chosen for the other orientation
     right = data.total(cred.simulate(here, data, 400.0)[0].astype(float))
     assert compare.misfit(right).mean() < 1e-6
+
+
+def test_plot_of_all_curves(make, tmp_path):
+    """every reflection is in the .pdf, also those that were not used"""
+    true = simulated_data(make, tmp_path)
+    curves = [(true.hkl[i], true.frame[k], true.counts[k], true.error[k])
+              for i in range(len(true.hkl))
+              for k in [slice(true.first[i], true.first[i+1])]]
+    # one that ends at its maximum
+    hkl, frame, counts, error = curves[0]
+    curves[0] = (hkl, frame, 4.0**np.arange(len(frame)), error)
+    write_profiles(tmp_path / "curves.dat", curves)
+    here = make(plot_curves='frame')
+    data = cred.run(here)
+    n = len(curves)
+    assert len(data.left_out) == 1 and len(data.hkl) == n - 1
+    assert data.left_out[0][0] == "incomplete"
+    assert np.array_equal(data.left_out[0][1], hkl)
+    compare = cred.Comparison(data, here[6])
+    found = {order: report.curve_order(data, compare, order)
+             for order in report.CURVE_ORDERS}
+    for x in found.values():
+        assert sorted(x) == list(range(n - 1))
+    assert np.all(np.diff(data.centre[found['frame']]) >= 0)
+    assert np.all(np.diff(compare.measured[found['intensity']]) <= 0)
+    assert np.all(np.diff(compare.misfit(data.simulated)[found['misfit']]) <= 0)
+    indices = data.hkl[found['hkl']].tolist()
+    assert indices == sorted(indices)
+    folder = os.path.join(here[6].path, sim.output_names(here[0], here[6])[1])
+    path = next(os.path.join(folder, f) for f in os.listdir(folder)
+                if f.endswith("rocking_curves.pdf"))
+    with open(path, "rb") as file:
+        assert file.read().count(b"/Type /Page ") == -(-n // 40)
+    with pytest.raises(ValueError, match="plot_curves"):
+        make(plot_curves='size')
 
 
 def test_modes_not_for_cred(make):

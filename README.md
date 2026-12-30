@@ -97,6 +97,7 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 | `scale_points` | The scale of the simulation is linear between this number of points in the rotation, for an illuminated volume that changes. Default 1 = constant |
 | `cred_error` | Relative error of an intensity, in addition to the sigma of PETS, default 0.05 |
 | `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
+| `plot_curves` | Writes `*_rocking_curves.pdf`, with simulated and observed rocking curves of every reflection, in this order: `'frame'`, `'hkl'`, `'intensity'` or `'misfit'` (worst first). Default `''`, no plot. Also for `refine_mode = 'S'`. Reflections that were not used are at the end |
 
 **Orientation.** The frame where each reflection should be is predicted from the orientation matrix, and compared with
 the centre of its rocking curve. The stage does not turn with a perfectly constant speed about a fixed axis, so the
@@ -555,6 +556,8 @@ Makes the .pdf. Each page has its own function.
 | `cred_orientation_page` | Corrections of the orientation, and what is left |
 | `cred_match_page` | Observed and calculated amplitudes, and the worst reflections |
 | `cred_curves_page` | Rocking curves, experiment and simulation |
+| `curve_order`, `draw_curve` | Order of the reflections, and one graph, for `write_curves` |
+| `write_curves` | Writes \*\_rocking_curves.pdf, all rocking curves |
 | `cred_thickness_page` | Figure of merit against thickness, for ranges of \|g\| and all reflections |
 | `write_cred_report` | Writes \*\_report.pdf for cRED data |
 

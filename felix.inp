@@ -134,6 +134,8 @@ beam_spread: start value for the angular spread of the beam, the half width at h
     calculation takes about 9 times longer
 scale_points: the scale is linear between this number of points in the rotation.  1 = constant (default)
 cred_error: relative error of each intensity, added to that given by PETS (default 0.05)
+plot_curves: *_rocking_curves.pdf with the rocking curves of all reflections, simulated and observed,
+    in the order 'frame', 'hkl', 'intensity' or 'misfit' (worst first).  '' = no (default)
 plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = the thickness along
     the beam is the same for all angles (default)
     For cRED g_limit is the largest |g| of the beams, 1/A (0 = 3.0), and min_strong_beams the number

@@ -66,6 +66,7 @@ class Rotation:
     width: tuple | None = None  # see fit_curves
     tilts: np.ndarray = field(  # of the beam, see beam_tilts
         default_factory=lambda: np.zeros(1))
+    left_out: list = field(default_factory=list)  # see select
 
     @property
     def reflection(self):
@@ -76,8 +77,17 @@ class Rotation:
         """sum over the rows of each reflection"""
         return np.add.reduceat(values, self.first[:-1], axis=-1)
 
-    def select(self, keep):
-        """leaves out reflections"""
+    def select(self, keep, reason=""):
+        """
+        Leaves out reflections.  With a reason their curves are kept in
+        left_out: reason, indices, centre, frames, counts, errors.
+        """
+        if reason:
+            for i in np.flatnonzero(~keep):
+                k = slice(self.first[i], self.first[i+1])
+                self.left_out.append((reason, self.hkl[i], self.centre[i],
+                                      self.frame[k], self.counts[k],
+                                      self.error[k]))
         rows = keep[self.reflection]
         self.first = np.append(0, np.cumsum(np.diff(self.first)[keep]))
         self.hkl, self.centre = self.hkl[keep], self.centre[keep]
@@ -1123,7 +1133,10 @@ def check_beams(here, data):
     one = data.total(simulate(here, data, t))[0]
     blocks, table, n = data.blocks, data.table, bloch.n_beams
     limit = rc.g_limit
-    rc.g_limit = 1.25 * max(limit, 2 * np.pi * LARGEST)
+    # a large cell has too many reflections for the full range
+    enough = min(LARGEST, 19 / here[0].cell_volume**(1/3))
+    rc.g_limit = 1.25 * (max(limit, 2 * np.pi * enough) if limit > 1e-9
+                         else 2 * np.pi * LARGEST)
     choose_beams(here, data, max(2 * n, n + 40), 1.5)
     rc.g_limit = limit
     more, number = data.total(simulate(here, data, t))[0], bloch.n_beams
@@ -1263,7 +1276,7 @@ def run(here):
     sim.prepare_crystal(xtal, basis, cell, bloch, rc)
     data = load(xtal, bloch, rc)
     n = len(data.hkl)
-    data.select(usable(data))
+    data.select(usable(data), "incomplete")
     if n - len(data.hkl):
         print(f"  {n - len(data.hkl)} of {n} reflections were not recorded "
               "completely, not used")
@@ -1272,7 +1285,7 @@ def run(here):
     if slow.any():
         print(f"  {slow.sum()} reflections are nearly parallel to the Ewald "
               "sphere and not used for the refinement")
-        data.select(~slow)
+        data.select(~slow, "grazes the Ewald sphere")
     if len(data.hkl) < 5:
         raise ValueError("Too few reflections")
     start_refinement(here, data)
@@ -1287,7 +1300,10 @@ def run(here):
         rc.refined_thickness = rc.thickness[rc.best_t]
         r, wr = compare.r_factors(now)
         print(f"Simulation: R = {100*r:.2f}%, wR = {100*wr:.2f}%")
-        save(here, data, fit_curves(here, data)[2])
+        data.width = fit_curves(here, data)
+        save(here, data, data.width[2])
+        if rc.plot_curves:
+            report.write_curves(here, data)
         return data
     scan = np.copy(rc.thickness)
     st.run_stages(here, lambda h: start_refinement(h, data),
@@ -1304,4 +1320,6 @@ def run(here):
     data.width = fit_curves(here, data)
     save(here, data, data.width[2])
     report.write_cred_report(here, data, time.time() - start)
+    if rc.plot_curves:
+        report.write_curves(here, data)
     return data
