@@ -240,6 +240,10 @@ patterns were made with a fixed axial ratio or angle, that is what will be found
 Process the data with PETS2 as usual, and export the file for dynamical refinement (`.cif_pets`) and the
 reflection profiles. Then, in a new folder outside the Felix folder:
 
+0. **Check the integration in PETS.** The `reflection size` has to be larger than the spots, with all of their tails. If
+   it is too small, the part that is lost is different for each reflection, and no refinement can correct this. Integrate
+   with two sizes: the ratio of the intensities should be nearly constant. Check also that the smallest d\* includes the
+   strong reflections with low angles.
 1. **Orientation and thickness.** Use `refine_mode = 'S'` and a range of thicknesses, e.g. 20 to 300 nm in steps of
    10 nm. Look at the error of the Bragg positions first. With the rolling window it should be a small part of the
    angle of a frame. The value printed is for reflections left out of the fit, so if a smaller `orientation_window` makes
@@ -257,7 +261,9 @@ reflection profiles. Then, in a new folder outside the Felix folder:
 6. **Look at the rocking curves.** `plot_curves = 'misfit'` writes a .pdf with all of them, the worst first. A wrong
    shape for strong reflections points to the thickness or orientation. The right shape with a wrong area points
    to the structure, the scale, or the measured intensity.
-7. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
+7. **Single frames.** `fit_frames = 1` uses the shape of the curves too. It is about twice as slow. Do it when the
+   integrated intensities fit well, and use `thickness_spread` with it.
+8. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
    for charge. They need a very good match before, since the effect is on a few reflections with small |g|.
 
 The uncertainties come from the scatter between groups of equivalent reflections. Systematic errors, for example

@@ -10,6 +10,7 @@ refine_orientation  small corrections, from the observed Bragg positions
 choose_beams        the beams in each part of the rotation
 simulate            Bloch wave calculation of all reflections in all frames
 refine              variables, thickness etc. by least squares
+                    on integrated intensities or on single frames
 run                 everything, called by felixrefine.py
 
 The Bloch wave calculation, structure factors, absorption, charges and the list
@@ -25,6 +26,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import numpy as np
+from scipy import sparse
 from scipy.optimize import minimize
 from scipy.special import jv
 from pylix_modules import pylix as px
@@ -40,6 +42,7 @@ WEAK = 0.05  # 1/Angstrom, |s| of the beams included as a perturbation
 SLOWEST = 0.15  # see crossing_speed, slower reflections are not refined
 # directions that represent the angular width of the beam, half widths
 TILTS = (0.0, 0.6, 1.5, 3.5, 9.0)
+WIDEST = 0.5  # degrees, limit for the mosaic and bending in blur_matrix
 WORKERS = max((os.cpu_count() or 2) // 2, 1)
 
 
@@ -67,6 +70,10 @@ class Rotation:
     tilts: np.ndarray = field(  # of the beam, see beam_tilts
         default_factory=lambda: np.zeros(1))
     left_out: list = field(default_factory=list)  # see select
+    by_frame: bool = False  # fit every frame, not only integrated intensities
+    blur: tuple = (0.01, 0.1, 0.3)  # mosaic, bending, part, see blur_matrix
+    path: np.ndarray | None = None  # g_x / g_y of each reflection
+    aligned: bool = False  # orientation from complete curves, see align
 
     @property
     def reflection(self):
@@ -283,10 +290,13 @@ def load(xtal, bloch, rc):
 
 
 def set_rows(data, curves):
-    """puts a list of (indices, columns frame, intensity, sigma) into data"""
+    """
+    puts a list of (indices, columns frame, intensity, sigma) into data, each
+    curve sorted by frame
+    """
     data.hkl = np.array([h for h, _ in curves])
     data.first = np.append(0, np.cumsum([len(c) for _, c in curves]))
-    rows = np.concatenate([c for _, c in curves])
+    rows = np.concatenate([c[np.argsort(c[:, 0])] for _, c in curves])
     data.frame = rows[:, 0].astype(int)
     data.counts, data.error = rows[:, 1], rows[:, 2]
 
@@ -810,6 +820,170 @@ class Comparison:
         return columns @ columns.T, (columns * residual).T
 
 
+def slopes(data, curves):
+    """derivative of curves (rows, sorted by frame) for the frame number"""
+    last = data.first[1:] - 1
+    after, before = np.arange(1, len(curves) + 1), np.arange(-1, len(curves) - 1)
+    after[last], before[data.first[:-1]] = last, data.first[:-1]
+    return (curves[after] - curves[before]) / np.maximum(
+        data.frame[after] - data.frame[before], 1)
+
+
+class FrameComparison(Comparison):
+    """
+    The same for every single frame (rc.fit_frames = 1).
+
+    Errors of the frames of one curve are not independent.  A curve has
+    rc.cred_error       a relative error of its intensity, all frames together
+    rc.position_error   an error of its position, degrees of rotation
+    rc.frame_error      an independent error of each frame, a fraction of the
+                        maximum, and the error given by PETS
+    so a curve in many frames has not more weight than one in few.  The first
+    two change a curve along itself and along its slope.  The simulated curve
+    has to be used for this: with the measured one a wrong shape can be
+    explained by a large error of the intensity, and the scale is much too low.
+
+    loose : a larger error of positions (degrees) and intensities, so that only
+        the shape of the curves matters
+    """
+
+    def __init__(self, data, rc, loose=0.0):
+        super().__init__(data, rc)
+        self.data, self.summed = data, self.measured
+        self.measured = data.counts
+        self.position = np.radians(max(rc.position_error, loose)) / abs(data.step)
+        self.relative = 0.5 if loose else rc.cred_error
+        top = np.maximum.reduceat(data.counts, data.first[:-1])
+        self.sigma = np.sqrt(data.error**2 + (
+            rc.frame_error * top[data.reflection])**2)
+        self.row_hats = self.hats[:, data.reflection]
+
+    def whitening(self, simulated):
+        """
+        A function that changes values of rows [..., n] into others that have
+        independent errors of 1: the inverse root of the covariance matrix
+        1 + A A^T for each reflection, where A has two columns
+        """
+        data, r = self.data, self.data.reflection
+        size = self.summed / np.maximum(data.total(simulated), 1e-30)
+        columns = np.array([self.relative * simulated,
+                            self.position * slopes(data, simulated)]) \
+            * size[r] / self.sigma
+        square = data.total(columns[:, None] * columns).transpose(2, 0, 1)
+        value, vector = np.linalg.eigh(square)
+        value = np.maximum(value, 1e-12)
+        # (1 - 1/sqrt(1+x)) / x
+        root = np.sqrt(1 + value)
+        middle = (vector / (root * (1 + root))[:, None]) \
+            @ vector.transpose(0, 2, 1)
+
+        def whiten(x):
+            y = x / self.sigma
+            part = data.total(columns * y[..., None, :])  # [..., 2, n]
+            part = np.einsum('nij,...jn->...in', middle, part)
+            return y - np.sum(columns * part[..., r], axis=-2)
+        return whiten
+
+    def fitted(self, simulated):
+        """the best scale for each row, whitening, differences"""
+        whiten = self.whitening(simulated)
+        target = whiten(self.measured)
+        scale = np.linalg.lstsq(whiten(self.row_hats * simulated).T, target,
+                                rcond=None)[0] @ self.row_hats
+        return scale, whiten, target - whiten(scale * simulated)
+
+    def scale(self, simulated):
+        """the best scale, for each row"""
+        return self.fitted(simulated)[0]
+
+    def misfit(self, simulated):
+        """as for integrated intensities, one value for each reflection"""
+        return self.data.total(self.fitted(simulated)[2]**2) \
+            * len(self.summed) / self.norm
+
+    def r_factors(self, simulated):
+        """R for amplitudes of the integrated intensities, and wR"""
+        f = np.sqrt(np.maximum(self.summed, 0))
+        f_c = np.sqrt(np.maximum(self.data.total(
+            self.scale(simulated) * simulated), 0))
+        return np.abs(f - f_c).sum() / f.sum(), \
+            np.sqrt(self.misfit(simulated).mean())
+
+    def r_curves(self, simulated):
+        """sum of all differences between frames, relative to the counts"""
+        return np.abs(self.measured - self.scale(simulated) * simulated).sum() \
+            / np.abs(self.measured).sum()
+
+    def equations(self, simulated, derivatives):
+        """as for integrated intensities"""
+        scale, whiten, residual = self.fitted(simulated)
+        columns = whiten(derivatives * scale)
+        base = np.linalg.qr(whiten(self.row_hats * simulated).T)[0]
+        columns = columns - (columns @ base) @ base.T
+        return columns @ columns.T / self.norm, \
+            self.data.total(columns * residual).T / self.norm
+
+
+def comparison(data, rc):
+    """for single frames or for integrated intensities"""
+    return (FrameComparison if data.by_frame else Comparison)(data, rc)
+
+
+def blur_matrix(data, mosaic, bend, part_bent):
+    """
+    A sparse matrix that changes simulated curves (rows) into those of a crystal
+    with a range of orientations, and a beam with a range of directions:
+    mosaic : half width of a Lorentzian, degrees, for tilts in all directions
+    part_bent : this part of the crystal has another range of orientations, an
+        exponential distribution about the rotation axis with a mean of
+    bend : degrees of rotation.  It gives a tail on the same side for all
+        reflections, whether they enter or leave the Ewald sphere.  Positive:
+        at later frames.  The complete distribution has its mean at 0, since a
+        constant shift belongs to the orientation.
+    """
+    n = np.diff(data.first)
+    # all pairs of rows of the same reflection
+    row = np.repeat(np.arange(len(data.frame)), np.repeat(n, n))
+    start = np.repeat(np.repeat(data.first[:-1], n), np.repeat(n, n))
+    column = start + np.arange(len(row)) - np.repeat(
+        np.append(0, np.cumsum(np.repeat(n, n))[:-1]), np.repeat(n, n))
+    away = (data.frame[row] - data.frame[column]).astype(float)
+    if data.step * bend < 0:
+        away = -away
+    width = np.radians(abs(mosaic)) / abs(data.step) * np.hypot(1, data.path)
+    width = np.maximum(width, 0.02)[data.reflection[row]]
+    tail = np.radians(abs(bend)) / abs(data.step)
+    away = away + part_bent * tail
+
+    def twice(x):
+        """second integral of the Lorentzian"""
+        x = x / width
+        return width * (x * np.arctan(x) - 0.5 * np.log1p(x**2)) / np.pi
+
+    def part(x):
+        return twice(x + 1) - 2 * twice(x) + twice(x - 1)
+
+    # both distributions are linear between frames: the mean is right, and the
+    # result is a smooth function even if a shift is a small part of a frame
+    value = part(away)
+    if tail > 1e-6:
+        q = np.exp(-1 / tail)
+        value *= 1 - part_bent * tail * (1 - q)
+        weight = part_bent * tail * (1 - q)**2
+        for lag in range(1, 200):
+            if weight < 1e-4:
+                break
+            value += weight * part(away - lag)
+            weight *= q
+    return sparse.csr_matrix((value, (row, column)), shape=(len(data.frame),) * 2)
+
+
+def blurred_rows(data, rows, blur=None):
+    """rows [..., n_rows] with the blur in data"""
+    matrix = blur_matrix(data, *(data.blur if blur is None else blur))
+    return (matrix @ rows.reshape(-1, rows.shape[-1]).T).T.reshape(rows.shape)
+
+
 def spread_thickness(t, spread):
     """
     Thicknesses and their weights for a crystal that is not flat, a normal
@@ -858,27 +1032,35 @@ def tilt_weights(tilts, width):
     return weights(g), (weights(1.01 * g) - weights(0.99 * g)) / (0.02 * width)
 
 
-def tilt_sums(here, data, thickness):
-    """integrated intensities [n_tilts, n_thickness, n]"""
+def tilt_sums(here, data, thickness, blur=True):
+    """
+    Integrated intensities [n_tilts, n_thickness, n], or those of each frame
+    [n_tilts, n_thickness, n_rows] if these are fitted
+    """
+    if data.by_frame:
+        rows = simulate(here, data, thickness, 2.0, data.tilts).astype(float)
+        return blurred_rows(data, rows) if blur else rows
     return np.array([data.total(x.astype(float)) for x in
                      simulate(here, data, thickness, 1.0, data.tilts)])
 
 
-def spread_sums(here, data, thickness, width):
+def spread_sums(here, data, thickness, width, blur=True):
     """
-    Integrated intensities [n_thickness, n] averaged over the directions of the
-    beam, and their derivatives for the width
+    Intensities as in tilt_sums [n_thickness, n] averaged over the directions of
+    the beam, and their derivatives for the width
     """
     weight, change = tilt_weights(data.tilts, width)
-    sums = tilt_sums(here, data, thickness)
+    sums = tilt_sums(here, data, thickness, blur)
     return np.tensordot(weight, sums, 1), np.tensordot(change, sums, 1)
 
 
-def simulate_at(here, data, values, t, spread, width=0.0):
+def simulate_at(here, data, values, t, spread, width=0.0, blur=None):
     """
     Integrated intensities for these variables, and their derivatives for the
     thickness and (those that are not zero) the spread of thickness and the
-    angular width of the beam
+    angular width of the beam.  If single frames are fitted the intensities are
+    those of each frame, with this blur (default data.blur), and its three
+    parameters have derivatives too.
     """
     xtal, basis, rc = here[0], here[1], here[6]
     rc.refined_variable = np.array(values, dtype=float)
@@ -886,7 +1068,7 @@ def simulate_at(here, data, values, t, spread, width=0.0):
     nodes, w = spread_thickness(t, spread)
     d_t = min(sim.THICKNESS_STEP, nodes[0] / 2)
     sums, wider = spread_sums(here, data, np.add.outer(
-        [0, -d_t, d_t], nodes).ravel(), width)
+        [0, -d_t, d_t], nodes).ravel(), width, False)
     middle, less, more = sums.reshape(3, len(nodes), -1)
     slope = (more - less) / (2 * d_t)
     easy = [(w * nodes / t) @ slope]
@@ -894,7 +1076,23 @@ def simulate_at(here, data, values, t, spread, width=0.0):
         easy.append((w * (nodes - t) / spread) @ slope)
     if width > 0:
         easy.append(w @ wider[:len(nodes)])
-    return w @ middle, np.array(easy)
+    now, easy = w @ middle, np.array(easy)
+    if not data.by_frame:
+        return now, easy
+    blur = np.array(data.blur if blur is None else blur, dtype=float)
+    change = []
+    for d in np.diag([1e-3, 1e-3, 0.01]):
+        # a bending can have both signs
+        less = np.maximum(blur - d, [1e-4, -np.inf, 0])
+        change.append((blurred_rows(data, now, blur + d)
+                       - blurred_rows(data, now, less)) / (blur + d - less).sum())
+    return blurred_rows(data, now, blur), \
+        np.concatenate((blurred_rows(data, easy, blur), change))
+
+
+def integrated(data, values):
+    """sums over the frames, if the values are those of single frames"""
+    return data.total(values) if data.by_frame else values
 
 
 def equivalents(xtal, hkl):
@@ -929,9 +1127,9 @@ def scan_thickness(here, data, scan, spread, width=0.0):
     sim.update_variables(here[0], here[1], rc)
     top = scan.max() * (1 + 3 * spread)
     grid = np.linspace(0, top, max(int(top / 50) + 1, 2))[1:]
-    sums = np.concatenate((np.zeros((1, len(data.hkl))),
-                           spread_sums(here, data, grid, width)[0]))
-    grid, compare = np.append(0, grid), Comparison(data, rc)
+    sums = spread_sums(here, data, grid, width)[0]
+    sums = np.concatenate((np.zeros((1, sums.shape[1])), sums))
+    grid, compare = np.append(0, grid), comparison(data, rc)
     result = []
     for t in scan:
         nodes, w = spread_thickness(t, spread)
@@ -951,6 +1149,7 @@ def start_refinement(here, data):
     n = len(data.hkl)
     cbed.weight = np.full(n, 1 / n)
     rc.fit_log, rc.param_log, rc.best_fit = [], [], np.inf
+    data.by_frame = bool(rc.fit_frames)
     if (rc.beam_spread > 0) != (len(data.tilts) > 1):
         data.tilts, data.blocks = beam_tilts(rc.beam_spread), None
     if data.blocks is None or bloch.strong_beam_indices is None:
@@ -958,6 +1157,11 @@ def start_refinement(here, data):
         choose_beams(here, data, rc.min_strong_beams, 1.0, data.tilts.max())
         bloch.strong_beam_indices = []  # None: choose them again
     rc.best_t = 0
+    if data.by_frame:
+        data.path = path_ratio(here, data)
+        if not data.aligned:
+            t = rc.thickness[len(rc.thickness) // 2]
+            align(here, data, t, rc.thickness_spread, rc.beam_spread)
     if len(rc.thickness) > 1:
         foms = scan_thickness(here, data, rc.thickness, rc.thickness_spread,
                               rc.beam_spread)
@@ -970,6 +1174,70 @@ def start_refinement(here, data):
         find_width(here, data)
 
 
+def path_ratio(here, data):
+    """how much a tilt at right angles to the rotation axis moves each curve"""
+    g = deviation(here[0], here[4], data, data.hkl, data.centre)[1]
+    return g[:, 0] / np.where(np.abs(g[:, 1]) < 1e-6, 1e-6, g[:, 1])
+
+
+def align(here, data, t, spread, width=0.0):
+    """
+    The blur of the curves, and a better orientation from complete curves: the
+    centroid of a curve is not at the Bragg position if the curve is not
+    symmetrical, because of dynamical diffraction or a bent crystal.  Each
+    simulated curve is moved to agree with the experimental one, and this gives
+    the Bragg positions for refine_orientation.  First only the shapes of the
+    curves are compared, as wrong positions would give a wrong blur.
+    """
+    xtal, bloch, rc = here[0], here[4], here[6]
+    sim.update_variables(xtal, here[1], rc)
+    nodes, w = spread_thickness(t, spread)
+    final, best = FrameComparison(data, rc), (np.inf,)
+    for cycle, loose in enumerate((10, 5, 2, 1, 1)):
+        # a frame is typically a part of the width of a curve
+        compare = FrameComparison(data, rc, loose * abs(np.degrees(data.step)) / 10)
+        rows = w @ spread_sums(here, data, nodes, width, False)[0]
+
+        def limited(p):
+            return (min(abs(p[0]), WIDEST), float(np.clip(p[1], -WIDEST, WIDEST)),
+                    float(np.clip(p[2], 0, 1)))
+
+        def cost(p, rows=rows, compare=compare):
+            return compare.misfit(blurred_rows(data, rows, limited(p))).mean()
+
+        start = [data.blur] if cycle else [(0.01, 0.1, 0.4), (0.01, -0.1, 0.4)]
+        found = min((minimize(cost, p, method='Nelder-Mead', options=dict(
+            xatol=1e-3, fatol=1e-5, maxiter=80, initial_simplex=np.array(p)
+            + [[0, 0, 0], [0.01, 0, 0], [0, 0.04, 0], [0, 0, 0.15]]))
+            for p in start), key=lambda x: x.fun)
+        data.blur = tuple(float(x) for x in limited(found.x))
+        curves = blurred_rows(data, rows)
+        fom = final.misfit(curves).mean()
+        print(f"  Orientation from complete curves, cycle {cycle}: figure of merit "
+              f"{100*fom:.3f}%, mosaic {data.blur[0]:.4f}, bending "
+              f"{data.blur[1]:.4f} degrees for {100*data.blur[2]:.0f}%")
+        if fom < best[0]:
+            best = fom, data.blur, np.copy(data.turn), np.copy(data.centre)
+        if cycle == 4:
+            break
+        curves = curves * compare.scale(curves)
+        shift, change = np.zeros(len(data.hkl)), slopes(data, curves)
+        for i in range(len(shift)):
+            k = slice(data.first[i], data.first[i+1])
+            a = np.linalg.lstsq((np.array([curves[k], -change[k]])
+                                 / final.sigma[k]).T,
+                                data.counts[k] / final.sigma[k], rcond=None)[0]
+            shift[i] = np.clip(a[1] / max(a[0], 0.2), -1, 1)
+        # calculated position + shift
+        data.centre = data.centre + bragg_error(xtal, bloch, data)[1] + shift
+        refine_orientation(xtal, bloch, data, rc.orientation_window)
+    _, data.blur, data.turn, data.centre = best
+    data.path, data.aligned = path_ratio(here, data), True
+    error = np.abs(bragg_error(xtal, bloch, data)[0])
+    print(f"  Error of the positions {np.median(error):.4f} degrees, 90% below "
+          f"{np.percentile(error, 90):.4f}")
+
+
 def find_width(here, data):
     """
     The best angular width of the beam for the present structure and thickness.
@@ -980,7 +1248,7 @@ def find_width(here, data):
     for _ in range(4):
         nodes, w = spread_thickness(rc.thickness[rc.best_t], rc.thickness_spread)
         sums = np.tensordot(tilt_sums(here, data, nodes), w, (1, 0))
-        compare, now = Comparison(data, rc), np.degrees(data.tilts.max()) / TILTS[-1]
+        compare, now = comparison(data, rc), np.degrees(data.tilts.max()) / TILTS[-1]
         widths = now * np.geomspace(0.25, 4, 81)
         foms = [compare.misfit(tilt_weights(data.tilts, x)[0] @ sums).mean()
                 for x in widths]
@@ -996,34 +1264,42 @@ def find_width(here, data):
 def refine(here, data, max_cycles=30):
     """
     Refines all variables, the thickness, its spread and the angular width of
-    the beam together by least squares (Levenberg-Marquardt) on the integrated intensities.  As in
+    the beam together by least squares (Levenberg-Marquardt) on the integrated
+    intensities, or on every frame if rc.fit_frames = 1.  As in
     sim.refine_together the derivatives are calculated at the start and at the
     end, and corrected after each step in between.
     """
     xtal, basis, _, _, _, cbed, rc = here
-    compare = Comparison(data, rc)
+    compare = comparison(data, rc)
     group = equivalents(xtal, data.hkl)
     n_v, n_s = rc.n_variables, int(rc.thickness_spread > 0)
     n_b = int(rc.beam_spread > 0)
     t, spread, width = (float(x) for x in (
         rc.thickness[rc.best_t], rc.thickness_spread, rc.beam_spread))
     best = np.array(rc.refined_variable, dtype=float)
-    now, easy = simulate_at(here, data, best, t, spread, width)
+    blur = np.array(data.blur)
+    now, easy = simulate_at(here, data, best, t, spread, width, blur)
     fom = compare.misfit(now).mean()
 
     def text(simulated):
         r, wr = compare.r_factors(simulated)
-        return f"R = {100*r:.2f}%, wR = {100*wr:.2f}%"
+        return f"R = {100*r:.2f}%, wR = {100*wr:.2f}%" + (
+            f", R of the curves = {100*compare.r_curves(simulated):.2f}%"
+            if data.by_frame else "")
 
     def rest():
         return f"  Thickness {t/10:.2f} +/- {sigma[n_v]/10:.2f} nm" + (
             f", spread {100*spread:.1f} +/- {100*sigma[n_v+1]:.1f}%"
             if n_s else "") + (
             f"\n  Angular width of the beam {width:.4f} +/- "
-            f"{sigma[n_v+n_s+1]:.4f} degrees" if n_b else "")
+            f"{sigma[n_v+n_s+1]:.4f} degrees" if n_b else "") + (
+            f"\n  Mosaic {blur[0]:.4f} +/- {sigma[-3]:.4f}, bending "
+            f"{blur[1]:.4f} +/- {sigma[-2]:.4f} degrees for {100*blur[2]:.0f} +/- "
+            f"{100*sigma[-1]:.0f}% of the crystal" if data.by_frame else "")
 
     print(f"  At the start: figure of merit {100*fom:.3f}%, {text(now)}, "
-          f"{len(now)} reflections")
+          f"{len(data.hkl)} reflections"
+          + (f", {len(now)} frames of them" if data.by_frame else ""))
     sim.print_values(basis, rc, best)
     raw, damping, small = None, 1e-3, 0.2 * abs(rc.precision)
     for _ in range(max_cycles):
@@ -1038,8 +1314,8 @@ def refine(here, data, max_cycles=30):
                 if np.any(sim.within_limits(basis, rc, trial) != trial):
                     d = -d
                     trial[i] = best[i] + d
-                raw[i] = (simulate_at(here, data, trial, t, spread, width)[0]
-                          - now) / d
+                raw[i] = (simulate_at(here, data, trial, t, spread, width,
+                                      blur)[0] - now) / d
         rc.refined_variable = np.copy(best)
         sim.update_variables(xtal, basis, rc)
         derivatives = np.concatenate((raw, easy))
@@ -1057,7 +1333,13 @@ def refine(here, data, max_cycles=30):
             s_new = float(np.clip(spread + step[n_v+1], 0.01, 0.6)) if n_s else 0
             b_new = float(np.clip(width + step[n_v+n_s+1], width / 3, 3 * width)
                           ) if n_b else 0.0
-            new, easy_new = simulate_at(here, data, trial, t_new, s_new, b_new)
+            blur_new = blur if not data.by_frame else np.array([
+                np.clip(blur[0] + step[-3], blur[0] / 3,
+                        min(3 * blur[0] + 0.005, WIDEST)),
+                np.clip(blur[1] + np.clip(step[-2], -0.1, 0.1), -WIDEST, WIDEST),
+                np.clip(blur[2] + step[-1], 0, 1)])
+            new, easy_new = simulate_at(here, data, trial, t_new, s_new, b_new,
+                                        blur_new)
             result = compare.misfit(new).mean()
             if result <= fom:
                 accepted = True
@@ -1071,8 +1353,8 @@ def refine(here, data, max_cycles=30):
         if accepted:
             sim.correct_derivatives(sigma[:n_v], raw, step[:n_v], new - now
                                     - step[n_v:] @ easy)
-            best, t, spread, width, now, easy, fom = \
-                trial, t_new, s_new, b_new, new, easy_new, result
+            best, t, spread, width, blur, now, easy, fom = \
+                trial, t_new, s_new, b_new, blur_new, new, easy_new, result
             damping = max(damping / 10, 1e-6)
             rc.fit_log.append(fom)
             rc.param_log.append(np.copy(best))
@@ -1104,7 +1386,7 @@ def refine(here, data, max_cycles=30):
     rc.refined_variable_sigma, rc.thickness_sigma = sigma[:n_v], sigma[n_v]
     rc.refined_thickness, rc.thickness_spread = t, spread
     rc.spread_sigma = sigma[n_v+1] if n_s else 0.0
-    rc.beam_spread = width
+    rc.beam_spread, data.blur = width, tuple(blur)
     rc.beam_sigma = sigma[n_v+n_s+1] if n_b else 0.0
     rc.best_var, rc.best_fit = np.copy(best), fom
     rc.pattern_fom = compare.misfit(now)
@@ -1112,7 +1394,7 @@ def refine(here, data, max_cycles=30):
     inverse = np.linalg.pinv(matrix, hermitian=True)
     rc.specific = 1 / np.sqrt(np.maximum(
         np.diag(matrix) * np.diag(inverse), 1))[:n_v]
-    data.simulated = now * compare.scale(now)
+    data.simulated = integrated(data, now * compare.scale(now))
     print(rest())
     nothing = [name for name, x in zip(st.variable_names(basis, rc)[0],
                                        np.diag(matrix)) if x < 1e-12]
@@ -1177,10 +1459,15 @@ def blurred(data, g, rows, constant, mosaic):
 def fit_curves(here, data, strongest=150):
     """
     Finds the width of the rocking curves, from the strongest reflections.  It
-    is not used in the refinement.  Returns the constant part (1/Angstrom) and
+    is not used in the refinement, but if single frames are fitted it is
+    already known.  Returns the constant part (1/Angstrom) and
     the angle (degrees), see blurred, and all curves on the scale of the experiment.
     """
     xtal, bloch, rc = here[0], here[4], here[6]
+    if data.by_frame:
+        now = simulate_at(here, data, rc.refined_variable, rc.refined_thickness,
+                          rc.thickness_spread, rc.beam_spread)[0]
+        return 0.0, data.blur[0], now * comparison(data, rc).scale(now)
     nodes, w = spread_thickness(rc.refined_thickness, rc.thickness_spread)
     # single frames need more angles
     rows = w @ simulate(here, data, nodes, 2.0,
@@ -1295,11 +1582,13 @@ def run(here):
     if rc.refine_mode == 'S':
         now, _ = simulate_at(here, data, [], rc.thickness[rc.best_t],
                              rc.thickness_spread, rc.beam_spread)
-        compare = Comparison(data, rc)
-        data.simulated = now * compare.scale(now)
+        compare = comparison(data, rc)
+        data.simulated = integrated(data, now * compare.scale(now))
         rc.refined_thickness = rc.thickness[rc.best_t]
         r, wr = compare.r_factors(now)
-        print(f"Simulation: R = {100*r:.2f}%, wR = {100*wr:.2f}%")
+        print(f"Simulation: R = {100*r:.2f}%, wR = {100*wr:.2f}%" + (
+            f", R of the curves = {100*compare.r_curves(now):.2f}%"
+            if data.by_frame else ""))
         data.width = fit_curves(here, data)
         save(here, data, data.width[2])
         if rc.plot_curves:

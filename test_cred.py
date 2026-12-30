@@ -145,14 +145,15 @@ def beam_directions(width, n=60):
 
 
 def simulated_data(make, tmp_path, turn=None, noise=0.0, thickness=400.0,
-                   change=None, blur=0.01, beam=0.0, **settings):
+                   change=None, blur=0.01, beam=0.0, sampling=1.0,
+                   **settings):
     """writes simulated data for the structure in CIF, after change(here)"""
     here = prepared(make(**settings))
     if change:
         change(here)
     data = crossings(here, empty_data(here, turn))
     rows = 1e6 * cred.simulate(
-        here, data, thickness, 1.0, beam_directions(beam)
+        here, data, thickness, sampling, beam_directions(beam)
         )[:, 0].astype(float).mean(axis=0)
     # curves of real crystals are broad
     g = cred.deviation(here[0], here[4], data, data.hkl, data.centre)[1]
@@ -428,6 +429,138 @@ def test_equations_of_the_misfit(make):
         change = [compare.misfit(i_0 + x * d[k]).mean() for x in (1e-4, -1e-4)]
         assert np.isclose(-(change[0] - change[1]) / 2e-4,
                           2 * vector[:, k].sum(), rtol=1e-3)
+
+
+def frame_data(here):
+    """complete curves for tests of single frames"""
+    data = crossings(here, empty_data(here), half=6)
+    data.by_frame, data.path = True, cred.path_ratio(here, data)
+    return data
+
+
+def test_blur_of_the_curves(make):
+    here = prepared(make())
+    data = frame_data(here)
+    peak = np.zeros(len(data.frame))
+    middle = (data.first[:-1] + data.first[1:]) // 2
+    peak[middle] = 1.0
+    away = data.frame - data.frame[middle][data.reflection]
+    # nothing changes without blur, and a Lorentzian with linear interpolation
+    assert np.allclose(cred.blurred_rows(data, peak, (1e-9, 0.1, 0.0)), peak,
+                       atol=0.1)
+    width = np.radians(0.1) / data.step * np.hypot(1, data.path)
+    x = np.tan(np.pi * ((np.arange(20000) + 0.5) / 20000 - 0.5))
+    curve = cred.blurred_rows(data, peak, (0.1, 0.1, 0.0))
+    for i in (0, 9):
+        k = slice(data.first[i], data.first[i+1])
+        right = [np.maximum(1 - np.abs(width[i] * x - a), 0).mean()
+                 for a in away[k]]
+        assert np.allclose(curve[k], right, atol=1e-3)
+    for bend in (0.2, -0.2):
+        curve = cred.blurred_rows(data, peak, (0.0005, bend, 0.4))
+        assert np.allclose(data.total(curve), 1, atol=0.03)
+        assert np.abs(data.total(curve * away)).max() < 0.15  # no shift
+        third = data.total(curve * away**3)
+        assert np.all(third * bend > 0)  # tail for both directions
+    # a smooth function of the bending
+    x = [cred.blurred_rows(data, peak, (0.01, b, 0.4)) for b in (-1e-3, 0, 1e-3)]
+    assert np.abs(x[0] - x[1]).max() < 0.02 and np.abs(x[2] - x[1]).max() < 0.02
+
+
+def test_errors_of_single_frames(make):
+    """the same as with the complete covariance matrix"""
+    here = prepared(make(scale_points=2, fit_frames=1))
+    rc = here[6]
+    data = frame_data(here)
+    rng = np.random.default_rng(0)
+    rows = cred.blurred_rows(data, cred.simulate(here, data, 400.0, 2.0)[0].astype(
+        float), (0.05, 0.1, 0.3))
+    data.counts = 1e6 * rows * rng.normal(1, 0.05, len(rows))
+    data.error = np.full(len(rows), 1e6 * rows.max() * 1e-3)
+    compare = cred.comparison(data, rc)
+    whiten = compare.whitening(rows)
+    x = rng.normal(size=(2, len(rows)))
+    white = whiten(x)
+    slope = cred.slopes(data, rows)
+    for i in (0, 7):
+        k = slice(data.first[i], data.first[i+1])
+        assert np.allclose(slope[k], np.gradient(rows[k]))
+        size = data.counts[k].sum() / rows[k].sum()
+        u = size * rc.cred_error * rows[k]
+        v = size * rc.position_error / STEP * slope[k]
+        matrix = np.diag(data.error[k]**2 + (
+            rc.frame_error * data.counts[k].max())**2) \
+            + np.outer(u, u) + np.outer(v, v)
+        assert np.allclose(white[:, k] @ white[:, k].T,
+                           x[:, k] @ np.linalg.inv(matrix) @ x[:, k].T)
+    # the scale is right, even if the shape is wrong
+    assert np.allclose(compare.scale(rows), 1e6, rtol=0.02)
+    wrong = cred.blurred_rows(data, rows, (0.1, 0.0, 0.0))
+    ratio = data.total(wrong).sum() / data.total(rows).sum()
+    assert np.allclose(compare.scale(wrong), 1e6 / ratio, rtol=0.3)
+    # one value for each reflection, and the derivative of the figure of merit
+    assert len(compare.misfit(rows)) == len(data.hkl)
+    d = rows * np.repeat(rng.normal(size=len(data.hkl)), np.diff(data.first))
+    _, vector = compare.equations(rows, d[None])
+    more, less = (compare.misfit(rows + 1e-4 * s * d).mean() for s in (1, -1))
+    assert np.isclose(-(more - less) / 2e-4, 2 * vector.sum(), rtol=0.05)
+
+
+def test_derivatives_of_single_frames(make):
+    here = make(refine_mode='D', thickness_spread=0.15, fit_frames=1)
+    prepared(here)
+    data = frame_data(here)
+    b = here[6].refined_variable
+    p = np.array([400.0, 0.15, 0.03, 0.1, 0.3])
+
+    def at(p):
+        return cred.simulate_at(here, data, b, p[0], p[1], 0.0, p[2:])
+    now, easy = at(p)
+    assert len(now) == len(data.frame) and len(easy) == 5
+    for k, d in enumerate((2.0, 0.005, 5e-4, 5e-4, 5e-3)):
+        step = d * (np.arange(5) == k)
+        difference = (at(p + step)[0] - at(p - step)[0]) / (2 * d)
+        assert np.allclose(easy[k], difference,
+                           atol=0.03 * np.abs(difference).max())
+
+
+def test_refinement_of_single_frames(make, tmp_path, capsys):
+    """
+    Known answer, with a bent crystal, a wobble of the stage and noise.  The
+    width and the tail of the curves are found too.
+    """
+    true = simulated_data(make, tmp_path, wobble(), noise=0.1, thickness=430.0,
+                          blur=0.0, sampling=4.0)
+    here = prepared(make())
+    true.counts = np.concatenate([c[:, 1] for _, c in cred.read_profiles(
+        tmp_path / "curves.dat")])
+    true.path = cred.path_ratio(here, true)
+    size = np.maximum.reduceat(true.counts, true.first[:-1])
+    rng = np.random.default_rng(1)
+    rows = cred.blurred_rows(true, true.counts, (0.03, 0.25, 0.4)) \
+        + 0.01 * size[true.reflection] * rng.normal(size=len(true.counts))
+    write_profiles(tmp_path / "curves.dat", [
+        (true.hkl[i], true.frame[k], rows[k], true.error[k])
+        for i in range(len(true.hkl))
+        for k in [slice(true.first[i], true.first[i+1])]])
+    cif = CIF.replace("0.5 0.5 0.52 1 0.4", "0.5 0.5 0.51 1 0.4")
+    here = make(cif=cif, refine_mode='BD', atomic_sites=[2],
+                initial_thickness=350.0, final_thickness=501.0,
+                delta_thickness=50.0, orientation_window=15, fit_frames=1,
+                frame_error=0.01)
+    data = cred.run(here)
+    rc = here[6]
+    assert abs(rc.refined_thickness - 430) < 10
+    assert abs(rc.best_var[0] - 0.52) < 0.002 and abs(rc.best_var[1] - 0.4) < 0.05
+    assert np.allclose(data.blur, (0.03, 0.25, 0.4), atol=(0.008, 0.06, 0.08))
+    assert len(data.simulated) == len(data.hkl) == len(rc.pattern_fom)
+    error = np.abs(cred.bragg_error(here[0], here[4], data)[0])
+    assert np.median(error) < 0.01
+    assert "R of the curves" in capsys.readouterr().out
+    folder = os.path.join(rc.path, sim.output_names(here[0], rc)[1])
+    table = np.loadtxt(next(os.path.join(folder, f) for f in os.listdir(folder)
+                            if f.endswith("curves.txt")))
+    assert np.abs(table[:, 4] - table[:, 6]).sum() < 0.1 * np.abs(table[:, 4]).sum()
 
 
 def test_thickness_derivatives(make):

@@ -96,6 +96,9 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 | `beam_spread` | Angular spread of the beam: half width at half maximum of a Lorentzian, in degrees. A value above 0, e.g. 0.02, is a starting value and is refined. Default 0, a parallel beam. Takes about 9 times longer |
 | `scale_points` | The scale of the simulation is linear between this number of points in the rotation, for an illuminated volume that changes. Default 1 = constant |
 | `cred_error` | Relative error of an intensity, in addition to the sigma of PETS, default 0.05 |
+| `fit_frames` | 1 = compare every frame of each rocking curve. Default 0, only integrated intensities |
+| `frame_error` | With `fit_frames`: error of each frame, relative to the maximum of its curve, default 0.03 |
+| `position_error` | With `fit_frames`: error of the position of a curve, in degrees of rotation, default 0.01 |
 | `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
 | `plot_curves` | Writes `*_rocking_curves.pdf`, with simulated and observed rocking curves of every reflection, in this order: `'frame'`, `'hkl'`, `'intensity'` or `'misfit'` (worst first). Default `''`, no plot. Also for `refine_mode = 'S'`. Reflections that were not used are at the end |
 
@@ -116,6 +119,16 @@ small random errors of the orientation have nearly the same effect, so the width
 *R* for amplitudes and *wR* are printed too. The width of the rocking curves is found at the
 end, with a Lorentzian, only for the graphs. It does not affect the refinement. With `beam_spread = 0` its angle is a good
 starting value for `beam_spread`; otherwise it is only what is needed in addition to `beam_spread`, and should be small. `*_curves.txt` has all curves.
+
+**Single frames.** With `fit_frames = 1` the figure of merit is for complete rocking curves. Their shape depends on the
+thickness and on strong structure factors, and is lost in an integrated intensity. The errors of the frames in a curve
+are not independent: each curve has an error of its intensity (`cred_error`) and position (`position_error`), and each
+frame has one of its own (`frame_error`), so a curve in many frames does not count more. The orientation is refined
+again by moving complete simulated curves, as the centroid of an unsymmetrical curve is not at the Bragg position.
+Curves are broadened with three parameters, which are refined: the width of a Lorentzian (mosaic spread and beam
+divergence), and an exponential distribution of orientations about the rotation axis for a part of the crystal. This
+gives a tail on the same side of all curves, as for a bent crystal. *R of the curves* is the sum of all differences
+between frames, relative to the counts.
 
 The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
 
@@ -614,6 +627,14 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `tilt_sums` | Integrated intensities for each tilt |
 | `spread_sums` | Integrated intensities averaged over the directions of the beam |
 | `find_width` | The best angular width of the beam, from one simulation |
+| `FrameComparison` | The same for every frame of the rocking curves, with errors that the frames of a curve have in common |
+| `comparison` | One of these two |
+| `slopes` | Derivative of the curves for the frame number |
+| `blur_matrix` | Changes simulated curves into those of a crystal with a range of orientations, including a bent part |
+| `blurred_rows` | The curves after this |
+| `path_ratio` | How much a tilt at right angles to the rotation axis moves each curve |
+| `align` | The blur, and a better orientation from complete curves |
+| `integrated` | Sums over the frames, if single frames are fitted |
 | `spread_thickness` | Thicknesses and their weights for a crystal that is not flat |
 | `simulate_at` | Integrated intensities for a set of variables, and the derivatives for thickness, its spread and the width of the beam |
 | `equivalents` | A number for each group of reflections equivalent by symmetry |
