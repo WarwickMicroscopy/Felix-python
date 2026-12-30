@@ -152,18 +152,21 @@ def set_up_variables(xtal, basis, rc):
             moves = px.allowed_moves(xtal, basis.atom_position[i])
             if len(moves) == 0:
                 print(f"  Atom {i}, {basis.atom_label[i]}, has no free coordinates")
-            for v in moves:
-                if rc.fix_along_beam and along_beam(xtal, v):
+            if rc.fix_along_beam:
+                seen = moves_across_beam(xtal, moves)
+                if len(seen) < len(moves):
                     print(f"  Atom {i}, {basis.atom_label[i]}: not refining the "
                           "coordinate along the beam")
-                else:
-                    add(basis.atom_position[i] @ v, 20, i, v)
+                moves = seen
+            for v in moves:
+                add(basis.atom_position[i] @ v, 20, i, v)
         # in polar space groups moving all atoms together changes nothing, so
         # one of them has to stay where it is
         if set(basis.mult_occ[sites]) == set(basis.mult_occ):
-            for axis in px.row_reduce(xtal.symmetry_matrix.mean(axis=0).T)[0]:
-                if rc.fix_along_beam and along_beam(xtal, axis):
-                    continue  # nothing moves that way
+            axes = px.row_reduce(xtal.symmetry_matrix.mean(axis=0).T)[0]
+            if rc.fix_along_beam:  # nothing moves that way
+                axes = moves_across_beam(xtal, axes)
+            for axis in axes:
                 axis = axis / np.linalg.norm(axis)
                 overlap = [abs(v[3] @ axis) if v[1] == 20 else 0
                            for v in variables]
@@ -195,9 +198,10 @@ def set_up_variables(xtal, basis, rc):
                 print(f"  Atom {i}, {basis.atom_label[i]}, has the U_ij of "
                       "another site (equal_b)")
                 continue
-            for k, matrix in px.allowed_u(xtal, basis.atom_position[i]):
-                if rc.fix_along_beam and not vibrates_in_plane(xtal, matrix):
-                    continue
+            tensors = px.allowed_u(xtal, basis.atom_position[i])
+            if rc.fix_along_beam:
+                tensors = u_across_beam(xtal, tensors)
+            for k, matrix in tensors:
                 a, b = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))[k]
                 add(basis.u_aniso[i, a, b], 23 + k, i, matrix)
     if 'F' in mode:
@@ -257,33 +261,70 @@ def set_up_variables(xtal, basis, rc):
             sim.print_current_var(xtal, basis, rc, i)
 
 
-def along_beam(xtal, v):
+def seen_across_beam(moves, size, effect):
     """
-    True if the direction v (fractional coordinates) is that of the beam, for
-    the atom in felix.cif and for all of its equivalents.  (In a cubic crystal
-    along [111] one atom moves along the beam, but the others don't.)
+    Leaves out the changes that can't be seen along the beam, which may be a
+    combination of the variables: with the beam along [110] neither x nor y is
+    along it, but x + y is.
+
+    moves : the variables, one in each row
+    size : the same changes in Angstroms, in the microscope frame
+    effect : what can be seen of them, for the atom in felix.cif and all of its
+        equivalents.  (In a cubic crystal along [111] one atom moves along the
+        beam, but the others don't.)
+
+    Variables that have no effect on their own are left out.  If there is still
+    a combination without effect, the others are replaced by the combinations
+    at right angles to it.
     """
+    alone = np.linalg.norm(effect, axis=1) >= 0.01 * np.linalg.norm(size, axis=1)
+    moves, size, effect = moves[alone], size[alone], effect[alone]
+    if len(moves) == 0:
+        return moves
+    r = np.linalg.inv(np.linalg.qr(size.T)[1])
+    _, s, v = np.linalg.svd((effect.T @ r))
+    n = np.count_nonzero(s >= 0.01)
+    return moves if n == len(moves) else v[:n] @ r.T @ moves
+
+
+def moves_across_beam(xtal, moves):
+    """the moves (fractional coordinates) that are not along the beam"""
+    if len(moves) == 0:  # an atom at a fixed position, or no polar axis
+        return moves
     direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
-    v = np.array([direct @ m @ v for m in xtal.symmetry_matrix])
-    return bool(np.all(np.linalg.norm(v[:, :2], axis=1)
-                       < 0.01 * np.linalg.norm(v, axis=1)))
+    effect = np.einsum('ij,mjk,nk->nmi', direct, xtal.symmetry_matrix,
+                       moves)[:, :, :2]
+    effect = effect.reshape(len(moves), -1) / np.sqrt(len(xtal.symmetry_matrix))
+    seen = seen_across_beam(moves, moves @ direct.T, effect)
+    return px.right_angles(seen) if len(seen) else seen
 
 
-def vibrates_in_plane(xtal, matrix):
+def u_across_beam(xtal, tensors):
     """
-    False if this component of U_ij only changes the vibration along the
-    beam, for the atom in felix.cif and all of its equivalents
+    Leaves out the components of U_ij that only change the vibration along the
+    beam.  Takes and returns a list like that of px.allowed_u.
     """
+    if not tensors:
+        return tensors
     # U_ij refers to the axes a* a etc., so that h U h.T is (2 pi g.u)^2 / 2
     stars = np.column_stack((xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m))
     direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
     to_microscope = direct * np.linalg.norm(stars, axis=0)
-    for m in xtal.symmetry_matrix:
-        a = direct @ m @ np.linalg.solve(direct, to_microscope)
-        u = a @ matrix @ a.T
-        if np.abs(u[:2, :2]).max() > 1e-6 * np.abs(u).max():
-            return True
-    return False
+    index = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
+    a = direct @ xtal.symmetry_matrix @ np.linalg.inv(direct) @ to_microscope
+    u = np.array([m for _, m in tensors])
+    size = (to_microscope @ u @ to_microscope.T).reshape(len(u), -1)
+    effect = np.einsum('mij,njk,mlk->nmil', a, u, a)[:, :, :2, :2]
+    effect = effect.reshape(len(u), -1) / np.sqrt(len(a))
+    moves = np.array([[m[i] for i in index] for m in u])
+    seen = seen_across_beam(moves, size, effect)
+    result = []
+    for row, k in zip(*px.row_reduce(seen)):
+        matrix = np.zeros((3, 3))
+        for value, (i, j) in zip(row, index):
+            matrix[i, j] = matrix[j, i] = value
+        result.append((k, matrix))
+    return result
 
 
 def warn(rc, text):

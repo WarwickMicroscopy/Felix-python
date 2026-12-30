@@ -1,7 +1,8 @@
 # How to refine a structure with Felix
 
 This is a general procedure. Nothing in it depends on one material. The parts where you have to
-decide something are marked **You decide**.
+decide something are marked **You decide**. For other kinds of data see [cRED](#continuous-rotation-data-cred) and
+[electron channelling patterns](#electron-channelling-patterns).
 
 ## What you need
 
@@ -238,7 +239,7 @@ patterns were made with a fixed axial ratio or angle, that is what will be found
 ## Continuous rotation data (cRED)
 
 Process the data with PETS2 as usual, and export the file for dynamical refinement (`.cif_pets`) and the
-reflection profiles. Then, in a new folder outside the Felix folder:
+reflection profiles. Then, in a copy of [examples/cRED](../examples/cRED) outside the Felix folder:
 
 0. **Check the integration in PETS.** The `reflection size` has to be larger than the spots, with all of their tails. If
    it is too small, the part that is lost is different for each reflection, and no refinement can correct this. Integrate
@@ -269,6 +270,52 @@ reflection profiles. Then, in a new folder outside the Felix folder:
 
 The uncertainties come from the scatter between groups of equivalent reflections. Systematic errors, for example
 of the intensities from PETS or diffuse scattering, are not included.
+
+## Electron channelling patterns
+
+For the backscattered intensity in an SEM against the direction of the beam, e.g. to choose the tilt for ECCI. This is a
+simulation only. The settings and the model are described in the [reference](reference.md#electron-channelling-patterns).
+
+1. **Copy [examples/ECCI](../examples/ECCI)** to a new folder outside the Felix folder. Put in your own `felix.cif`, and change
+   the crystal and microscope settings in `felix.inp`.
+2. **Check the displacement parameters** in the `.cif`. They change the contrast directly. The column has to be what its name
+   says: *B* = 8π²*U*, so *B* values in a column called `U_iso` make the vibrations far too large.
+3. **Choose the orientation.** `incident_beam_direction` and `normal` are directions in the crystal, [*uvw*], but `x_direction` is a
+   reciprocal lattice vector, (*hkl*). For a hexagonal crystal along [001], (0 1 0) and [0 1 0] are 30° apart. If
+   `x_direction` is along a mirror line only half of the pattern is calculated.
+4. **First run**: `image_radius = 30` and `g_limit = 1.2`, to check the orientation. The `.png` has the indices of the strongest bands.
+5. **Beams.** Then use `g_limit = 0`, which is 2.0 Å⁻¹, and compare with a larger value, at least in a small pattern. A small
+   `g_limit` gives the main bands but loses fine lines. Heavy atoms and low voltages need more. The time increases quickly with
+   `g_limit` and with the size of the unit cell.
+6. **Depth.** `ecp_depth = 0` calculates the mean depth. Always add one or two larger values, e.g. `[0.0, 300.0]`, which take
+   very little more time. The calculated depth is an estimate and probably on the small side. Only trust features that are
+   there for all reasonable depths.
+7. **Compare with experiment.** The `.tif` is the yield relative to no channelling, of the electrons that have contrast. A real image also
+   has a large background, so compare the pattern and not the absolute contrast. It may be rotated or a mirror image. Use
+   `ecp_blur` for the convergence of the beam.
+
+### Contrast between two domains
+
+Calculate one pattern for each domain, **with the same direction of the beam, the same surface normal and the same direction
+up in the microscope**, only written with the indices of each domain. Then the same pixel in both is the same tilt of the
+beam, and the difference divided by the mean is the contrast.
+
+For the 180° domain of a polar crystal, which is the inverted structure, there are two ways that give the same result:
+
+* change the sign of all coordinates in the `.cif` and keep `felix.inp`. This only works if the space group has the same
+  symmetry operations after an inversion; or
+* keep the `.cif` and change the sign of `incident_beam_direction`, `x_direction` and `normal`, all three. Then **flip the
+  pattern left to right**. The flip has no effect if `x_direction` is in a mirror plane that contains the beam.
+
+`incident_beam_direction` is the way the electrons travel, into the crystal. So a beam along +**c** enters through the −*c* face.
+
+Differences between domains can be much smaller than the contrast of the pattern, so they need more care: repeat them with a
+larger `g_limit` and another depth, and do not use features that change. Surface charge and relaxation of the surface are not included.
+
+### Limits of channelling patterns
+
+* The crystal is perfect: patterns, but not images of defects. A thin film on a substrate is not included.
+* Each electron contributes until its first inelastic collision. Those that still channel afterwards are left out.
 
 ## An example of `felix.inp`
 

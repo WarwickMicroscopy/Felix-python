@@ -37,6 +37,7 @@ from pylix_modules import strategy as st  # variables, stages and checks
 from pylix_modules import potential as pot  # structure factors and maps
 from pylix_modules import report  # the report, a .pdf
 from pylix_modules import cred  # continuous rotation data
+from pylix_modules import ecp  # electron channelling patterns
 from pylix_modules import pylix_dicts as fu  # dictionaries
 from pylix_modules import pylix_class as pc  # classes
 
@@ -199,6 +200,15 @@ def read_inputs(path):
         if rc.plot_curves and rc.plot_curves not in report.CURVE_ORDERS:
             raise ValueError("plot_curves must be one of "
                              + ", ".join(report.CURVE_ORDERS) + ", or ''")
+    elif rc.ecp:
+        rc.refine_mode, rc.refine_stages = 'S', []
+        # the crystal is thicker than the depth of the electrons
+        rc.initial_thickness = rc.final_thickness = rc.delta_thickness = 0.0
+        rc.image_processing = rc.correlation_type = 0
+        depths = np.ravel(rc.ecp_depth)
+        if len(depths) == 0 or min(depths) < 0 or not 0 < rc.ecp_angle < 45:
+            raise ValueError("ecp_depth has to be positive or 0, and ecp_angle "
+                             "between 0 and 45 degrees")
     else:
         px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
     if settings.get('refine_method', 1) != 1:
@@ -271,8 +281,9 @@ def read_inputs(path):
         st.set_up_variables(xtal, basis, rc)
         if not rc.cred_file:
             print(f"  Using {names[rc.correlation_type]}")
-    print(f"{rc.n_thickness} thicknesses: "
-          f"{', '.join(f'{t/10:g}' for t in rc.thickness)} nm")
+    if not rc.ecp:
+        print(f"{rc.n_thickness} thicknesses: "
+              f"{', '.join(f'{t/10:g}' for t in rc.thickness)} nm")
     return xtal, basis, cell, hkl, bloch, cbed, rc
 
 
@@ -332,6 +343,9 @@ if __name__ == '__main__':
 
         if rc.cred_file:
             cred.run(everything)
+
+        elif rc.ecp:
+            ecp.run(everything)
 
         elif 'O' in rc.refine_mode:
             print("*** Beam pool optimisation ***")
