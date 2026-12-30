@@ -289,6 +289,8 @@ def seen_across_beam(moves, size, effect):
 
 def moves_across_beam(xtal, moves):
     """the moves (fractional coordinates) that are not along the beam"""
+    if len(moves) == 0:  # an atom at a fixed position, or no polar axis
+        return moves
     direct = np.column_stack((xtal.a_vec_m, xtal.b_vec_m, xtal.c_vec_m))
     effect = np.einsum('ij,mjk,nk->nmi', direct, xtal.symmetry_matrix,
                        moves)[:, :, :2]

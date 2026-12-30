@@ -577,8 +577,18 @@ def test_fix_along_beam_combination(make, monkeypatch):
     xtal, basis, *_, rc = make(refine_mode='E', fix_along_beam=1, **zone)
     assert list(rc.refined_variable_type) == [23, 25, 27]  # U11, U33 and U13
     # all of the atoms: the polar axis z is across the beam and has to be fixed
-    *_, rc = make(refine_mode='B', fix_along_beam=1, **dict(zone, atomic_sites=[0, 1]))
+    both = dict(zone, atomic_sites=[0, 1])
+    *_, rc = make(refine_mode='B', fix_along_beam=1, **both)
     assert rc.n_variables == 2
+
+    # a space group without a polar axis, and an atom that can't move
+    text = text.replace("2 '-x,-y,z'", "2 '-x,-y,z'\n3 '-x,-y,-z'\n4 'x,y,-z'").replace(
+        "'P 1 1 2'", "'P 1 1 2/m'").replace("number 3", "number 10").replace(
+        "Pb1 Pb2+ 2 e", "Pb1 Pb2+ 4 o")
+    monkeypatch.setitem(globals(), "CIF", text)
+    for mode, n in (('B', 2), ('E', 5)):  # Ti has U11 and U33, Pb also U13
+        *_, rc = make(refine_mode=mode, fix_along_beam=1, **both)
+        assert rc.n_variables == n
 
 
 def test_limits_of_uij(make):
