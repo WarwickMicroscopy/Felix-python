@@ -197,6 +197,9 @@ def read_inputs(path):
         if used & set('HTOX'):
             raise ValueError("Refine modes H, T, O and X are for LACBED "
                              "patterns, not cRED data")
+        if rc.plot_curves and rc.plot_curves not in report.CURVE_ORDERS:
+            raise ValueError("plot_curves must be one of "
+                             + ", ".join(report.CURVE_ORDERS) + ", or ''")
     elif rc.ecp:
         rc.refine_mode, rc.refine_stages = 'S', []
         # the crystal is thicker than the depth of the electrons

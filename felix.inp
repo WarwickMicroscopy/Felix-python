@@ -128,6 +128,13 @@ Continuous rotation data, cRED (see docs/reference.md and examples).  felix.hkl 
 cred_file: the .cif_pets file of PETS2, this switches cRED on.  '' = LACBED patterns (default)
 cred_profiles: the file with rocking curves, reflprofiles_*.dat.  '' = use the intensities in
     cred_file, one virtual frame for each reflection
+cred_frames: detector frames, e.g. 'frames/*.tif', to measure the rocking curves again with the cell
+    and orientation from PETS.  '' = use the intensities from PETS (default)
+pixel_size: for cred_frames, 1/A for each pixel (aperpixel in the .pts file of PETS)
+beam_centre: for cred_frames, x and y of the direct beam, pixels.  (0, 0) = the brightest spot (default)
+spot_radius: for cred_frames, pixels.  0 = find it (default)
+cred_resolution: for cred_frames, largest |g| to measure, 1/A.  0 = as in PETS (default)
+cred_signal: for cred_frames, smallest intensity to use relative to its error (default 10)
 orientation_window: the orientation of each frame is corrected with the reflections in a rolling
     window of +/- this number of frames (default 25).  0 = one correction for all frames
 thickness_spread: start value for the standard deviation of the thickness, relative, e.g. 0.2.
@@ -137,6 +144,11 @@ beam_spread: start value for the angular spread of the beam, the half width at h
     calculation takes about 9 times longer
 scale_points: the scale is linear between this number of points in the rotation.  1 = constant (default)
 cred_error: relative error of each intensity, added to that given by PETS (default 0.05)
+fit_frames: 1 = fit every frame of the rocking curves, 0 = only integrated intensities (default)
+frame_error: for fit_frames, the error of each frame relative to the maximum of its curve (default 0.03)
+position_error: for fit_frames, the error of the position of a curve, degrees (default 0.01)
+plot_curves: *_rocking_curves.pdf with the rocking curves of all reflections, simulated and observed,
+    in the order 'frame', 'hkl', 'intensity' or 'misfit' (worst first).  '' = no (default)
 plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = the thickness along
     the beam is the same for all angles (default)
     For cRED g_limit is the largest |g| of the beams, 1/A (0 = 3.0), and min_strong_beams the number

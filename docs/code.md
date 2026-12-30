@@ -9,6 +9,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/simulate.py` | Simulation, comparison with experiment, refinement, plots |
 | `pylix_modules/strategy.py` | Choice of variables, stages, test of the indices, checks |
 | `pylix_modules/cred.py` | Continuous rotation data: orientation, simulation, refinement |
+| `pylix_modules/frames.py` | Rocking curves from the detector frames of cRED data |
 | `pylix_modules/ecp.py` | Electron channelling patterns |
 | `pylix_modules/potential.py` | Refined structure factors, maps of the potential and electron density |
 | `pylix_modules/report.py` | The report |
@@ -23,7 +24,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `docs/code.md` | This file |
 | `combine_results.py` | `python combine_results.py folder1 folder2 ...` compares the structures from several refinements, and tests if they agree, before they are combined |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
-| `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 1 minute |
+| `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 3 minutes |
 | `test_ecp.py` | Tests for channelling patterns, `python -m pytest test_ecp.py`, about 1 minute |
 
 ## `felixrefine.py`
@@ -338,6 +339,26 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `run_checks` | Does the checks in rc.checks after the last stage |
 | `judge` | Warnings that follow from the checks |
 
+## `pylix_modules/frames.py`
+
+Rocking curves from detector frames, with the unit cell and orientation of PETS.
+
+| Function | What it does |
+|---|---|
+| `Frames` | The detector frames as a sequence of arrays |
+| `each` | Applies a function to all items, in parallel |
+| `Geometry` | Position on the detector of a g-vector |
+| `direct_beam` | Centre of the brightest spot |
+| `spot_centres` | Centroids of the spots near calculated positions |
+| `find_geometry` | Finds the direction of the rotation axis, and refines the geometry |
+| `predict` | All reflections that cross the Ewald sphere, and their frames |
+| `background` | Background around each spot, without the pixels of other spots |
+| `integrate` | Counts of each reflection in each frame, and their errors |
+| `neighbours` | Counts of other reflections close to each one |
+| `find_radius` | The radius of the spots |
+| `write_profiles` | Writes rocking curves in the format of PETS |
+| `run` | Everything, called by `cred.load` |
+
 ## `pylix_modules/potential.py`
 
 Refinement of structure factors (mode A), and the difference of the potential from that of the model and of neutral atoms.
@@ -397,6 +418,8 @@ Makes the .pdf. Each page has its own function.
 | `cred_orientation_page` | Corrections of the orientation, and what is left |
 | `cred_match_page` | Observed and calculated amplitudes, and the worst reflections |
 | `cred_curves_page` | Rocking curves, experiment and simulation |
+| `curve_order`, `draw_curve` | Order of the reflections, and one graph, for `write_curves` |
+| `write_curves` | Writes \*\_rocking_curves.pdf, all rocking curves |
 | `cred_thickness_page` | Figure of merit against thickness, for ranges of \|g\| and all reflections |
 | `write_cred_report` | Writes \*\_report.pdf for cRED data |
 
@@ -413,7 +436,8 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `read_profiles` | Reads the rocking curves written by PETS2 |
 | `bragg_position` | Centroid of a rocking curve, only using the part around the maximum |
 | `crystal_orientation` | The rotation from the orthogonal frame of the crystal to that of the microscope at angle 0 |
-| `load` | Reads the data named in felix.inp |
+| `load` | Reads the data named in felix.inp, and measures the frames if there are any |
+| `load_pets` | The data as they were integrated by PETS |
 | `set_rows` | Puts a list of rocking curves into the data |
 | `usable` | True for reflections that were recorded completely |
 
@@ -453,6 +477,14 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `tilt_sums` | Integrated intensities for each tilt |
 | `spread_sums` | Integrated intensities averaged over the directions of the beam |
 | `find_width` | The best angular width of the beam, from one simulation |
+| `FrameComparison` | The same for every frame of the rocking curves, with errors that the frames of a curve have in common |
+| `comparison` | One of these two |
+| `slopes` | Derivative of the curves for the frame number |
+| `blur_matrix` | Changes simulated curves into those of a crystal with a range of orientations, including a bent part |
+| `blurred_rows` | The curves after this |
+| `path_ratio` | How much a tilt at right angles to the rotation axis moves each curve |
+| `align` | The blur, and a better orientation from complete curves |
+| `integrated` | Sums over the frames, if single frames are fitted |
 | `spread_thickness` | Thicknesses and their weights for a crystal that is not flat |
 | `simulate_at` | Integrated intensities for a set of variables, and the derivatives for thickness, its spread and the width of the beam |
 | `equivalents` | A number for each group of reflections equivalent by symmetry |

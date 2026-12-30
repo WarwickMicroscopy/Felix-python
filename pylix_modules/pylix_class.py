@@ -169,12 +169,23 @@ class RunControl:
     # continuous rotation data (cRED), see cred.py
     cred_file = ''  # .cif_pets with the orientation.  '' = LACBED patterns
     cred_profiles = ''  # .dat with rocking curves, '' = use those in cred_file
+    cred_frames = ''  # detector frames, e.g. 'frames/*.tif', see frames.py
+    pixel_size = 0.0  # of the detector, 1/A
+    beam_centre = (0.0, 0.0)  # x, y, pixels.  0, 0 = the brightest spot
+    spot_radius = 0.0  # pixels, 0 = find it
+    cred_resolution = 0.0  # 1/A, largest |g| to integrate.  0 = as in PETS
+    cred_signal = 10.0  # smallest intensity to use, in sigma
     orientation_window = 25  # frames, see cred.refine_orientation
     cred_error = 0.05  # relative error of an intensity, added to sigma
+    fit_frames = 0  # 1: fit every frame, 0: only integrated intensities
+    frame_error = 0.03  # error of a frame, relative to the largest in the curve
+    position_error = 0.01  # error of the position of a curve, degrees
     scale_points = 1  # the scale can change during the rotation, 1 = constant
     beam_spread = 0.0  # half width of the range of beam directions, degrees
     thickness_spread = 0.0  # standard deviation / thickness.  0 = one thickness
     plate = 0  # 1: the crystal is a plate with the direction normal
+    plot_curves = ''  # rocking curves of all reflections in this order:
+    #                   'frame', 'hkl', 'intensity' or 'misfit'.  '' = no
     # electron channelling patterns, see ecp.py
     ecp = 0  # 1 = calculate a channelling pattern
     ecp_angle = 10.0  # half of its width, degrees
