@@ -239,7 +239,7 @@ patterns were made with a fixed axial ratio or angle, that is what will be found
 ## Continuous rotation data (cRED)
 
 Process the data with PETS2 as usual, and export the file for dynamical refinement (`.cif_pets`) and the
-reflection profiles. Then, in a new folder outside the Felix folder:
+reflection profiles. Then, in a copy of [examples/cRED](../examples/cRED) outside the Felix folder:
 
 1. **Orientation and thickness.** Use `refine_mode = 'S'` and a range of thicknesses, e.g. 20 to 300 nm in steps of
    10 nm. Look at the error of the Bragg positions first. With the rolling window it should be a small part of the
@@ -263,27 +263,10 @@ of the intensities from PETS or diffuse scattering, are not included.
 ## Electron channelling patterns
 
 For the backscattered intensity in an SEM against the direction of the beam, e.g. to choose the tilt for ECCI. This is a
-simulation only. The settings and the model are described in the [README](../README.md#electron-channelling-patterns).
+simulation only. The settings and the model are described in the [reference](reference.md#electron-channelling-patterns).
 
-1. **Make a new folder**, outside the Felix folder, with `felix.cif` and this `felix.inp`. It is for the LiNbO<sub>3</sub>
-   structure that comes with Felix; the lines that change from one material to another are marked `#*`.
-
-   ```python
-   ecp                     = 1
-   incident_beam_direction = [1, -1, 0]        #*
-   x_direction             = [0, 0, 1]         #*
-   normal                  = [1, -1, 0]        #*
-   accelerating_voltage_kv = 20.0              #*
-   ecp_angle               = 7.0
-   ecp_depth               = [0.0, 300.0]
-   ecp_blur                = 0.05
-   image_radius            = 100
-   g_limit                 = 1.2
-   scatter_factor_method   = 0
-   absorption_method       = 2
-   debye_waller_constant   = 0.5
-   ```
-
+1. **Copy [examples/ECCI](../examples/ECCI)** to a new folder outside the Felix folder. Put in your own `felix.cif`, and change
+   the crystal and microscope settings in `felix.inp`.
 2. **Check the displacement parameters** in the `.cif`. They change the contrast directly. The column has to be what its name
    says: *B* = 8π²*U*, so *B* values in a column called `U_iso` make the vibrations far too large.
 3. **Choose the orientation.** `incident_beam_direction` and `normal` are directions in the crystal, [*uvw*], but `x_direction` is a

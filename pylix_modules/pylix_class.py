@@ -85,7 +85,7 @@ class RunControl:
     All other attributes are populated from felix.inp.
     """
     # control
-    write_flag = None
+    write_flag = 0
     scatter_factor_method = None
     holz_flag = None
     absorption_method = None

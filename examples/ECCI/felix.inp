@@ -1,0 +1,22 @@
+# Electron channelling pattern of silicon along [001], for ECCI in an SEM.  Needs only felix.cif
+# All settings are explained in felix.inp in the main folder
+
+ecp                     = 1             # a channelling pattern
+
+# crystal
+incident_beam_direction = [0, 0, 1]     # [uvw], the way the electrons travel
+x_direction             = [1, 0, 0]     # (hkl), a reciprocal lattice vector, points up
+normal                  = [0, 0, 1]     # [uvw], surface normal, into the crystal
+debye_waller_constant   = 0.5           # only for atoms without B or U in felix.cif
+
+# microscope
+accelerating_voltage_kv = 20.0
+ecp_angle               = 10.0          # half the width of the pattern, degrees
+ecp_blur                = 0.05          # spread of the beam directions, degrees
+image_radius            = 100           # half the width of the pattern, pixels
+
+# calculation
+ecp_depth               = [0.0, 500.0]  # mean depths, Angstroms.  0 = calculate it
+g_limit                 = 1.2           # largest |g|, 1/Angstrom.  0 = 2.0, sharper lines but slower
+scatter_factor_method   = 0             # Kirkland
+absorption_method       = 2             # Bird & King

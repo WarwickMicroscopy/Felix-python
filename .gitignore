@@ -1,4 +1,5 @@
 __pycache__/
 *.py[cod]
-# results of the example
+# results of the examples
 /LiNbO3/
+/examples/*/Si/

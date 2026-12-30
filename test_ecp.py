@@ -4,7 +4,6 @@ Tests for electron channelling patterns:   python -m pytest test_ecp.py
 """
 import os
 import shutil
-import textwrap
 
 import numpy as np
 import pytest
@@ -205,16 +204,14 @@ def test_mean_depth(make):
     assert np.allclose(again[0], images[0])
 
 
-def test_example_in_guide(tmp_path):
-    """the felix.inp in the guide is complete, and has no thickness"""
-    here = os.path.dirname(os.path.abspath(__file__))
-    with open(os.path.join(here, "docs", "refinement_guide.md"), encoding="utf-8") as f:
-        text = f.read().split("## Electron channelling patterns")[1]
-    text = textwrap.dedent(text.split("```python\n")[1].split("```")[0])
-    assert "= 100\n" in text
-    (tmp_path / "felix.inp").write_text(text.replace("= 100\n", "= 10\n"))
-    shutil.copy(os.path.join(here, "felix.cif"), tmp_path)
-    images = ecp.run(felix.read_inputs(str(tmp_path)))
+def test_example(tmp_path):
+    """the example is complete, and has no thickness"""
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples", "ECCI")
+    for name in ("felix.cif", "felix.inp"):
+        shutil.copy(os.path.join(here, name), tmp_path)
+    here = felix.read_inputs(str(tmp_path))
+    here[6].image_radius = 10
+    images = ecp.run(here)
     assert images.shape == (2, 20, 20) and images.std() > 0.05
 
 
