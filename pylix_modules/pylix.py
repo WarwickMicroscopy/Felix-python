@@ -1015,9 +1015,15 @@ def allowed_moves(xtal, position):
     ones.  So this works for all space groups, settings and origins, and for
     any of the equivalent positions.
     """
-    moves, _ = row_reduce(site_symmetry(xtal, position).mean(axis=0).T)
-    # the coordinate along each direction is a dot product, which needs
-    # directions at right angles
+    return right_angles(site_symmetry(xtal, position).mean(axis=0).T)
+
+
+def right_angles(moves):
+    """
+    Independent unit vectors for the same moves.  The coordinate along each
+    direction is a dot product, which needs directions at right angles.
+    """
+    moves, _ = row_reduce(moves)
     for k in range(1, len(moves)):
         for m in range(k):
             moves[k] -= moves[m] * (moves[k] @ moves[m]) / (moves[m] @ moves[m])
