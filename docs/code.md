@@ -453,7 +453,7 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `structure_table` | U\_g / K for a list of indices, the elastic and absorptive part, of all atoms or some of them |
 | `Block` | A few frames that share a list of beams |
 | `index_code` | One number for each triple of indices |
-| `index_table` | The different indices in a list of arrays |
+| `index_table` | The different indices in a list of arrays, and where each of them is |
 | `choose_beams` | The beams for each few frames of the rotation, chosen once. More for the frames that need more |
 | `make_table` | The structure factors that are needed, and where each block finds them |
 | `propagate` | As sim.propagate, for several blocks at once |

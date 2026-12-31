@@ -527,13 +527,20 @@ def index_code(hkl):
 
 
 def index_table(lists):
-    """the different indices in a list of arrays [..., 3], and their codes"""
-    found = [np.unique(index_code(x)) for x in lists]
-    code = np.unique(np.concatenate(found))
-    l_ = ((code + (1 << 19)) & ((1 << 20) - 1)) - (1 << 19)
-    rest = (code - l_) >> 20
-    k = ((rest + (1 << 19)) & ((1 << 20) - 1)) - (1 << 19)
-    return np.stack(((rest - k) >> 20, k, l_), axis=-1).astype(int), code
+    """
+    The different indices in a list of arrays [..., 3], in order, and a function
+    that gives the places of indices in this table
+    """
+    lists = [x for x in lists if x.size]
+    low = np.min([x.reshape(-1, 3).min(axis=0) for x in lists], axis=0)
+    high = np.max([x.reshape(-1, 3).max(axis=0) for x in lists], axis=0)
+    found = np.zeros(high - low + 1, dtype=bool)
+    for x in lists:
+        found[tuple(np.moveaxis(x - low, -1, 0))] = True
+    place = np.zeros(found.shape, dtype=np.int32)
+    place[found] = np.arange(np.count_nonzero(found))
+    return np.argwhere(found) + low, \
+        lambda x: place[tuple(np.moveaxis(x - low, -1, 0))]
 
 
 def choose_beams(here, data, number, wider=1.0, reach=0.0):
@@ -588,15 +595,14 @@ def choose_beams(here, data, number, wider=1.0, reach=0.0):
         data.blocks.append(Block(frames, measured, None, rows,
                                  beam.ravel() + 1))
     zero = np.zeros((1, 3), dtype=int)
-    hkl, code = index_table([near[:, None] - np.concatenate((zero, b.strong))
-                             for near, b in zip(nearby, data.blocks)])
+    hkl, place = index_table([near[:, None] - np.concatenate((zero, b.strong))
+                              for near, b in zip(nearby, data.blocks)])
     potential = np.abs(structure_table(here, hkl))
     scores = []
     for k, (b, near, s) in enumerate(zip(data.blocks, nearby, distance)):
         others = ~np.isin(index_code(near), index_code(b.strong))
         nearby[k], distance[k] = near, s = near[others], s[others]
-        u = potential[np.searchsorted(code, index_code(
-            near[:, None] - np.concatenate((zero, b.strong))))]
+        u = potential[place(near[:, None] - np.concatenate((zero, b.strong)))]
         scores.append((u[:, 0] + u[:, 1:].mean(axis=1)) / np.maximum(s, 5e-3))
 
     # the time is proportional to the square of the number of beams
@@ -625,10 +631,9 @@ def make_table(data):
     """
     pairs = [(b.strong[:, None] - b.strong, b.strong[:, None] - b.weak,
               b.weak[:, None] - b.strong) for b in data.blocks]
-    data.table, code = index_table([x for p in pairs for x in p if x.size])
+    data.table, place = index_table([x for p in pairs for x in p if x.size])
     for b, p in zip(data.blocks, pairs):
-        b.inside, b.inwards, b.outwards = (
-            np.searchsorted(code, index_code(x)).astype(np.int32) for x in p)
+        b.inside, b.inwards, b.outwards = (place(x) for x in p)
 
 
 def propagate(potential, s_g, m, scale, thickness, out):

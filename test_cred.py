@@ -258,8 +258,10 @@ def test_rotation_geometry(make):
 
 def test_index_codes():
     hkl = np.random.default_rng(0).integers(-300, 300, (500, 3))
-    table, code = cred.index_table([hkl[:200], hkl[200:]])
-    assert np.array_equal(table[np.searchsorted(code, cred.index_code(hkl))], hkl)
+    table, place = cred.index_table([hkl[:200], hkl[200:]])
+    assert np.array_equal(table[place(hkl)], hkl)
+    code = cred.index_code(table)  # different, and in the same order
+    assert np.all(np.diff(code) > 0)
 
 
 @pytest.mark.parametrize("window", [0, 15])
