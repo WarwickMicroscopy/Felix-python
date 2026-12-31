@@ -103,6 +103,27 @@ def make(tmp_path):
     return f
 
 
+def refine(here):
+    """one refinement, ending with a simulation without binning"""
+    scan = np.copy(here[6].thickness)
+    sim.start_refinement(here)
+    sim.refine_together(here)
+    sim.final_simulation(here, scan)
+
+
+@pytest.mark.parametrize("change, message", [
+    (dict(refine_mode='X'), "refine_mode X"),
+    (dict(refine_mode='BX'), "refine_mode X"),
+    (dict(refine_mode='B', refine_stages=['B', 'BX']), "refine_mode X"),
+    (dict(refine_mode='B', correlation_type=2), "correlation_type must be"),
+    (dict(refine_mode='B', correlation_type=6), "correlation_type must be")])
+def test_removed_options(make, change, message):
+    """options that no longer exist stop with an explanation"""
+    with pytest.raises(ValueError, match=message):
+        make(**change)
+    make(refine_mode='O', correlation_type=0)  # nothing is compared
+
+
 def test_tables():
     """atomic numbers and space group numbers are complete"""
     assert list(fu.atomic_number_map.values()) == list(range(1, 104))
@@ -531,7 +552,7 @@ def test_thickness_gradient(make):
     here = make(initial_thickness=525.0, **settings)
     sim.simulate(*here)
     here[5].lacbed_expt_raw = data
-    sim.refine(*here)
+    refine(here)
     rc = here[6]
     assert np.allclose(rc.refined_variable[1:], [25, -15], atol=3)
     assert abs(rc.refined_thickness - 530) < 2
@@ -1014,7 +1035,7 @@ def test_refinement(make, common):
     rc = everything[6]
     sim.simulate(*everything)
     everything[5].lacbed_expt_raw = data
-    sim.refine(*everything)
+    refine(everything)
     error = np.abs(rc.refined_variable - correct)
     assert np.all(error < [0.0015, 0.0015, 0.03, 0.02])
     assert abs(rc.thickness[rc.best_t] - 530) < 4
@@ -1372,7 +1393,7 @@ def test_blur(make):
                 blur_radius=0.5)
     sim.simulate(*here)
     here[5].lacbed_expt_raw = data
-    sim.refine(*here)
+    refine(here)
     rc = here[6]
     assert list(rc.refined_variable_type) == [40, 44]
     assert abs(rc.refined_variable[1] - 1.3) < 0.05

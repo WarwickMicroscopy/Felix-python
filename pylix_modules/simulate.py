@@ -8,7 +8,7 @@ Simulation control, comparison with experiment, refinement and output.
 
 simulate        LACBED patterns for the current crystal, all thicknesses
 figure_of_merit compares them with experiment
-refine          all variables together by least squares
+refine_together all variables by least squares
 
 The order of the refinement and tests of the result are in strategy.py
 """
@@ -19,11 +19,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from scipy.constants import c, h, e, m_e, angstrom
-from scipy.ndimage import binary_dilation, convolve1d, map_coordinates, sobel
+from scipy.ndimage import binary_dilation, convolve1d, map_coordinates
 from scipy.optimize import minimize_scalar
 from scipy.special import ive, jv
-from skimage.filters import median
-from skimage.registration import phase_cross_correlation
 import matplotlib.pyplot as plt
 import matplotlib.colors as mcolors
 from matplotlib.figure import Figure
@@ -512,9 +510,6 @@ def prepare_experiment(cbed, rc):
     margin = max(int(np.ceil(rc.max_shift / rc.image_binning)), 1)
     cbed.valid[:margin] = cbed.valid[-margin:] = False
     cbed.valid[:, :margin] = cbed.valid[:, -margin:] = False
-    if rc.correlation_type == 6:
-        mask = bin_images(cbed.lacbed_mask_i[0], rc.image_binning)
-        cbed.valid &= mask > mask.max(axis=(0, 1)) / 2
     n_valid = cbed.valid.sum(axis=(0, 1))
     present = n_valid > 0.1 * n_valid.max()
     cbed.valid &= present
@@ -676,36 +671,6 @@ def mismatch(cbed, rc, sim):
             result[j] -= ex @ s / (np.sqrt((ex @ ex) * (s @ s)) + 1e-30)
         else:
             result[j] = np.sum((ex - scale * s)**2) / (2 * ex @ ex)
-    return result
-
-
-def dotc(img1, img2, valid):
-    """as zncc, but the mean is not subtracted"""
-    a, b = img1 * valid, img2 * valid
-    norm = np.sqrt((a**2).sum(axis=(0, 1)) * (b**2).sum(axis=(0, 1)))
-    return (a*b).sum(axis=(0, 1)) / np.maximum(norm, 1e-30)
-
-
-def best_shift(expt, sim, valid, limit):
-    """
-    The shift (rows, columns) of a simulated image, up to +/- limit pixels in
-    each direction, that gives the best correlation with experiment.
-    """
-    e0 = np.where(valid, expt - expt[valid].mean(), 0.0)
-    padded = np.pad(sim, limit, mode='edge')
-    n_y, n_x = sim.shape
-    best = np.empty((2*limit+1, 2*limit+1))
-    for i in range(2*limit+1):
-        for j in range(2*limit+1):
-            s = padded[i:i+n_y, j:j+n_x][valid]
-            best[i, j] = (e0[valid] @ s) / (s.std() + 1e-30)
-    i, j = np.unravel_index(np.argmax(best), best.shape)
-    result = np.array([i, j], dtype=float) - limit
-    for axis, (k, line) in enumerate(((i, best[:, j]), (j, best[i]))):
-        if 0 < k < 2*limit:  # sub-pixel, from a parabola
-            lower, mid, upper = line[k-1:k+2]
-            if 2*mid - lower - upper > 0:
-                result[axis] += 0.5*(upper-lower) / (2*mid-lower-upper)
     return result
 
 
@@ -924,9 +889,8 @@ def figure_of_merit(bloch, cbed, rc):
     thickness (rc.best_t).  It is the mean of 1-correlation for all patterns,
     only using pixels where there are data (cbed.valid).
 
-    correlation_type 2 and 3 shift each pattern independently.  That can make
-    a poor simulation look better than it is.  Type 4 uses one smooth
-    distortion for the whole set, and adds a penalty for the distortion.
+    correlation_type 4 uses one smooth distortion for the whole set, and adds
+    a penalty for the distortion.  Type 1 has no distortion.
     """
     expt, valid = cbed.lacbed_expt, cbed.valid
     if rc.image_processing == 2 and not rc.blur_fitted:
@@ -938,34 +902,10 @@ def figure_of_merit(bloch, cbed, rc):
     sims = []
     for i in range(n_t):
         sim = processed_simulation(cbed, rc, i)
-        if rc.correlation_type in (2, 3):
-            limit = max(int(rc.max_shift / rc.image_binning), 1)
-            moved = np.array(sim)
-            for j in np.flatnonzero(cbed.weight):
-                shift = best_shift(expt[:, :, j], sim[:, :, j],
-                                   valid[:, :, j], limit)
-                moved[:, :, j] = move(sim[:, :, j], shift[:, None, None])
-                if rc.write_flag > 0:
-                    g = px.hkl_string(bloch.hkl_indices[bloch.hkl_output[j]])
-                    print(f"Pattern {g} moved by {shift*rc.image_binning}")
-            sim = moved
-        elif rc.correlation_type == 4:
+        if rc.correlation_type == 4:
             sim = apply_distortion(cbed, rc, sim)
-        elif rc.correlation_type == 0:
-            moved = np.array(sim)
-            for j in np.flatnonzero(cbed.weight):
-                shift = phase_cross_correlation(
-                    expt[:, :, j], sim[:, :, j], upsample_factor=20)[0]
-                if np.linalg.norm(shift) * rc.image_binning < rc.max_shift:
-                    moved[:, :, j] = move(sim[:, :, j], -shift[:, None, None])
-            sim = moved
         sims.append(sim)
-        if rc.correlation_type == 3:
-            foms[i] = 1 - dotc(expt, sim, valid)
-        elif rc.correlation_type == 5:
-            foms[i] = 1 - zncc(edges(expt), edges(sim), valid)
-        else:
-            foms[i] = mismatch(cbed, rc, sim)
+        foms[i] = mismatch(cbed, rc, sim)
 
     mean = foms @ cbed.weight
     rc.best_t = int(np.argmin(mean))
@@ -990,7 +930,6 @@ def figure_of_merit(bloch, cbed, rc):
     rc.fom_array = foms
     if n_t > 3 and not rc.stages:  # for the report
         rc.thickness_scan = (np.copy(rc.thickness), np.copy(foms))
-    rc.lacbed_fit_sigma = foms.std(axis=1)
 
     if n_t > 1 and (rc.write_flag > 0 or not rc.fit_log):
         present = cbed.weight > 0
@@ -1013,11 +952,6 @@ def figure_of_merit(bloch, cbed, rc):
     if rc.plot >= 2 and n_t > 1:
         plot_thickness(rc, bloch, cbed)
     return fom
-
-
-def edges(images):
-    """size of the gradient for a set of images [pix_x, pix_y, n]"""
-    return np.hypot(sobel(images, axis=0), sobel(images, axis=1))
 
 
 # ---------------------------------------------------------------------------
@@ -1095,8 +1029,6 @@ def within_limits(basis, rc, variables):
     """the nearest allowed values, including the total occupancy of a site"""
     values = np.array([variable_check(x, t)[0] for x, t in
                        zip(variables, rc.refined_variable_type)], dtype=float)
-    if 'X' in rc.refine_mode:
-        return values
     occupancy = np.flatnonzero(rc.refined_variable_type == 21)
     site = np.array([basis.mult_occ[rc.atom_refine_flag[k]] for k in occupancy])
     for s in set(site):
@@ -1168,7 +1100,7 @@ def update_variables(xtal, basis, rc):
                        if rc.refined_variable_type[k] == 21
                        and others[rc.atom_refine_flag[k]]]
             others[[rc.atom_refine_flag[k] for k in refined]] = False
-            if np.any(others) and 'X' not in rc.refine_mode:
+            if np.any(others):
                 total = basis.site_occupancy[j]
                 share = basis.site_share[others]
                 share = share / share.sum() if share.sum() > 0 \
@@ -1232,18 +1164,6 @@ def sim_fom(xtal, basis, cell, hkl, bloch, cbed, rc, variables):
         rc.best_distortion = None if cbed.distortion is None \
             else np.copy(cbed.distortion)
     return fom
-
-
-def refine(xtal, basis, cell, hkl, bloch, cbed, rc):
-    """
-    One refinement of the variables in rc, ending with a simulation at the
-    best point without binning.  See strategy.py for several in sequence.
-    """
-    here = (xtal, basis, cell, hkl, bloch, cbed, rc)
-    scan = np.copy(rc.thickness)
-    start_refinement(here)
-    refine_together(here)
-    final_simulation(here, scan)
 
 
 def start_refinement(here):
@@ -1541,9 +1461,6 @@ def refine_together(here, max_cycles=30):
     """
     xtal, basis, cell, hkl, bloch, cbed, rc = here
     print("All parameters together")
-    if rc.correlation_type not in (1, 4, 6):
-        print("  Using one distortion for all patterns (correlation type 4)")
-        rc.correlation_type = 4
     if rc.correlation_type != 4:
         cbed.distortion = np.zeros(0)
     n_v = rc.n_variables
@@ -1776,7 +1693,7 @@ def specific_changes(cbed, basis, rc, derivatives, shape, matrix):
 
 
 # ---------------------------------------------------------------------------
-# tests of beam numbers and of correlations between variables
+# test of beam numbers
 # ---------------------------------------------------------------------------
 def optimise_pool(xtal, basis, cell, hkl, bloch, cbed, rc):
     """
@@ -1816,82 +1733,9 @@ def optimise_pool(xtal, basis, cell, hkl, bloch, cbed, rc):
     return results
 
 
-def correlations(xtal, basis, cell, hkl, bloch, cbed, rc):
-    """
-    Changes each variable and gives the correlation of the changes in each
-    LACBED pattern.  Takes the baseline simulation as a reference.
-    """
-    nv = rc.n_variables
-    reference = np.copy(cbed.lacbed_sim[0])
-    start = np.copy(rc.refined_variable)
-    cbed.lacbed_sig = np.zeros((nv, *reference.shape))
-    for i in range(nv):
-        t = rc.refined_variable_type[i]
-        delta = rc.refined_variable_scale[i]
-        if not variable_check(start[i] + delta, t)[1]:
-            delta = -delta  # try going the other way
-            if not variable_check(start[i] + delta, t)[1]:
-                raise ValueError(" ## Variable out of range ##")
-        print(f"{i}:  Changing {variable_message(t)} by {delta}")
-        rc.refined_variable = np.copy(start)
-        rc.refined_variable[i] += delta
-        update_variables(xtal, basis, rc)
-        print_current_var(xtal, basis, rc, i)
-        simulate(xtal, basis, cell, hkl, bloch, cbed, rc)
-        cbed.lacbed_sig[i] = (cbed.lacbed_sim[0] - reference) / delta
-        for j in range(rc.n_out):
-            remove_outliers(cbed.lacbed_sig[i, :, :, j])
-        # single signature output to show we're making progress
-        if rc.plot > 0:
-            print_sig_pattern(i, 0, cbed, basis, rc)
-    rc.refined_variable = start
-    update_variables(xtal, basis, rc)
-    cbed.lacbed_sim = reference[None]
-
-    # Fisher matrix approach.  We normalise each difference image to
-    # be a unit vector and we take these to be S = dI/dp
-    # To improve refinement of variable i we want to find regions
-    # that have high values of dI/dp for variable i and low values
-    # for other variables.  So for variable i vs j we want a mask where
-    # we emphasise large positive values of di_dj = abs(S[i])-abs(S[j]).
-    S = cbed.lacbed_sig / np.sqrt(np.sum(cbed.lacbed_sig**2, axis=(1, 2),
-                                         keepdims=True))
-    pairs = [(i, j) for i in range(nv) for j in range(i+1, nv)]
-    # correlation between parameters i and j is rho = (dI/dp)[i] . (dI/dp)[j]
-    cbed.correlation_matrix = np.array(
-        [np.sum(S[i] * S[j], axis=(0, 1)) for i, j in pairs])
-    di_dj = np.array([np.abs(S[i]) - np.abs(S[j]) for i, j in pairs])
-    cbed.lacbed_mask_i = np.maximum(di_dj, 0)
-    cbed.lacbed_mask_j = np.maximum(-di_dj, 0)
-    # we can load these masks to weight subsequent refinement
-    save_masks(cbed, bloch, rc)
-
-
-def remove_outliers(img):
-    """
-    replaces pixels that differ from a median filtered image by more than
-    100 times the median difference
-    """
-    m = median(img)
-    diff = np.abs(img - m)
-    mask = diff > 100 * np.median(diff)
-    img[mask] = m[mask]
-
-
 # ---------------------------------------------------------------------------
 # output
 # ---------------------------------------------------------------------------
-def save_masks(cbed, bloch, rc):
-    """Saves weighting masks, mask_i (0_) and mask_j (1_)"""
-    folder = os.path.join(rc.path, rc.output_folder, 'Masks')
-    os.makedirs(folder, exist_ok=True)
-    for i, g in enumerate(bloch.hkl_indices[bloch.hkl_output]):
-        for j in range(len(cbed.lacbed_mask_i)):
-            for k, mask in enumerate((cbed.lacbed_mask_i, cbed.lacbed_mask_j)):
-                mask[j, :, :, i].astype(np.float64).tofile(
-                    os.path.join(folder, f"{k}_{j}_{px.hkl_string(g)}.bin"))
-
-
 def output_names(xtal, rc):
     """name of the material for files, and the folder for the results"""
     name = re.sub(r'[<>:"/\\|?*]', '_', xtal.chemical_formula)
@@ -2014,16 +1858,6 @@ def variable_label(basis, rc, i):
         v = np.abs(rc.atom_refine_vec[i])
         label += " " + "".join("xyz"[k] for k in np.flatnonzero(v > 1e-6))
     return f"{basis.atom_label[atom]}: {label}" if atom >= 0 else label
-
-
-def print_sig_pattern(i, j, cbed, basis, rc):
-    """signature (dI/dp) of variable i, pattern j"""
-    fig, ax = plt.subplots(1, 1)
-    show_image(ax, cbed.lacbed_sig[i, :, :, j], 'gray')
-    ax.annotate(variable_label(basis, rc, i), xy=(5, 5), color='w', size=14,
-                xycoords='axes pixels',
-                path_effects=[withStroke(linewidth=3, foreground='black')])
-    plt.show()
 
 
 def plot_unit_cell(cell):
@@ -2191,56 +2025,3 @@ def plot_f_x(s, f_x_v, f_x_c, kappa, pv, name):
                  size=22)
     plt.show()
 
-
-def plot_correlation(rc, bloch, basis, cbed):
-    """
-    Plots correlations between variables as a heatmap table
-    column = correlation
-    row = reflection
-    """
-    # cbed.correlation_matrix has shape [n_correlations, n_images]
-    i, j = np.triu_indices(rc.n_variables, k=1)
-    corr = abs(cbed.correlation_matrix).T
-    n_corr = cbed.correlation_matrix.shape[0]
-
-    label = [variable_label(basis, rc, k) for k in range(rc.n_variables)]
-
-    # labels for correlations
-    col_labels = [f"{label[a]}\n{label[b]}" for a, b in zip(i, j)]
-
-    # labels for reflections
-    row_labels = [
-        f"{bloch.hkl_indices[bloch.hkl_output[i],0]}"
-        f"{bloch.hkl_indices[bloch.hkl_output[i],1]}"
-        f"{bloch.hkl_indices[bloch.hkl_output[i],2]}"
-        for i in range(rc.n_out)]
-
-    # sort
-    if rc.n_variables == 2:
-        order = np.argsort(corr[:, 0])
-        corr = corr[order]
-        row_labels = [row_labels[i] for i in order]
-
-    fig, ax = plt.subplots(figsize=(rc.n_variables+2, 0.2*rc.n_out+4))
-    text_effect = withStroke(linewidth=1, foreground='black')
-    # colour by |correlation|, green=0, red=1
-    # im =
-    ax.imshow(np.abs(corr), vmin=0, vmax=1, cmap='RdYlGn_r', aspect='auto')
-
-    # ticks
-    ax.set_xticks(np.arange(n_corr))
-    ax.set_xticklabels(col_labels, rotation=90)
-    ax.set_yticks(np.arange(rc.n_out))
-    ax.set_yticklabels(row_labels)
-
-    # values in cells
-    for i in range(n_corr):
-        for j in range(rc.n_out):
-            ax.text(i, j, f"{100*corr[j,i]:.0f}%", ha='center', va='center',
-                    color='w', path_effects=[text_effect], fontsize=14)
-    # cbar = plt.colorbar(im, ax=ax)
-    tit = "Correlations"
-    plt.title(tit, fontsize=24)
-    
-    plt.tight_layout()
-    plt.show()
