@@ -32,6 +32,8 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `absorption_scale` | Multiplies the Bird & King absorption, default 1 |
 | `atomic_sites = []` | All atoms. Mode C then only refines the occupancy of shared sites, unless `occupancy_sites` is given |
 | `equal_b = [[1, 3]]` | The site of atom 1 and that of atom 3 have the same B (mode D) or U<sub>ij</sub> (mode E), for sites that one zone axis can't separate |
+| `same_kappa` | 1 = one kappa for all atoms of an element (mode K). Default 0, one for each atom |
+| `charge_groups` | Mode J: one variable for a group of atoms, instead of one for each. `[[0, 1], [2, 3], [4, 5, 6]]`: the atoms of a group have the same charge, the variable is their sum, and the last group balances the others. `[{0: 0.7, 1: -0.35, 2: -0.35}]`: assumed charges, the variable is their scale (0 = neutral, 1 = as given) |
 | `exchange_sites = [[1, 3]]` | Mode C, cation order: the site of atom 1 and that of atom 3 exchange atoms, and the composition of the crystal stays the same |
 | `no_of_ugs`, `ug_list` | Mode A: how many structure factors to refine, or which |
 | `auto_beams` | 1 = increase `min_strong_beams` and `min_reflection_pool` at the start until 1.5 times as many make no difference (more than 0.3% as a figure of merit) |

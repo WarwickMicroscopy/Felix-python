@@ -34,6 +34,7 @@ delta = {
     44: 0.1,  # blur, pixels
     50: 0.02,  # kappa
     51: 0.05,  # valence electrons
+    52: 0.05,  # charge of a group of atoms
 }
     
 atomic_number_map = {

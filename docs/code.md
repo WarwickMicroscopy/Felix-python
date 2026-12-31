@@ -216,6 +216,8 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `variable_check` | Keeps variable x of type t within its limits. Returns the value, and False if it had to be changed |
 | `within_limits` | The nearest allowed values, including the total occupancy of a site |
 | `same_b_iso` | The atoms that have the same B as another one |
+| `group_charge` | Charge of a group of atoms, or the scale of its charges, for `charge_groups` |
+| `group_name` | Name of such a variable |
 | `update_variables` | Puts the values in rc.refined\_variable into xtal, basis and rc |
 
 **Refinement**
@@ -290,6 +292,8 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `enough_beams` | Compares the starting simulation with one that has 1.5 times as many beams, and gives a warning if they are different, or uses more (`auto_beams`) |
 | `find_exchange` | For cation order: two sites with the same elements, which exchange atoms while the composition stays the same (`exchange_sites`) |
 | `set_up_variables` | Makes the list of variables for a refine mode: values, types, step sizes, and how each atom may move |
+| `charge_weights` | The groups of atoms in `charge_groups`, and which of them balances the others |
+| `atom_charges` | Charges of all atoms and groups, with their uncertainties |
 | `moves_across_beam`, `u_across_beam` | Leave out the coordinates and U\_ij along the beam, also when that is a combination such as *x* + *y* (beam along [110]) |
 | `seen_across_beam` | The linear algebra for these two |
 | `warn` | Prints a warning and keeps it for the report |

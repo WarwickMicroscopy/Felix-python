@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 from scipy.stats import chi2
 
-STRUCTURE = {20, 21, 22, 23, 24, 25, 26, 27, 28, 50, 51}
+STRUCTURE = {20, 21, 22, 23, 24, 25, 26, 27, 28, 50, 51, 52}
 
 
 def read_result(path):

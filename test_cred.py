@@ -425,6 +425,8 @@ def test_beams_where_they_are_needed(make):
 @pytest.mark.parametrize("options", [
     dict(refine_mode='BD'), dict(refine_mode='BD', plate=1, normal=[0, 0, 1]),
     dict(refine_mode='JK', scatter_factor_method=4),
+    dict(refine_mode='JK', scatter_factor_method=4, atomic_sites=[],
+         same_kappa=1, charge_groups=[[2], {0: 1, 3: -0.5}, [1, 4]]),
     dict(refine_mode='AB', ug_list=[[1, 0, 0], [1, 0, 1]])])
 def test_direct_derivatives(make, options):
     """derivatives from the eigenvectors are the same as finite differences"""
@@ -746,6 +748,31 @@ def test_cred_charge(make, tmp_path):
     assert list(rc.refined_variable_type) == [51]
     assert np.isclose(basis.pv[2] - neutral[2], -0.8, atol=0.05)
     assert np.isclose(basis.pv[4] - neutral[4], 0.4, atol=0.03)
+
+
+def test_cred_charge_of_groups(make, tmp_path, capsys):
+    """one scale for assumed charges, and one kappa for each element"""
+    def ions(here):
+        here[1].pv += 0.6 * np.array([0, 0, -2, 2/3, 2/3])
+        here[1].kappa[[3, 4]] = 0.96
+
+    options = dict(scatter_factor_method=4, atomic_sites=[2, 3, 4])
+    simulated_data(make, tmp_path, change=ions, **options)
+    here = make(refine_stages=['K', 'JK'], refine_mode='K', same_kappa=1,
+                charge_groups=[{2: 2, 3: -2/3, 4: -2/3}],
+                orientation_window=15, initial_thickness=390.0, **options)
+    cred.run(here)
+    basis, rc = here[1], here[6]
+    assert rc.stages[1].labels == ["scale of charges " + " ".join(
+        basis.atom_label[k] for k in (2, 3, 4)), "Ti1 kappa", "O kappa"]
+    sigma = rc.refined_variable_sigma
+    assert np.all(np.abs(rc.best_var - [0.6, 1, 0.96]) < 3 * sigma)
+    assert sigma[0] < 0.1 and sigma[2] < 0.01
+    assert rc.stages[1].gain > 3 * rc.stages[1].gain_error
+    # all charges follow from one variable
+    assert np.allclose(rc.charge_sigma[2:] / rc.refined_variable_sigma[0],
+                       [2, 2/3, 2/3], rtol=1e-3)
+    assert "Charges of the atoms and of the groups" in capsys.readouterr().out
 
 
 def test_cred_structure_factors(make, tmp_path):
