@@ -630,6 +630,24 @@ def settings_page(page, rc):
 # ---------------------------------------------------------------------------
 # cRED data
 # ---------------------------------------------------------------------------
+def cred_mosaic_rows(data):
+    """rows of the table: mosaic and bending, if single frames were fitted"""
+    if not data.by_frame or data.blur_sigma is None:
+        return []
+    sigma = np.sqrt(np.diag(data.blur_sigma))
+    if len(data.blur) == 3:
+        rows = [("Mosaic, half width", f"{data.blur[0]:.4f} +/- {sigma[0]:.4f} "
+                 "degrees")]
+    else:
+        rows = [("Mosaic, tilts about " + " ".join(f"{x:+.2f}" for x in axis)
+                 + " (x = a, z = c*)", f"{w:.4f} +/- {e:.4f} degrees")
+                for w, axis, e in zip(*cred.principal_widths(
+                    data.blur[:-2], data.blur_sigma[:-2, :-2]))]
+    return rows + [("Bending about the rotation axis",
+                    f"{data.blur[-2]:.3f} +/- {sigma[-2]:.3f} degrees for "
+                    f"{100*data.blur[-1]:.0f} +/- {100*sigma[-1]:.0f} %")]
+
+
 def cred_summary(page, here, data, seconds):
     """first page for cRED data"""
     xtal, bloch, rc = here[0], here[4], here[6]
@@ -653,6 +671,7 @@ def cred_summary(page, here, data, seconds):
         ("Angular width of the beam, half width",
          f"{rc.beam_spread:.4f} +/- {rc.beam_sigma:.4f} degrees"
          if rc.beam_spread else "none"),
+        *cred_mosaic_rows(data),
         ("Reflections (crossings of the Ewald sphere)", len(data.hkl)),
         ("Frames, angles", f"{len(angle)}, {angle[0]:.1f} to {angle[-1]:.1f} "
          "degrees"),

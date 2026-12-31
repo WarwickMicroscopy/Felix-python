@@ -177,6 +177,7 @@ class RunControl:
     orientation_window = 25  # frames, see cred.refine_orientation
     cred_error = 0.05  # relative error of an intensity, added to sigma
     fit_frames = 0  # 1: fit every frame, 0: only integrated intensities
+    anisotropic_mosaic = 0  # 1: with fit_frames, a mosaic for each direction
     frame_error = 0.03  # error of a frame, relative to the largest in the curve
     position_error = 0.01  # error of the position of a curve, degrees
     scale_points = 1  # the scale can change during the rotation, 1 = constant
