@@ -95,6 +95,7 @@ pattern before and after.
 | Vacancies on one site | `['BDH', 'BCDH']` | `occupancy_sites = [i]`, one atom, not the others on its site |
 | Charge transfer | `['BDH', 'BDHJ']` | `scatter_factor_method = 4`, `charge_sites`, and starting `_atom_site_pv` in the `.cif` |
 | Charge, and size of the atoms | `['BDH', 'BDHJ', 'BDHJK']` | as above |
+| Charge transfer in a molecular crystal | `['BD', 'BDK', 'BDJK']` | `same_kappa = 1`, `charge_groups` |
 | All of these | `['BDH', 'BDHJ', 'BDHJK', 'BCDHJK']` | as above |
 
 **You decide** what makes sense for the material:
@@ -112,6 +113,10 @@ pattern before and after.
   electrons (O⁻) and the rest from neutrality. The last atom in `charge_sites` balances the charge
   of the others. An atom without valence electrons (Li⁺, Mg²⁺) can't be refined and needs a small
   number such as 0.001, since 0 means a neutral atom.
+* *Many atoms.* The charge of every atom is usually too much to ask, and their size (kappa) can hide the charge: bonded
+  hydrogen is smaller than a free atom, with a kappa of about 1.2. Use one kappa for each element (`same_kappa = 1`), and
+  refine charges of whole groups or the scale of a set of assumed charges (`charge_groups`). Compare the stages `'BDK'`
+  and `'BDJK'`: this shows what the charge adds. A stage without J or K uses neutral Kirkland atoms.
 * *Charge of heavy atoms* (Cs to Lr). Their orbitals (Koga et al., 2000) are not relativistic, so they only give the
   change from the neutral atom, which is relativistic. The outer s shell of atoms like Pb and Bi is really somewhat smaller, and
   a refined kappa includes this. The 4f and 5f electrons of the lanthanides and actinides are part of the core.

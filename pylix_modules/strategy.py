@@ -71,10 +71,13 @@ def set_up_variables(xtal, basis, rc):
         44 = blur of the simulation, with image_processing 2
         50 K = Kappa
         51 J = valence electrons
+        52 J = charge of a group of atoms, with rc.charge_groups
     rc.refined_variable_scale   initial step
     rc.atom_refine_flag         the index of the atom in the .cif, -1 if none
     rc.atom_refine_vec          how it changes, for coordinates and ADPs, or
-                                the number in xtal.structure_factors
+                                the number in xtal.structure_factors, or the
+                                atoms with this kappa, or the share of each
+                                atom in the charge of a group
     """
     modes = {'A': "Structure Factors", 'B': "Atomic Coordinates", 'C': "Occupancies",
              'D': "Isotropic atomic displacement parameters",
@@ -222,24 +225,31 @@ def set_up_variables(xtal, basis, rc):
         add(rc.thickness_gradient[1], 43)
     if rc.image_processing == 2 and variables and 'O' not in mode:
         add(rc.blur_radius, 44)
-    rc.neutral_atom = None
+    rc.neutral_atom = rc.neutral_group = rc.charge_sigma = None
     charged = sites if rc.charge_sites is None \
         else [int(i) for i in np.ravel(rc.charge_sites)]
     if 'J' in mode:
+        basis.multiplicity = np.array([px.site_multiplicity(
+            xtal.symmetry_matrix, xtal.symmetry_vector, r)
+            for r in basis.atom_position])
+    if 'J' in mode and rc.charge_groups:
+        for weight in charge_weights(basis, rc):
+            add(sim.group_charge(basis, weight), 52, vec=weight)
+    elif 'J' in mode:
         # a crystal has no net charge, so one atom has to balance the others
         if rc.neutral:
             rc.neutral_atom = charged[-1]
             print(f"  The charge of atom {charged[-1]}, "
                   f"{basis.atom_label[charged[-1]]}, balances the others")
-            basis.multiplicity = np.array([px.site_multiplicity(
-                xtal.symmetry_matrix, xtal.symmetry_vector, r)
-                for r in basis.atom_position])
         for i in charged:
             if i != rc.neutral_atom:
                 add(basis.pv[i], 51, i)
     if 'K' in mode:
         for i in charged:
-            add(basis.kappa[i], 50, i)
+            same = [k for k in charged if rc.same_kappa and
+                    basis.atomic_number[k] == basis.atomic_number[i]] or [i]
+            if i == same[0]:
+                add(np.mean(basis.kappa[same]), 50, i, np.array(same))
 
     rc.structure_factor_names = [" ".join(map(str, g.hkl)) for g in
                                  xtal.structure_factors]
@@ -250,13 +260,96 @@ def set_up_variables(xtal, basis, rc):
     rc.refined_variable_type = np.array([v[1] for v in variables], dtype=int)
     rc.atom_refine_flag = [v[2] for v in variables]
     rc.atom_refine_vec = [v[3] for v in variables]
-    rc.refined_variable_scale = np.array([fu.delta[v[1]] for v in variables])
+    rc.refined_variable_scale = np.array([fu.delta[v[1]] / (
+        np.abs(v[3]).max() if v[1] == 52 else 1) for v in variables])
     rc.refined_variable_sigma = np.zeros(rc.n_variables)
     print(f"{rc.n_variables} variables: "
           + ", ".join(variable_names(basis, rc)[0]))
     if rc.write_flag > 0 or not rc.pdf_report:
         for i in range(rc.n_variables):
             sim.print_current_var(xtal, basis, rc, i)
+
+
+def charge_weights(basis, rc):
+    """
+    The groups of atoms in rc.charge_groups, as the share of each atom in the
+    charge.  A list of atoms: they all have the same charge, and the variable
+    is their sum.  A dictionary {atom: charge}: the variable is the scale of
+    these charges.
+
+    The crystal has no net charge (rc.neutral), so the last of the groups that
+    has one is not refined, but balances the others.
+    """
+    result, done = [], set()
+    for group in rc.charge_groups:
+        atoms = [int(k) for k in group]
+        if not atoms or not all(0 <= k < basis.n_atoms for k in atoms):
+            raise ValueError(f"charge_groups in felix.inp: {group} has atoms that "
+                             "do not exist")
+        if done & set(atoms) or len(set(atoms)) < len(atoms):
+            raise ValueError("charge_groups in felix.inp: an atom can only be "
+                             "in one group")
+        done |= set(atoms)
+        weight = np.zeros(basis.n_atoms)
+        weight[atoms] = list(group.values()) if isinstance(group, dict) \
+            else 1 / len(atoms)
+        if not weight.any():
+            raise ValueError("charge_groups in felix.inp: all charges of "
+                             f"{group} are zero")
+        result.append(weight)
+    if rc.neutral:
+        number = basis.multiplicity * basis.occupancy
+        net = [k for k, w in enumerate(result)
+               if abs(number @ w) > 1e-6 * (number @ np.abs(w))]
+        if len(net) == 1:
+            raise ValueError("charge_groups in felix.inp: only one group has a net "
+                             "charge, so nothing can balance it")
+        charge = number * (basis.atomic_number - basis.pc - basis.pv)
+        if net:
+            rc.neutral_group = result.pop(net[-1])
+            print(f"  The {sim.group_name(basis, rc.neutral_group)} balances "
+                  "the others")
+        elif abs(charge.sum()) > 1e-3 * number.sum():
+            print("  ***The atoms in felix.cif have a net charge***")
+    return result
+
+
+def atom_charges(here):
+    """
+    Charges of all atoms and their uncertainties, from the covariance of the
+    variables; the same for the groups in rc.charge_groups, for one of the
+    atoms with the smallest multiplicity.  Kept for the report in
+    rc.charge_sigma.
+    """
+    xtal, basis, rc = here[0], here[1], here[6]
+    n = rc.n_variables
+    groups = [list(g) for g in rc.charge_groups]
+    sums = np.zeros((len(groups), basis.n_atoms))
+    for row, g in zip(sums, groups):
+        row[g] = basis.occupancy[g] * basis.multiplicity[g] \
+            / basis.multiplicity[g].min()
+    slope = np.zeros((basis.n_atoms, n))
+    with unchanged(here):
+        for i in np.flatnonzero(np.isin(rc.refined_variable_type, (51, 52))):
+            ends = []
+            for d in (0.01, -0.01):
+                rc.refined_variable = np.array(rc.best_var, dtype=float)
+                rc.refined_variable[i] += d
+                sim.update_variables(xtal, basis, rc)
+                ends.append(np.copy(basis.pv))
+            slope[:, i] = (ends[1] - ends[0]) / 0.02
+        rc.refined_variable = np.array(rc.best_var, dtype=float)
+        sim.update_variables(xtal, basis, rc)
+        charge = basis.atomic_number - basis.pc - basis.pv
+    covariance = slope @ rc.covariance[:n, :n] @ slope.T
+    rc.charge_sigma = np.sqrt(np.maximum(np.diag(covariance), 0))
+    print("Charges of the atoms" + (" and of the groups" if groups else ""))
+    for name, q, s in zip(basis.atom_label, charge, rc.charge_sigma):
+        print(f"    {name:12s}{q:+8.3f} +/- {s:.3f}")
+    for g, q, s in zip(groups, sums @ charge, np.sqrt(np.maximum(np.diag(
+            sums @ covariance @ sums.T), 0))):
+        print(f"    {' '.join(basis.atom_label[k] for k in g)}: {q:+.3f} +/- {s:.3f}")
+    return charge, rc.charge_sigma
 
 
 def seen_across_beam(moves, size, effect):
@@ -474,7 +567,8 @@ def variable_names(basis, rc):
         name = {20: "", 21: "occupancy", 22: "B", 30: "a", 31: "b", 32: "c",
                 33: "alpha", 34: "beta", 35: "gamma", 40: "convergence angle",
                 41: "voltage", 42: "thickness, to the top",
-                43: "thickness, to the right", 44: "blur", 50: "kappa", 51: "valence"}.get(typ)
+                43: "thickness, to the right", 44: "blur", 50: "kappa", 51: "valence",
+                52: "charge"}.get(typ)
         if typ == 20:
             v = rc.atom_refine_vec[i]
             axis = np.flatnonzero(np.abs(v) > 1e-6)
@@ -484,9 +578,14 @@ def variable_names(basis, rc):
             name = f"{'|V|' if typ == 10 else 'phase'} {g}"
         elif name is None:
             name = "U" + ("11", "22", "33", "12", "13", "23")[typ - 23]
+        elif typ == 52:
+            name = sim.group_name(basis, rc.atom_refine_vec[i])
         number = sum(k[:2] == (typ, atom) for k in keys)
         keys.append((typ, atom, number))
-        names.append(f"{basis.atom_label[atom]} {name}" if atom >= 0 else name)
+        label = basis.atom_label[atom] if atom >= 0 else ""
+        if typ == 50 and len(rc.atom_refine_vec[i]) > 1:
+            label = basis.atom_name[atom]
+        names.append(f"{label} {name}".strip())
     return names, keys
 
 
@@ -710,6 +809,8 @@ def run_stages(here, start=None, refine=None):
         results.append(stage)
     if len(modes) > 1:
         rc.scatter_factor_method = method
+    if 'J' in modes[-1]:
+        atom_charges(here)
     limits(rc, basis, xtal)
     return results
 
@@ -722,6 +823,8 @@ def limits(rc, basis, xtal):
     for i, name in enumerate(names):
         value, typ = rc.best_var[i], rc.refined_variable_type[i]
         low, high = typical.get(typ, (-np.inf, np.inf))
+        if typ == 50 and basis.atomic_number[rc.atom_refine_flag[i]] == 1:
+            high = 1.4  # bonded hydrogen is smaller than the free atom
         if not low <= value <= high:
             warn(rc, f"{name} = {value:.3g} is not a likely value")
         if typ == 20:

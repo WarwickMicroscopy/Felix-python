@@ -80,6 +80,11 @@ occupancy_sites, charge_sites: the atoms for modes C, and J and K, if not the on
     atomic_sites.  E.g. to refine Mg on a Li site without changing the other occupancies
 neutral: 1 = the crystal has no net charge (default).  In mode J the valence electrons of the
     last atom in charge_sites are not refined, they balance the charge of the others
+same_kappa: 1 = one kappa for all atoms of an element (mode K), 0 = one for each atom (default)
+charge_groups: mode J, one variable for a group of atoms instead of one for each atom.
+    [[0, 1], [2, 3, 4], [5, 6]]: the atoms of a group have the same charge, and the variable is
+    their sum.  The last group balances the others.  [{0: 0.7, 1: -0.35, 2: -0.35}]: assumed
+    charges, and the variable is their scale, 0 = neutral atoms and 1 = as given
 common_scale: 1 = one intensity scale for all patterns, so their relative intensities count.
     Only for patterns that were measured and processed together.  Gives more information
     about occupancies and charge.  0 = each pattern has its own scale (default)

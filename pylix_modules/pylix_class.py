@@ -143,6 +143,9 @@ class RunControl:
     common_scale = 0  # 1 = one intensity scale for all patterns
     neutral = 1  # the last of charge_sites balances the charge (refine mode J)
     charge_sites = None  # atoms for modes J and K, None = atomic_sites
+    same_kappa = 0  # 1 = one kappa for all atoms of an element (mode K)
+    charge_groups = []  # mode J: groups of atoms with one variable each,
+    #               lists of atoms, or {atom: charge} to scale
     occupancy_sites = None  # atoms for mode C, None = atomic_sites
     exchange_sites = []  # mode C: pairs of sites, given by one atom on each,
     #                      that exchange atoms.  The composition stays the same
@@ -212,6 +215,8 @@ class RunControl:
     best_t: int = 0  # index of the best thickness
     refined_thickness: float = 0.0
     neutral_atom: int | None = None  # balances the charge of the others
+    neutral_group: NDArray[np.floating] | None = None  # or these, weights
+    charge_sigma: NDArray[np.floating] | None = None  # of each atom
     best_distortion: NDArray[np.floating] | None = None
     thickness_sigma: float = 0.0
     spread_sigma: float = 0.0

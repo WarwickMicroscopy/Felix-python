@@ -196,7 +196,9 @@ def result_tables(page, here):
                f"{basis.occupancy[j]:.3f}", f"{b[j]:.3f}"]
         if extra:
             charge = basis.atomic_number[j] - basis.pc[j] - basis.pv[j]
-            row += [f"{basis.pv[j]:.3f}", f"{basis.kappa[j]:.3f}", f"{charge:+.2f}"]
+            row += [f"{basis.pv[j]:.3f}", f"{basis.kappa[j]:.3f}",
+                    f"{charge:+.2f}" if rc.charge_sigma is None else
+                    px.with_uncertainty(charge, rc.charge_sigma[j], 2)]
         rows.append(row)
     page.table(("atom", "x", "y", "z", "occupancy", "B") +
                (("valence", "kappa", "charge") if extra else ()), rows,

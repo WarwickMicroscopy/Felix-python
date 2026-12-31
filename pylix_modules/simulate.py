@@ -977,7 +977,7 @@ variable_format = {
     42: ("Thickness increase to the top edge", 1, " Å"),
     43: ("Thickness increase to the right edge", 1, " Å"),
     44: ("Blur", 3, " pixels"),
-    50: ("Kappa", 3, ""), 51: ("Pv", 4, ""),
+    50: ("Kappa", 3, ""), 51: ("Pv", 4, ""), 52: ("Charge", 3, ""),
 }
 
 
@@ -1017,7 +1017,7 @@ def variable_check(x, t):
     """
     limits = {21: (0.0, 1.0), 22: (0.0, np.inf), 23: (0.0, np.inf),
               24: (0.0, np.inf), 25: (0.0, np.inf),
-              44: (SMALLEST_BLUR, LARGEST_BLUR), 50: (0.7, 1.3),
+              44: (SMALLEST_BLUR, LARGEST_BLUR), 50: (0.7, 1.6),
               51: (0.0, np.inf)}
     if not np.isfinite(x):
         raise ValueError(f"{variable_message(t)} is not a number")
@@ -1069,6 +1069,16 @@ def same_b_iso(basis, rc, j):
         if basis.mult_occ[j] in basis.mult_occ[list(group)]:
             same = same | np.isin(basis.mult_occ, basis.mult_occ[list(group)])
     return same
+
+
+def group_charge(basis, weight):
+    """
+    The value of a variable of rc.charge_groups: the charges of the atoms are
+    weight times this value (as well as possible, if they are not in these
+    proportions).  With equal weights and sum 1 it is the charge of the group.
+    """
+    charge = basis.atomic_number - basis.pc - basis.pv
+    return weight @ charge / (weight @ weight)
 
 
 def update_variables(xtal, basis, rc):
@@ -1133,9 +1143,13 @@ def update_variables(xtal, basis, rc):
         elif typ == 44:
             rc.blur_radius = value
         elif typ == 50:
-            basis.kappa[j] = value
+            basis.kappa[rc.atom_refine_vec[i]] = value
         elif typ == 51:
             basis.pv[j] = value
+        elif typ == 52:
+            weight = rc.atom_refine_vec[i]
+            basis.pv = np.maximum(basis.pv - weight * (
+                value - group_charge(basis, weight)), 0)
 
     for first, second, total, m_1, m_2 in rc.exchange:
         basis.occupancy[second] = np.clip(
@@ -1147,6 +1161,11 @@ def update_variables(xtal, basis, rc):
         charge = number * (basis.atomic_number - basis.pc - basis.pv)
         if number[j] > 0:
             basis.pv[j] = max(basis.pv[j] + charge.sum() / number[j], 0.0)
+    elif rc.neutral_group is not None:
+        number = basis.multiplicity * basis.occupancy
+        charge = number @ (basis.atomic_number - basis.pc - basis.pv)
+        basis.pv = np.maximum(basis.pv + rc.neutral_group * charge
+                              / (number @ rc.neutral_group), 0)
 
 
 def sim_fom(xtal, basis, cell, hkl, bloch, cbed, rc, variables):
@@ -1848,10 +1867,25 @@ def print_LACBED(bloch, cbed, rc, image_type):
                           variable_message(rc.refined_variable_type[j]))
 
 
+def group_name(basis, weight):
+    """name of a variable of rc.charge_groups"""
+    atoms = np.flatnonzero(weight)
+    names = [basis.atom_label[k] for k in atoms]
+    if len(names) > 4:
+        names = names[:2] + ["...", names[-1]]
+    what = "charge" if np.isclose(weight.sum(), 1) and np.all(
+        weight[atoms] == weight[atoms[0]]) else "scale of charges"
+    return f"{what} {' '.join(names)}"
+
+
 def variable_label(basis, rc, i):
     """name of variable i for graphs and text"""
     atom = rc.atom_refine_flag[i]
     label = variable_message(rc.refined_variable_type[i])
+    if rc.refined_variable_type[i] == 50 and len(rc.atom_refine_vec[i]) > 1:
+        return f"{basis.atom_name[atom]}, all atoms: {label}"
+    if rc.refined_variable_type[i] == 52:
+        return group_name(basis, rc.atom_refine_vec[i])
     if rc.refined_variable_type[i] in (10, 11):
         label += f" {rc.structure_factor_names[rc.atom_refine_vec[i]]}"
     if rc.refined_variable_type[i] == 20:
