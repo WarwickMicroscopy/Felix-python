@@ -112,6 +112,7 @@ It needs `felix.cif` and `felix.inp`, not `felix.hkl` or images. The
 | `ecp_angle` | Half the width of the pattern, degrees, default 10 |
 | `ecp_depth` | Mean depth of the electrons that carry the contrast, Å, along the beam. A list gives a pattern for each depth in the same calculation, e.g. `[100.0, 300.0, 1000.0]`. 0 (default) = calculate it |
 | `ecp_blur` | Standard deviation of the beam directions, degrees, default 0 |
+| `ecp_accuracy` | 0 (default) = fast. 1 = more weak beams that interact with each other, up to 3 times slower for large unit cells |
 | `image_radius` | Half the size of the pattern in pixels |
 | `g_limit` | Largest \|g\| of the beams, 1/Å, without 2π (0 = 2.0) |
 | `scatter_factor_method`, `absorption_method`, `debye_waller_constant` | As for LACBED patterns. *B* factors are important here, since thermal vibration smears the atoms |
@@ -135,6 +136,10 @@ the yield relative to a crystal without channelling, which is 1. The files are `
   image from a microscope may be rotated, or a mirror image of this.
 * The crystal is thicker than the depth of the electrons. A thin film on a substrate is not included.
 * The surface can be inclined, but not nearly parallel to the beam.
+* All beams up to `g_limit` are used, in three groups: strong beams are included fully, weak ones as a perturbation that includes
+  how they interact with each other, and the weakest each on its own. The rms error against a calculation with all beams included
+  fully, apart from a scale and a constant, is about 3–4 % of the contrast for Si at 20 kV, 8–9 % for SrRuO₃ and 12–14 % for LiNbO₃ at
+  10 kV. `ecp_accuracy = 1` makes this about 7–8 % for SrRuO₃ and 11–12 % for LiNbO₃.
 * With `g_limit = 0` the finest lines are not quite right. For Si at 10 kV the rms error is 20 % of the contrast in
   single pixels of 0.1°, and 9 % with `ecp_blur = 0.1`. `g_limit = 3.0` makes this 7 % and 4 %, but is slow for large unit cells.
 

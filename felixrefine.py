@@ -206,6 +206,8 @@ def read_inputs(path):
         if len(depths) == 0 or min(depths) < 0 or not 0 < rc.ecp_angle < 45:
             raise ValueError("ecp_depth has to be positive or 0, and ecp_angle "
                              "between 0 and 45 degrees")
+        if rc.ecp_accuracy not in (0, 1):
+            raise ValueError("ecp_accuracy has to be 0 or 1")
     else:
         px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
     if settings.get('refine_method', 1) != 1:

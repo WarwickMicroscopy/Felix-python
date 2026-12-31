@@ -32,8 +32,8 @@ from pylix_modules import simulate as sim
 
 G_LIMIT = 2.0  # 1/Angstrom, the largest |g| if g_limit = 0
 STRONG = 0.3  # beams with a larger (potential / deviation) are strong
-WEAK = 0.005  # and between these two limits a perturbation.  Fewer beams than
-#   this lose fine lines: see test_ecp.py for the accuracy
+WEAK = (0.02, 0.005)  # and between these limits weak, for ecp_accuracy = 0 and 1.
+#   All others are a correction, each on its own
 LARGE = 0.2  # as STRONG, for the waves that weak beams form together
 BLOCK = 0.6  # degrees, the distance between the parts that have the same beams
 
@@ -184,11 +184,11 @@ def deviations(bloch, k):
     return -(k @ bloch.g_pool.T + bloch.g_pool_mag**2 / 2) / bloch.big_k_mag
 
 
-def choose_pool(xtal, basis, cell, bloch, rc, k):
+def choose_pool(xtal, basis, cell, bloch, rc):
     """
-    The reflections that matter somewhere in the pattern, and for each
-    bloch.strength, the largest potential that atoms could give together.  (With
-    the potential itself forbidden reflections would be left out.)
+    All reflections up to the largest |g|, and for each bloch.strength, the
+    largest potential that atoms could give together.  (With the potential itself
+    forbidden reflections would be left out.)
     """
     basis_g = np.array([xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m])
     limit = rc.g_limit or 2 * np.pi * G_LIMIT
@@ -211,18 +211,9 @@ def choose_pool(xtal, basis, cell, bloch, rc, k):
         for j in np.flatnonzero(cell.basis_atom_index == i):
             total += basis.occupancy[i] * np.abs(f) * np.exp(-np.einsum(
                 'ij,jk,ik->i', bloch.g_pool, cell.u_aniso_m[j], bloch.g_pool) / 2)
-    strength = 2 * np.pi * bloch.relativistic_correction * total \
+    bloch.strength = 2 * np.pi * bloch.relativistic_correction * total \
         / (xtal.cell_volume * bloch.big_k_mag)
-    n = 2 * rc.image_radius  # a coarse grid of directions, with the edges
-    some = np.unique(np.linspace(0, n - 1, 25).astype(int))
-    s = deviations(bloch, k.reshape(n, n, 3)[np.ix_(some, some)].reshape(-1, 3))
-    smallest = np.where((s.min(axis=0) < 0) & (s.max(axis=0) > 0), 0,
-                        np.abs(s).min(axis=0))
-    keep = strength > WEAK * smallest
-    keep[0] = True
-    bloch.hkl_indices, bloch.strength = hkl[keep], strength[keep]
-    bloch.g_pool, bloch.g_pool_mag = bloch.g_pool[keep], bloch.g_pool_mag[keep]
-    bloch.n_hkl = int(keep.sum())
+    bloch.hkl_indices, bloch.n_hkl = hkl, len(hkl)
 
 
 class Differences:
@@ -243,6 +234,9 @@ class Differences:
                           / (xtal.cell_volume * bloch.big_k_mag)).reshape(shape)
         self.potential[tuple(self.most)] = 1j * self.potential[
             tuple(self.most)].imag  # the mean inner potential is already in K
+        self.elastic = ((self.potential + self.potential[::-1, ::-1, ::-1].conj())
+                        / 2).astype(np.complex64)
+        self.weak = WEAK[rc.ecp_accuracy]
         # the atoms: Z^2, smeared by their vibrations
         g = every @ np.array([xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m])
         atoms, sum_z = np.zeros(len(g), complex), 0.0
@@ -251,7 +245,7 @@ class Differences:
             sum_z += z
             atoms += z * np.exp(-1j * (g @ cell.atom_coordinate[j]) - np.einsum(
                 'ij,jk,ik->i', g, cell.u_aniso_m[j], g) / 2)
-        self.atoms = (atoms / sum_z).reshape(shape)
+        self.atoms = (atoms / sum_z).reshape(shape).astype(np.complex64)
 
     def __call__(self, table, first, second):
         """the matrix for two lists of indices [n, 3]"""
@@ -270,6 +264,9 @@ class Block:
     rest are a perturbation with two parts.  They follow the strong waves, psi_w
     = t psi_s, and since they are zero at the surface there is also a part -t
     psi_s(0) that goes on by itself.
+
+    There are thousands of even weaker beams.  Each follows the other waves by
+    itself, and mostly changes the level of the yield (see correct).
     """
 
     def __init__(self, xtal, bloch, table, k, depths):
@@ -279,7 +276,7 @@ class Block:
                             np.abs(s).min(axis=0))
         strong = bloch.strength > STRONG * smallest
         strong[0] = True
-        weak = ~strong & (bloch.strength > WEAK * smallest)
+        weak = ~strong & (bloch.strength > table.weak * smallest)
         n = np.count_nonzero(strong)
         beams = np.concatenate((np.flatnonzero(strong), np.flatnonzero(weak)))
         # m is the correction for an inclined surface, as in simulate.propagate
@@ -322,6 +319,28 @@ class Block:
         change = 1j * (self.value - self.value.conj()[:, None])
         self.free = [(q / (1 - depth * change)).astype(np.complex64)
                      for depth in depths]
+        self.correct(xtal, bloch, table, s, middle, beams, m)
+
+    def correct(self, xtal, bloch, table, s, middle, beams, m):
+        """
+        Adds the beams that are not in the list beams: the wave is
+        -(potential from the other waves) / (deviation parameter)
+        """
+        rest = np.ones(bloch.n_hkl, bool)
+        rest[beams] = False
+        waves, h = m[:, None] * self.both, bloch.hkl_indices[beams]
+        # in parts, since the matrices can be very large
+        for part in np.array_split(np.flatnonzero(rest), rest.sum() // 500 + 1):
+            m = 1 / np.sqrt(1 + bloch.g_pool[part] @ xtal.norm_dir_m
+                            / (middle @ xtal.norm_dir_m))[:, None]
+            h_part = bloch.hkl_indices[part]
+            v = (m * (table(table.elastic, h_part, h) @ waves)).astype(np.complex64)
+            t = -v / (s[:, part].mean(axis=0)[:, None] * m**2).astype(np.float32)
+            atoms = m * (table(table.atoms, h_part, h) @ waves)
+            change = (t.conj().T @ atoms).astype(np.complex64)
+            self.atoms += change + change.conj().T
+            self.potential += v.conj().T @ t
+            self.norm += t.conj().T @ t
 
     def channelling(self, j):
         """
@@ -382,7 +401,7 @@ def prepare(here):
         raise ValueError("The surface is almost parallel to the beam, which this "
                          "calculation can't do.  Check normal in felix.inp (it "
                          "points the same way as the beam)")
-    choose_pool(xtal, basis, cell, bloch, rc, k)
+    choose_pool(xtal, basis, cell, bloch, rc)
     return k, Differences(xtal, basis, cell, bloch, rc)
 
 

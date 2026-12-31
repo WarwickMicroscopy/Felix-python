@@ -102,6 +102,35 @@ def test_many_weak_beams(make, monkeypatch):
     assert images.min() > 0 and images.max() < 4
 
 
+def test_left_out_beams(make, monkeypatch):
+    """the correction for the weakest beams: closer to a calculation with all"""
+    def error():
+        here = make(g_limit=1.2, normal=[1, 0, 3])
+        k, table = ecp.prepare(here)
+        some = np.random.default_rng(4).choice(len(k), 10, replace=False)
+        found = np.array([ecp.one_block(here[0], here[4], table, k[[i]],
+                                        [100., 500.])[0][:, 0] for i in some])
+        return np.abs(found - right(here, k[some])).mean(axis=0)
+
+    known = []
+
+    def right(here, k):
+        if not known:
+            known.append(np.array([slow_yield(here, q) for q in k]))
+        return known[0]
+    with_them = error()
+    monkeypatch.setattr(ecp.Block, "correct", lambda *args: None)
+    assert np.all(with_them < 0.6 * error())
+
+
+def test_accuracy_setting(make):
+    """ecp_accuracy = 1 has more weak beams, and nearly the same result"""
+    fast, slow = make(), make(ecp_accuracy=1)
+    images = [ecp.simulate(here) for here in (fast, slow)]
+    difference = np.abs(images[0] - images[1]).mean()
+    assert 0 < difference < 0.05 * images[1].std()
+
+
 def test_symmetry(make, monkeypatch):
     """equivalent pixels: the same pattern as from all pixels"""
     here = make(ecp_depth=[300.0])
@@ -264,3 +293,5 @@ def test_wrong_settings(make):
             make(**wrong)
     with pytest.raises(ValueError, match="surface"):
         ecp.simulate(make(normal=[1, 0, 0]))
+    with pytest.raises(ValueError, match="ecp_accuracy"):
+        make(ecp_accuracy=2)

@@ -150,6 +150,7 @@ ecp_angle: half the width of the pattern in degrees (default 10).  image_radius 
 ecp_depth: mean depth of the backscattered electrons with contrast, Angstroms along the beam, e.g.
     [100.0, 300.0, 1000.0] for three patterns.  0 = calculate it (default)
 ecp_blur: standard deviation of the beam directions in degrees (default 0)
+ecp_accuracy: 0 = fast (default), 1 = more beams interact with each other, up to 3 times slower
     Here g_limit is the largest |g| of the beams, 1/A (0 = 2.0)
 
 Image processing:

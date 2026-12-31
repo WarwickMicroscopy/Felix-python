@@ -482,9 +482,9 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `mean_depth` | Mean depth of the collisions that give the contrast, for `ecp_depth = 0` |
 | `directions` | Wave vector of each pixel |
 | `deviations` | Deviation parameters of all beams |
-| `choose_pool` | The reflections that matter somewhere in the pattern |
+| `choose_pool` | All reflections up to `g_limit`, and how strong each could be |
 | `Differences` | Tables of the potential and of the atoms for all **g** − **h**, and matrices from them |
-| `Block` | The beams and matrices for directions that are close together. Weak beams are replaced by the modes that they form together. `Block.channelling` gives the yield for one direction and all depths |
+| `Block` | The beams and matrices for directions that are close together. Weak beams are replaced by the modes that they form together. `Block.correct` adds the weakest beams, each on its own. `Block.channelling` gives the yield for one direction and all depths |
 | `one_block` | Yield for all directions in a block |
 | `overlapping_blocks` | Divides the pattern into blocks that overlap and are blended |
 | `different_pixels` | Pixels that are not equivalent by symmetry |

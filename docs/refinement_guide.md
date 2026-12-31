@@ -275,7 +275,7 @@ simulation only. The settings and the model are described in the [reference](ref
 4. **First run**: `image_radius = 30` and `g_limit = 1.2`, to check the orientation. The `.png` has the indices of the strongest bands.
 5. **Beams.** Then use `g_limit = 0`, which is 2.0 Å⁻¹, and compare with a larger value, at least in a small pattern. A small
    `g_limit` gives the main bands but loses fine lines. Heavy atoms and low voltages need more. The time increases quickly with
-   `g_limit` and with the size of the unit cell.
+   `g_limit` and with the size of the unit cell. For a final result `ecp_accuracy = 1` is a little better, but slower.
 6. **Depth.** `ecp_depth = 0` calculates the mean depth. Always add one or two larger values, e.g. `[0.0, 300.0]`, which take
    very little more time. The calculated depth is an estimate and probably on the small side. Only trust features that are
    there for all reasonable depths.
