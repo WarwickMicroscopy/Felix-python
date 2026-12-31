@@ -253,6 +253,8 @@ reflection profiles. Then, in a copy of [examples/cRED](../examples/cRED) outsid
 2. **Beams.** The change with more beams is printed. More than 1% is too much: increase `min_strong_beams` and
    `g_limit`. High-angle reflections need a large `g_limit`, at least 3 Å⁻¹.
    Large cells have many more beams and need a smaller `g_limit`. Check with the change that is printed.
+   A change much smaller than the *R* factor of the fit makes no difference to the result, so use fewer beams at first.
+   Use `scatter_factor_method` 4 or 5 only for charge (step 8), it is slower and brings nothing for coordinates and *B*.
 3. **Refine** *B* first (`'D'`), then the coordinates (`'BD'`), with `refine_stages`.
 4. **Scale and shape of the crystal.** Try `scale_points = 8` and `thickness_spread = 0.2`. Keep them if *wR* is clearly
    better. They can change *B*, so compare the values with and without.

@@ -1289,7 +1289,20 @@ def hkl_make(xtal, hkl, bloch, rc):
     bloch.n_out = len(hkl_output)
 
 
-def structure_factors(xtal, basis, cell, rc, hkl, velocity=None):
+def plane_wave(hkl, position):
+    """
+    exp(-2 pi i hkl.position) for a list of indices.  It is a product of three
+    factors, from short tables for h, k and l.
+    """
+    result = 1
+    for index, x in zip(np.asarray(hkl, dtype=int).T, position):
+        low = index.min()
+        table = np.exp(-2j * np.pi * x * np.arange(low, index.max() + 1))
+        result = result * table[index - low]
+    return result
+
+
+def structure_factors(xtal, basis, cell, rc, hkl, velocity=None, atoms=None):
     """
     Sum of the scattering factors of all atoms in the unit cell, in Angstroms,
     for a list of indices [n, 3]: the elastic and the absorptive part.
@@ -1298,31 +1311,39 @@ def structure_factors(xtal, basis, cell, rc, hkl, velocity=None):
     second part is zero.  The table is for isotropic B.  It comes from an
     integral over the plane at right angles to the beam, so for an anisotropic
     atom we use the mean of U in that plane.
+
+    With atoms, a list of numbers in the basis, only these are in the sum.
     """
     g = hkl @ np.array([xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m])
     g_mag, back = np.unique(np.round(np.linalg.norm(g, axis=1), 6),
                             return_inverse=True)
     elastic = np.zeros(len(g), dtype=np.complex128)
     absorbed = np.zeros(len(g), dtype=np.complex128)
-    for i in range(basis.n_atoms):
-        f_g = scattering_factor(xtal, basis, rc, g_mag, i)
-        absorbing = {}  # f' for each different B
+    # atoms of the same kind have the same f, and f' if B is the same too
+    scattering, absorbing = {}, {}
+    for i in range(basis.n_atoms) if atoms is None else atoms:
+        kind = (basis.atomic_number[i],) + (
+            (basis.kappa[i], basis.pv[i]) if rc.scatter_factor_method in (4, 5)
+            else ())
+        if kind not in scattering or rc.plot > 2:  # which plots each atom
+            scattering[kind] = scattering_factor(xtal, basis, rc, g_mag, i)
+        f_g = scattering[kind][back]
         # The Structure Factor Equation
         for k in np.flatnonzero(cell.basis_atom_index == i):
-            debye_waller = np.einsum('ij,jk,ik->i', g, cell.u_aniso_m[k], g)
-            wave = basis.occupancy[i] * np.exp(
-                -1j * (g @ cell.atom_coordinate[k]) - debye_waller / 2)
-            elastic += f_g[back] * wave
+            debye_waller = np.sum((g @ cell.u_aniso_m[k]) * g, axis=1)
+            wave = basis.occupancy[i] * np.exp(-debye_waller / 2) \
+                * plane_wave(hkl, cell.atom_position[k])
+            elastic += f_g * wave
             if rc.absorption_method == 2 and velocity:
                 # only vibrations at right angles to the beam count
                 u = cell.u_aniso_m[k]
-                b = round(4 * np.pi**2 * (
+                b = basis.atomic_number[i], round(4 * np.pi**2 * (
                     np.trace(u) * 2 / 3 if rc.cred_file  # all directions
                     else u[0, 0] + u[1, 1]), 8)
                 if b not in absorbing:
                     absorbing[b] = rc.absorption_scale * f_thomas(
-                        g_mag, b, basis.atomic_number[i], velocity)
-                absorbed += absorbing[b][back] * wave
+                        g_mag, b[1], b[0], velocity)[back]
+                absorbed += absorbing[b] * wave
     return elastic, absorbed
 
 
@@ -1629,13 +1650,21 @@ def shell_density(Z, orbitals, occupation, method, r):
 
 def shell_factor(Z, orbitals, occupation, method, q):
     """X-ray scattering factor of a set of orbitals; q in 1/Bohr radius"""
+    return np.copy(shell_factor_table(
+        Z, tuple((o, occupation[o]) for o in orbitals), method, q.tobytes()))
+
+
+@functools.lru_cache(maxsize=256)
+def shell_factor_table(Z, orbitals, method, q):
+    """as shell_factor, for arguments that lru_cache can compare"""
+    q = np.frombuffer(q)
     f_x = np.zeros_like(q)
     q3 = np.maximum(q, 1e-6)[:, None, None]
-    for orbital in orbitals:
+    for orbital, electrons in orbitals:
         c_n, zeta, n = slater(Z, orbital, method)
         zz = zeta[:, None] + zeta[None, :]
         nn = n[:, None] + n[None, :]
-        f_x += occupation[orbital] * np.sum(
+        f_x += electrons * np.sum(
             c_n[:, None] * c_n[None, :] * np.exp(gammaln(nn))
             * np.sin(nn * np.arctan2(q3, zz))
             / (q3 * (zz**2 + q3**2)**(nn / 2)), axis=(1, 2))

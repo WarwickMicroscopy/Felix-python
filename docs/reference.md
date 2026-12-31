@@ -74,7 +74,7 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 | `cred_resolution` | With `cred_frames`: largest \|g\| to measure, 1/Å. Default 0 = the same as in the PETS data |
 | `cred_signal` | With `cred_frames`: smallest intensity to use, relative to its error, default 10 |
 | `orientation_window` | Half the width, in frames, of the rolling window that is used to correct the orientation, default 25. 0 = one correction for all frames |
-| `g_limit`, `min_strong_beams` | The beams: largest \|g\| in 1/Å (0 = 3.0), and how many are included fully in each group of 4 frames |
+| `g_limit`, `min_strong_beams` | The beams: largest \|g\| in 1/Å (0 = 3.0), and how many are included fully in each group of 4 frames. This is a (root mean square) average: frames with many important beams get more and others fewer, for the same time |
 | `thickness_spread` | Standard deviation of the thickness, relative. A value above 0 is a starting value and is refined. Default 0, the same thickness everywhere |
 | `beam_spread` | Angular spread of the beam: half width at half maximum of a Lorentzian, in degrees. A value above 0, e.g. 0.02, is a starting value and is refined. Default 0, a parallel beam. Takes about 9 times longer |
 | `scale_points` | The scale of the simulation is linear between this number of points in the rotation, for an illuminated volume that changes. Default 1 = constant |
@@ -109,6 +109,11 @@ directions. Directions along the movement of the reflections have no effect on a
 another time in the rotation. Those at right angles to it change which other reflections are excited, and are
 represented by 9 tilts about y. When the width is refined only their weights change. A mosaic spread of the crystal and
 small random errors of the orientation have nearly the same effect, so the width is the sum of all of these.
+
+**Derivatives.** With 4 or more variables the derivatives for the least-squares fit are calculated directly, from the
+eigenvectors of the structure matrix, and not from one simulation for each variable. Lattice parameters, angles and the
+voltage still need simulations. The change of the correction for weak beams is left out, which gives an error of a few
+% in the derivatives, but none in the figure of merit.
 
 **Comparison.** The sum of all frames in which a reflection was measured. The figure of merit is *wR*² for intensities;
 *R* for amplitudes and *wR* are printed too. The width of the rocking curves is found at the
