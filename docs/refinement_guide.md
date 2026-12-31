@@ -271,7 +271,8 @@ reflection profiles. Then, in a copy of [examples/cRED](../examples/cRED) outsid
    shape for strong reflections points to the thickness or orientation. The right shape with a wrong area points
    to the structure, the scale, or the measured intensity.
 7. **Single frames.** `fit_frames = 1` uses the shape of the curves too. It is about twice as slow. Do it when the
-   integrated intensities fit well, and use `thickness_spread` with it.
+   integrated intensities fit well, and use `thickness_spread` with it. If the widths of the curves are wrong for some
+   directions, `anisotropic_mosaic = 1` refines a mosaic spread that depends on the direction in the crystal.
 8. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
    for charge. They need a very good match before, since the effect is on a few reflections with small |g|.
 

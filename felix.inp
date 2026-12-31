@@ -146,6 +146,8 @@ cred_error: relative error of each intensity, added to that given by PETS (defau
 fit_frames: 1 = fit every frame of the rocking curves, 0 = only integrated intensities (default)
 frame_error: for fit_frames, the error of each frame relative to the maximum of its curve (default 0.03)
 position_error: for fit_frames, the error of the position of a curve, degrees (default 0.01)
+anisotropic_mosaic: 1 = with fit_frames, the mosaic spread depends on the direction in the
+    crystal, 0 = it is the same for all directions (default)
 plot_curves: *_rocking_curves.pdf with the rocking curves of all reflections, simulated and observed,
     in the order 'frame', 'hkl', 'intensity' or 'misfit' (worst first).  '' = no (default)
 plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = the thickness along

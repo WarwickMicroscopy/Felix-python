@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 import numpy as np
 from scipy import sparse
 from scipy.optimize import minimize
+from scipy.signal import lfilter
 from scipy.special import jv
 from pylix_modules import pylix as px
 from pylix_modules import potential as pot
@@ -42,6 +43,7 @@ WEAK = 0.05  # 1/Angstrom, |s| of the beams included as a perturbation
 SLOWEST = 0.15  # see crossing_speed, slower reflections are not refined
 # directions that represent the angular width of the beam, half widths
 TILTS = (0.0, 0.6, 1.5, 3.5, 9.0)
+UNSTEADY = 0.05  # scatter of the angular steps, more is noise, see steady_angles
 WIDEST = 0.5  # degrees, limit for the mosaic and bending in blur_matrix
 WORKERS = max((os.cpu_count() or 2) // 2, 1)
 
@@ -71,9 +73,13 @@ class Rotation:
         default_factory=lambda: np.zeros(1))
     left_out: list = field(default_factory=list)  # see select
     by_frame: bool = False  # fit every frame, not only integrated intensities
-    blur: tuple = (0.01, 0.1, 0.3)  # mosaic, bending, part, see blur_matrix
+    # mosaic (1 or 6 numbers), bending, part, see blur_matrix
+    blur: tuple = (0.01, 0.1, 0.3)
     path: np.ndarray | None = None  # g_x / g_y of each reflection
+    axis: np.ndarray | None = None  # see tilt_axes
+    blur_sigma: np.ndarray | None = None  # covariance of blur
     aligned: bool = False  # orientation from complete curves, see align
+    pairs: tuple | None = None  # see frame_pairs
 
     @property
     def reflection(self):
@@ -112,7 +118,9 @@ def read_pets(path):
     cell        a, b, c, alpha, beta, gamma, Angstroms and degrees
     ub          orientation matrix, 1/Angstrom, x along the rotation axis
     wavelength  Angstroms
-    angle       of each virtual frame, degrees
+    angle       of each virtual frame, degrees (alpha)
+    beta        second tilt of each virtual frame, degrees.  The crystal is
+                turned by beta about y, and then by alpha about x
     merged      number of frames in a virtual frame
     between     number of frames from one virtual frame to the next
     data        rows of h, k, l, intensity, sigma, number of virtual frame
@@ -149,10 +157,11 @@ def read_pets(path):
         return int(float(found[0].split(':')[-1])) if found else default
 
     axes = table('_diffrn_zone_axis_alpha')
-    beta = axes.get('_diffrn_zone_axis_beta', np.zeros(1))
-    if np.any(np.abs(beta) > 1e-3):
-        raise ValueError(f"beta changes in {path}, only one rotation axis "
-                         "is possible")
+    alpha = axes['_diffrn_zone_axis_alpha']
+    beta = axes.get('_diffrn_zone_axis_beta', np.zeros(len(alpha)))
+    if np.ptp(beta) > 5:
+        raise ValueError(f"beta changes by {np.ptp(beta):.1f} degrees in {path}, "
+                         "only one rotation axis is possible")
     data = table('_refln_zone_axis_id')
     return dict(
         cell=[number(f'_cell_length_{x}') for x in 'abc']
@@ -160,7 +169,7 @@ def read_pets(path):
         ub=np.array([[number(f'_diffrn_orient_matrix_UB_{i}{j}')
                       for j in (1, 2, 3)] for i in (1, 2, 3)]),
         wavelength=number('_diffrn_radiation_wavelength'),
-        angle=axes['_diffrn_zone_axis_alpha'],
+        angle=alpha, beta=beta,
         merged=setting('number of merged frames', 1),
         between=setting('step between frames', 1),
         data=np.column_stack([data[f'_refln_{x}'] for x in (
@@ -243,6 +252,29 @@ def load(xtal, bloch, rc):
     return data
 
 
+def steady_angles(pets):
+    """
+    Angles alpha and beta of the virtual frames.  PETS can refine them for each
+    frame, and then they have errors that are a large part of the step from one
+    frame to the next.  In the simulation, an integral over the angles in each
+    frame, this is much worse than a small smooth error, which is corrected later
+    by refine_orientation.  So then a constant speed and beta are used.
+    """
+    alpha, beta = pets['angle'], pets['beta']
+    n = np.arange(len(alpha))
+    if len(n) < 3:
+        return alpha, beta
+    line = np.polyval(np.polyfit(n, alpha, 1), n)
+    step = abs(line[1] - line[0])
+    # the second difference is small for a speed that changes slowly
+    noise = max(np.std(np.diff(x, 2)) for x in (alpha, beta)) / np.sqrt(6)
+    if noise < UNSTEADY * step:
+        return alpha, beta
+    print(f"  The angles in the .cif_pets file have errors of {noise:.3f} degrees, "
+          f"compared with a step of {step:.3f}. A constant speed is used instead")
+    return line, np.full(len(n), beta.mean())
+
+
 def load_pets(xtal, bloch, rc):
     """the data as they were integrated by PETS, see load"""
     def find(name):
@@ -255,6 +287,7 @@ def load_pets(xtal, bloch, rc):
             f"The wavelength is {pets['wavelength']} Å in {rc.cred_file}, but "
             f"{wavelength:.5f} Å for accelerating_voltage_kv = "
             f"{rc.accelerating_voltage_kv:g}")
+    pets['angle'], pets['beta'] = steady_angles(pets)
     n_merged, between = pets['merged'], pets['between']
     step = (pets['angle'][-1] - pets['angle'][0]) \
         / (len(pets['angle']) - 1) / between
@@ -267,8 +300,16 @@ def load_pets(xtal, bloch, rc):
     step = np.radians(step)
     angle[:ok[0]] = angle[ok[0]] - step * np.arange(ok[0], 0, -1)
     angle[ok[-1]+1:] = angle[ok[-1]] + step * np.arange(1, n_frames - ok[-1])
-    data = Rotation(crystal_orientation(xtal, pets), angle, step,
-                    np.zeros((n_frames, 2)), None, None, None, None, None, None)
+    # a constant beta belongs to the orientation, small changes are corrections:
+    # about the axis (0, cos alpha, sin alpha), and turns about z have no effect
+    tilt = np.radians(pets['beta'].mean())
+    orientation = np.array([[np.cos(tilt), 0, np.sin(tilt)], [0, 1, 0], [
+        -np.sin(tilt), 0, np.cos(tilt)]]) @ crystal_orientation(xtal, pets)
+    turn = np.zeros((n_frames, 2))
+    turn[:, 1] = np.cos(angle) * (np.radians(np.interp(
+        np.arange(n_frames), np.arange(len(pets['beta'])) * between
+        + (n_merged - 1) / 2, pets['beta'])) - tilt)
+    data = Rotation(orientation, angle, step, turn, *[None] * 6)
     print(f"cRED data: {n_frames} frames of {np.degrees(step):.4f} degrees, "
           f"from {np.degrees(angle[0]):.1f} to {np.degrees(angle[-1]):.1f}")
 
@@ -1085,11 +1126,82 @@ def comparison(data, rc):
     return (FrameComparison if data.by_frame else Comparison)(data, rc)
 
 
-def blur_matrix(data, mosaic, bend, part_bent):
+def mosaic_matrix(mosaic):
+    """
+    The symmetric matrix [3, 3] of six numbers xx, yy, zz, xy, xz, yz, in the
+    orthogonal frame of the crystal (x along a, z along c*).  A tilt about the
+    unit vector n has the half width |matrix n|, so the eigenvalues are the half
+    widths for tilts about the principal axes, the eigenvectors.
+    """
+    xx, yy, zz, xy, xz, yz = mosaic
+    return np.array([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]])
+
+
+def principal_widths(mosaic, sigma=None):
+    """
+    Half widths for tilts about the three principal axes, the largest first, the
+    axes [3, 3] in rows, and uncertainties of the widths from those of the six
+    numbers (covariance matrix)
+    """
+    value, vector = np.linalg.eigh(mosaic_matrix(mosaic))
+    value, vector = value[::-1], vector.T[::-1]
+    x, y, z = vector.T
+    change = np.array([x * x, y * y, z * z, 2 * x * y, 2 * x * z, 2 * y * z]).T
+    error = None if sigma is None else np.sqrt(np.maximum(
+        np.einsum('ni,ij,nj->n', change, sigma, change), 0))
+    return value, vector, error
+
+
+def tilt_axes(here, data):
+    """
+    The axis, in the frame of the crystal, about which a tilt moves each
+    reflection through the Ewald sphere: at right angles to g and to the beam.
+    A tilt about g has no effect.
+    """
+    g = deviation(here[0], here[4], data, data.hkl, data.centre)[1]
+    axis = np.column_stack((g[:, 1], -g[:, 0], 0 * g[:, 0])) \
+        / np.linalg.norm(g[:, :2], axis=1)[:, None]
+    return np.einsum('nji,nj->ni', rotations(data, data.centre), axis)
+
+
+def limited_blur(blur, step):
+    """blur + step inside the limits; no half width can be negative"""
+    blur, step = np.asarray(blur, dtype=float), np.asarray(step, dtype=float)
+    new = blur + step
+    if len(blur) == 3:
+        mosaic = [np.clip(new[0], blur[0] / 3, min(3 * blur[0] + 0.005, WIDEST))]
+    else:
+        largest = np.abs(np.linalg.eigvalsh(mosaic_matrix(blur[:-2]))).max()
+        value, vector = np.linalg.eigh(mosaic_matrix(new[:-2]))
+        value = np.clip(value, 0, min(3 * largest + 0.005, WIDEST))
+        m = (vector * value) @ vector.T
+        mosaic = [m[0, 0], m[1, 1], m[2, 2], m[0, 1], m[0, 2], m[1, 2]]
+    return np.array([
+        *mosaic, np.clip(blur[-2] + np.clip(step[-2], -0.1, 0.1), -WIDEST, WIDEST),
+        np.clip(new[-1], 0, 1)])
+
+
+def blur_text(blur, covariance):
+    """lines that describe the blur, with uncertainties"""
+    sigma = np.sqrt(np.diag(covariance))
+    bend = f"bending {blur[-2]:.4f} +/- {sigma[-2]:.4f} degrees for " \
+        f"{100*blur[-1]:.0f} +/- {100*sigma[-1]:.0f}% of the crystal"
+    if len(blur) == 3:
+        return [f"Mosaic {blur[0]:.4f} +/- {sigma[0]:.4f}, {bend}"]
+    width, axes, error = principal_widths(blur[:-2], covariance[:-2, :-2])
+    return ["Mosaic, half widths of tilts about axes in the crystal (x = a, "
+            "z = c*)"] + [
+        f"  {w:.4f} +/- {e:.4f} degrees about {a[0]:+.2f} {a[1]:+.2f} {a[2]:+.2f}"
+        for w, e, a in zip(width, error, axes)] + [
+            bend[0].upper() + bend[1:]]
+
+
+def blur_matrix(data, *blur):
     """
     A sparse matrix that changes simulated curves (rows) into those of a crystal
-    with a range of orientations, and a beam with a range of directions:
-    mosaic : half width of a Lorentzian, degrees, for tilts in all directions
+    with a range of orientations, and a beam with a range of directions.  blur is
+    mosaic : half width of a Lorentzian, degrees, for tilts in all directions, or
+        six numbers if it depends on the direction, see mosaic_matrix
     part_bent : this part of the crystal has another range of orientations, an
         exponential distribution about the rotation axis with a mean of
     bend : degrees of rotation.  It gives a tail on the same side for all
@@ -1097,41 +1209,56 @@ def blur_matrix(data, mosaic, bend, part_bent):
         at later frames.  The complete distribution has its mean at 0, since a
         constant shift belongs to the orientation.
     """
-    n = np.diff(data.first)
-    # all pairs of rows of the same reflection
-    row = np.repeat(np.arange(len(data.frame)), np.repeat(n, n))
-    start = np.repeat(np.repeat(data.first[:-1], n), np.repeat(n, n))
-    column = start + np.arange(len(row)) - np.repeat(
-        np.append(0, np.cumsum(np.repeat(n, n))[:-1]), np.repeat(n, n))
-    away = (data.frame[row] - data.frame[column]).astype(float)
-    if data.step * bend < 0:
-        away = -away
-    width = np.radians(abs(mosaic)) / abs(data.step) * np.hypot(1, data.path)
-    width = np.maximum(width, 0.02)[data.reflection[row]]
+    *mosaic, bend, part_bent = blur
+    mosaic = abs(mosaic[0]) if len(mosaic) == 1 else np.linalg.norm(
+        data.axis @ mosaic_matrix(mosaic), axis=1)
+    direction = -1 if data.step * bend < 0 else 1
+    row_start, column, reflection, difference = frame_pairs(data)
+    width = np.radians(mosaic) / abs(data.step) * np.hypot(1, data.path)
+    width = np.maximum(width, 0.02)[:, None]
     tail = np.radians(abs(bend)) / abs(data.step)
-    away = away + part_bent * tail
+    bent = tail > 1e-6 and part_bent > 0
+    q = np.exp(-1 / tail) if bent else 0.0
+    more = int(min(200, np.ceil(np.log(1e-5) / np.log(q)))) if q > 1e-9 else 1
 
     def twice(x):
         """second integral of the Lorentzian"""
         x = x / width
         return width * (x * np.arctan(x) - 0.5 * np.log1p(x**2)) / np.pi
 
-    def part(x):
-        return twice(x + 1) - 2 * twice(x) + twice(x - 1)
-
-    # both distributions are linear between frames: the mean is right, and the
+    # The values depend only on the reflection and the difference between the
+    # frames, so there is a table of them [n_reflections, n_differences].
+    # Both distributions are linear between frames: the mean is right, and the
     # result is a smooth function even if a shift is a small part of a frame
-    value = part(away)
-    if tail > 1e-6:
-        q = np.exp(-1 / tail)
-        value *= 1 - part_bent * tail * (1 - q)
-        weight = part_bent * tail * (1 - q)**2
-        for lag in range(1, 200):
-            if weight < 1e-4:
-                break
-            value += weight * part(away - lag)
-            weight *= q
-    return sparse.csr_matrix((value, (row, column)), shape=(len(data.frame),) * 2)
+    most = int(np.abs(difference).max())
+    away = np.arange(-most - more - 1, most + 2) + part_bent * tail
+    value = np.diff(twice(away), 2, axis=1)  # differences -most-more to most
+    if bent:
+        # sum over k = 0, 1, .. of q^k times the value at difference - 1 - k
+        late = lfilter([0.0, 1.0], [1.0, -q], value, axis=1)
+        value = (1 - part_bent * tail * (1 - q)) * value \
+            + part_bent * tail * (1 - q)**2 * late
+    return sparse.csr_matrix(
+        (value[reflection, direction * difference + most + more], column, row_start),
+        shape=(len(data.frame),) * 2)
+
+
+def frame_pairs(data):
+    """
+    All pairs of rows (r, c) of the same reflection, sorted by r: the first pair
+    of each r, then c, the reflection and the difference of the frames of each
+    pair.  They are kept until the list of reflections changes.
+    """
+    if data.pairs is None or data.pairs[0] is not data.first:
+        n = np.diff(data.first)
+        each_row = np.repeat(n, n)
+        row = np.repeat(np.arange(len(data.frame)), each_row)
+        begin = np.append(0, np.cumsum(each_row))
+        column = np.repeat(np.repeat(data.first[:-1], n), each_row) \
+            + np.arange(len(row)) - np.repeat(begin[:-1], each_row)
+        data.pairs = data.first, begin, column, data.reflection[row], \
+            data.frame[row] - data.frame[column]
+    return data.pairs[1:]
 
 
 def blurred_rows(data, rows, blur=None):
@@ -1215,8 +1342,8 @@ def simulate_at(here, data, values, t, spread, width=0.0, blur=None):
     Integrated intensities for these variables, and their derivatives for the
     thickness and (those that are not zero) the spread of thickness and the
     angular width of the beam.  If single frames are fitted the intensities are
-    those of each frame, with this blur (default data.blur), and its three
-    parameters have derivatives too.
+    those of each frame, with this blur (default data.blur), and its
+    parameters (3 or 8) have derivatives too.
     """
     xtal, basis, rc = here[0], here[1], here[6]
     rc.refined_variable = np.array(values, dtype=float)
@@ -1236,12 +1363,18 @@ def simulate_at(here, data, values, t, spread, width=0.0, blur=None):
     if not data.by_frame:
         return now, easy
     blur = np.array(data.blur if blur is None else blur, dtype=float)
-    change = []
-    for d in np.diag([1e-3, 1e-3, 0.01]):
-        # a bending can have both signs
-        less = np.maximum(blur - d, [1e-4, -np.inf, 0])
-        change.append((blurred_rows(data, now, blur + d)
-                       - blurred_rows(data, now, less)) / (blur + d - less).sum())
+    lowest = np.full(len(blur), -np.inf)  # a bending can have both signs
+    lowest[-1] = 0
+    if len(blur) == 3:
+        lowest[0] = 1e-4
+
+    def slope_of(d):
+        less = np.maximum(blur - d, lowest)
+        return (blurred_rows(data, now, blur + d)
+                - blurred_rows(data, now, less)) / (blur + d - less).sum()
+    with ThreadPoolExecutor(WORKERS) as pool:
+        change = list(pool.map(slope_of, np.diag(
+            [1e-3] * (len(blur) - 1) + [0.01])))
     return blurred_rows(data, now, blur), \
         np.concatenate((blurred_rows(data, easy, blur), change))
 
@@ -1318,6 +1451,9 @@ def start_refinement(here, data):
     cbed.weight = np.full(n, 1 / n)
     rc.fit_log, rc.param_log, rc.best_fit = [], [], np.inf
     data.by_frame = bool(rc.fit_frames)
+    if rc.anisotropic_mosaic and not rc.fit_frames:
+        raise ValueError("anisotropic_mosaic needs fit_frames = 1, integrated "
+                         "intensities do not depend on it")
     if (rc.beam_spread > 0) != (len(data.tilts) > 1):
         data.tilts, data.blocks = beam_tilts(rc.beam_spread), None
     if data.blocks is None or bloch.strong_beam_indices is None:
@@ -1330,6 +1466,10 @@ def start_refinement(here, data):
         if not data.aligned:
             t = rc.thickness[len(rc.thickness) // 2]
             align(here, data, t, rc.thickness_spread, rc.beam_spread)
+        data.axis = tilt_axes(here, data)
+        if rc.anisotropic_mosaic and len(data.blur) == 3:
+            # the same in all directions, for a start
+            data.blur = (data.blur[0],) * 3 + (0.0,) * 3 + data.blur[1:]
     if len(rc.thickness) > 1:
         foms = scan_thickness(here, data, rc.thickness, rc.thickness_spread,
                               rc.beam_spread)
@@ -1338,6 +1478,12 @@ def start_refinement(here, data):
             rc.thickness_scan = (np.copy(rc.thickness), foms)
         print(f"  Best thickness {rc.thickness[rc.best_t]/10:.1f} nm, figure "
               f"of merit {100*foms.mean(axis=1)[rc.best_t]:.2f}%")
+        if rc.best_t in (0, len(rc.thickness) - 1):
+            text = f"The best thickness, {rc.thickness[rc.best_t]/10:g} nm, is at " \
+                "the end of the range. Change initial_thickness or final_thickness"
+            print(f"  ***{text}***")
+            if text not in rc.warnings:
+                rc.warnings.append(text)
     if rc.beam_spread > 0:
         find_width(here, data)
 
@@ -1461,9 +1607,9 @@ def refine(here, data, max_cycles=30):
             if n_s else "") + (
             f"\n  Angular width of the beam {width:.4f} +/- "
             f"{sigma[n_v+n_s+1]:.4f} degrees" if n_b else "") + (
-            f"\n  Mosaic {blur[0]:.4f} +/- {sigma[-3]:.4f}, bending "
-            f"{blur[1]:.4f} +/- {sigma[-2]:.4f} degrees for {100*blur[2]:.0f} +/- "
-            f"{100*sigma[-1]:.0f}% of the crystal" if data.by_frame else "")
+            "".join("\n  " + line for line in blur_text(
+                blur, covariance[-len(blur):, -len(blur):]))
+            if data.by_frame else "")
 
     print(f"  At the start: figure of merit {100*fom:.3f}%, {text(now)}, "
           f"{len(data.hkl)} reflections"
@@ -1509,11 +1655,8 @@ def refine(here, data, max_cycles=30):
             s_new = float(np.clip(spread + step[n_v+1], 0.01, 0.6)) if n_s else 0
             b_new = float(np.clip(width + step[n_v+n_s+1], width / 3, 3 * width)
                           ) if n_b else 0.0
-            blur_new = blur if not data.by_frame else np.array([
-                np.clip(blur[0] + step[-3], blur[0] / 3,
-                        min(3 * blur[0] + 0.005, WIDEST)),
-                np.clip(blur[1] + np.clip(step[-2], -0.1, 0.1), -WIDEST, WIDEST),
-                np.clip(blur[2] + step[-1], 0, 1)])
+            blur_new = blur if not data.by_frame else limited_blur(
+                blur, step[-len(blur):])
             new, easy_new = simulate_at(here, data, trial, t_new, s_new, b_new,
                                         blur_new)
             result = compare.misfit(new).mean()
@@ -1563,6 +1706,8 @@ def refine(here, data, max_cycles=30):
     rc.refined_thickness, rc.thickness_spread = t, spread
     rc.spread_sigma = sigma[n_v+1] if n_s else 0.0
     rc.beam_spread, data.blur = width, tuple(blur)
+    if data.by_frame:
+        data.blur_sigma = covariance[-len(blur):, -len(blur):]
     rc.beam_sigma = sigma[n_v+n_s+1] if n_b else 0.0
     rc.best_var, rc.best_fit = np.copy(best), fom
     rc.pattern_fom = compare.misfit(now)
@@ -1643,7 +1788,8 @@ def fit_curves(here, data, strongest=150):
     if data.by_frame:
         now = simulate_at(here, data, rc.refined_variable, rc.refined_thickness,
                           rc.thickness_spread, rc.beam_spread)[0]
-        return 0.0, data.blur[0], now * comparison(data, rc).scale(now)
+        return 0.0, float(np.mean(principal_widths(data.blur[:-2])[0])) if len(
+            data.blur) > 3 else data.blur[0], now * comparison(data, rc).scale(now)
     nodes, w = spread_thickness(rc.refined_thickness, rc.thickness_spread)
     # single frames need more angles
     rows = w @ simulate(here, data, nodes, 2.0,

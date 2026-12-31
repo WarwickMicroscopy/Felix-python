@@ -43,7 +43,7 @@ MOUNT = turned(2, 23) @ turned(1, 37) @ turned(0, 11)  # of the crystal
 B = np.diag([1 / 3.95, 1 / 3.95, 1 / 4.05])
 
 
-def write_pets(path, reflections=(), beta=0.0, merged=5):
+def write_pets(path, reflections=(), beta=0.0, merged=5, beta_0=0.0):
     """a .cif_pets file, virtual frames move by one frame"""
     ub = MOUNT @ B
     names = [f"_diffrn_zone_axis_{x}" for x in (
@@ -58,7 +58,7 @@ def write_pets(path, reflections=(), beta=0.0, merged=5):
     lines += [f"Virtual frame settings: number of merged frames: {merged}",
               "step between frames: 1", "", "loop_"] + names
     n = N_FRAMES - merged + 1
-    lines += [f"{i+1} 0 0 1 0 {-30+(i+(merged-1)/2)*STEP:.4f} {beta*i:.3f} 0 1"
+    lines += [f"{i+1} 0 0 1 0 {-30+(i+(merged-1)/2)*STEP:.4f} {beta_0+beta*i:.3f} 0 1"
               for i in range(n)]
     lines += ["", "loop_"] + [f"_refln_{x}" for x in (
         "index_h", "index_k", "index_l", "intensity_meas", "intensity_sigma",
@@ -194,6 +194,48 @@ def test_read_pets(tmp_path):
     write_pets(path, beta=0.1)
     with pytest.raises(ValueError, match="beta"):
         cred.read_pets(path)
+
+
+def test_second_tilt(make, tmp_path):
+    """a large beta that changes a little, as PETS writes it for some holders"""
+    write_pets(tmp_path / "data.cif_pets", beta=0.01, merged=1, beta_0=12.0)
+    write_profiles(tmp_path / "curves.dat", [
+        ((1, 0, 0), np.arange(5), np.ones(5), np.ones(5))])
+    here = prepared(make())
+    data = cred.load_pets(here[0], here[4], here[6])
+    for f in (0, 120, N_FRAMES - 1):
+        right = turned(0, -30 + STEP * f) @ turned(1, 12 + 0.01 * f) @ MOUNT
+        # only the direction of the beam matters
+        assert np.allclose(cred.rotations(data, [f])[0][2], right[2], atol=3e-4)
+
+
+def test_steady_angles(capsys):
+    """errors of single frames are removed, a changing speed is not"""
+    n = np.arange(200)
+    good = dict(angle=-30 + 0.1 * n + 0.3 * np.sin(n / 30), beta=0.001 * n)
+    for a, b in zip(cred.steady_angles(good), (good['angle'], good['beta'])):
+        assert np.array_equal(a, b)
+    rng = np.random.default_rng(0)
+    line = -30 + 0.1 * n
+    a, b = cred.steady_angles(dict(angle=line + rng.normal(0, 0.03, 200),
+                                   beta=rng.normal(0.1, 0.03, 200)))
+    assert np.allclose(a, line, atol=0.01) and np.allclose(b, 0.1, atol=0.01)
+    assert "errors of 0.03" in capsys.readouterr().out
+    # numbers with three decimals are not noise
+    a = np.round(line, 3)
+    assert cred.steady_angles(dict(angle=a, beta=0 * a))[0] is a
+
+
+def test_thickness_at_the_end_of_the_range(make, tmp_path, capsys):
+    simulated_data(make, tmp_path, thickness=430.0)
+    for last, wrong in ((301.0, True), (501.0, False)):
+        here = prepared(make(refine_mode='D', atomic_sites=[2],
+                             initial_thickness=200.0, final_thickness=last,
+                             delta_thickness=50.0))
+        data = cred.load(here[0], here[4], here[6])
+        cred.start_refinement(here, data)
+        assert ("end of the range" in capsys.readouterr().out) == wrong
+        assert any("end of the range" in x for x in here[6].warnings) == wrong
 
 
 def test_read_profiles(tmp_path):
@@ -482,6 +524,7 @@ def frame_data(here):
     """complete curves for tests of single frames"""
     data = crossings(here, empty_data(here), half=6)
     data.by_frame, data.path = True, cred.path_ratio(here, data)
+    data.axis = cred.tilt_axes(here, data)
     return data
 
 
@@ -512,6 +555,50 @@ def test_blur_of_the_curves(make):
     # a smooth function of the bending
     x = [cred.blurred_rows(data, peak, (0.01, b, 0.4)) for b in (-1e-3, 0, 1e-3)]
     assert np.abs(x[0] - x[1]).max() < 0.02 and np.abs(x[2] - x[1]).max() < 0.02
+
+
+def test_mosaic_matrix():
+    """half widths about the principal axes, their uncertainties and limits"""
+    turn = turned(0, 25) @ turned(2, 40)
+    m = turn @ np.diag([0.05, 0.002, 0.01]) @ turn.T
+    six = np.array([m[0, 0], m[1, 1], m[2, 2], m[0, 1], m[0, 2], m[1, 2]])
+    assert np.allclose(cred.mosaic_matrix(six), m)
+    width, axes, error = cred.principal_widths(six, 1e-6 * np.eye(6))
+    assert np.allclose(width, [0.05, 0.01, 0.002])
+    assert np.allclose(np.abs(np.sum(axes * turn.T[[0, 2, 1]], axis=1)), 1)
+    change = [(cred.principal_widths(six + 1e-6 * d)[0] - width) / 1e-6
+              for d in np.eye(6)]
+    assert np.allclose(error, 1e-3 * np.linalg.norm(change, axis=0), rtol=1e-3)
+    # no width below 0 or much larger than before
+    blur = np.array([*six, 0.1, 0.9])
+    new = cred.limited_blur(blur, [0, 0, 0, 0, 0, 0, 0.3, 0.3])
+    assert np.allclose(new, [*six, 0.2, 1.0])
+    new = cred.limited_blur(blur, [-0.1, 1, 0, 0, 0, 0, 0, 0])
+    width = cred.principal_widths(new[:6])[0]
+    assert width.min() > -1e-9 and width.max() < 0.156
+
+
+def test_anisotropic_blur(make):
+    """each curve has the width of the tilt that moves its reflection"""
+    here = prepared(make())
+    data = frame_data(here)
+    peak = np.zeros(len(data.frame))
+    peak[(data.first[:-1] + data.first[1:]) // 2] = 1.0
+    same = cred.blurred_rows(data, peak, (0.05, 0.1, 0.3))
+    assert np.allclose(same, cred.blurred_rows(
+        data, peak, (0.05, 0.05, 0.05, 0, 0, 0, 0.1, 0.3)))
+    six = np.array([0.08, 0.02, 0.04, 0.01, -0.02, 0.005])
+    curves = cred.blurred_rows(data, peak, (*six, 0.1, 0.3))
+    for i in (0, 7, 20):
+        # a small tilt about any axis: only the part along data.axis changes s
+        r = cred.rotations(data, data.centre[i:i+1])[0]
+        g = r @ here[0].t_mat_cr2or @ data.hkl[i]
+        moved = [np.cross(r @ d, g)[2] for d in np.eye(3)]
+        width = np.linalg.norm(cred.mosaic_matrix(six) @ moved) \
+            / np.linalg.norm(g[:2])
+        k = slice(data.first[i], data.first[i+1])
+        assert np.allclose(curves[k], cred.blurred_rows(
+            data, peak, (width, 0.1, 0.3))[k])
 
 
 def test_errors_of_single_frames(make):
@@ -569,6 +656,57 @@ def test_derivatives_of_single_frames(make):
         difference = (at(p + step)[0] - at(p - step)[0]) / (2 * d)
         assert np.allclose(easy[k], difference,
                            atol=0.03 * np.abs(difference).max())
+
+
+def test_derivatives_of_anisotropic_mosaic(make):
+    here = prepared(make(refine_mode='D', fit_frames=1))
+    data = frame_data(here)
+    b = here[6].refined_variable
+    p = np.array([0.05, 0.02, 0.03, 0.01, 0.005, -0.01, 0.1, 0.3])
+    easy = cred.simulate_at(here, data, b, 400.0, 0.0, 0.0, p)[1]
+    assert len(easy) == 9
+    for k in range(8):
+        d = 5e-4 * (np.arange(8) == k)
+        more, less = (cred.simulate_at(here, data, b, 400.0, 0.0, 0.0, x)[0]
+                      for x in (p + d, p - d))
+        difference = (more - less) / 1e-3
+        assert np.allclose(easy[k+1], difference,
+                           atol=0.05 * np.abs(difference).max())
+
+
+def test_anisotropic_mosaic_is_found(make, tmp_path, capsys):
+    """known answer, together with a coordinate, the bending and the thickness"""
+    true = simulated_data(make, tmp_path, wobble(), noise=0.1, thickness=430.0,
+                          blur=0.0, sampling=4.0)
+    here = prepared(make())
+    true.counts = np.concatenate([c[:, 1] for _, c in cred.read_profiles(
+        tmp_path / "curves.dat")])
+    true.path, true.axis = cred.path_ratio(here, true), cred.tilt_axes(here, true)
+    six = np.array([0.08, 0.02, 0.03, 0.02, 0.0, 0.01])
+    size = np.maximum.reduceat(true.counts, true.first[:-1])
+    rows = cred.blurred_rows(true, true.counts, (*six, 0.2, 0.3)) + 0.01 \
+        * size[true.reflection] * np.random.default_rng(1).normal(
+            size=len(true.counts))
+    write_profiles(tmp_path / "curves.dat", [
+        (true.hkl[i], true.frame[k], rows[k], true.error[k])
+        for i in range(len(true.hkl))
+        for k in [slice(true.first[i], true.first[i+1])]])
+    settings = dict(
+        cif=CIF.replace("0.5 0.5 0.52 1 0.4", "0.5 0.5 0.51 1 0.4"),
+        refine_mode='B', atomic_sites=[2], initial_thickness=400.0,
+        orientation_window=15, frame_error=0.01, anisotropic_mosaic=1)
+    with pytest.raises(ValueError, match="fit_frames"):
+        cred.run(make(**settings))
+    here = make(**settings, fit_frames=1)
+    data = cred.run(here)
+    width, axes, error = cred.principal_widths(data.blur[:6],
+                                               data.blur_sigma[:6, :6])
+    right, right_axes, _ = cred.principal_widths(six)
+    assert np.allclose(width, right, atol=0.012) and np.all(error < 0.02)
+    assert abs(axes[0] @ right_axes[0]) > 0.98
+    assert abs(here[6].refined_thickness - 430) < 10
+    assert abs(here[6].best_var[0] - 0.52) < 0.002
+    assert "half widths of tilts" in capsys.readouterr().out
 
 
 def test_refinement_of_single_frames(make, tmp_path, capsys):

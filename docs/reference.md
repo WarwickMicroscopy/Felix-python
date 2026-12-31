@@ -84,6 +84,7 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 | `fit_frames` | 1 = compare every frame of each rocking curve. Default 0, only integrated intensities |
 | `frame_error` | With `fit_frames`: error of each frame, relative to the maximum of its curve, default 0.03 |
 | `position_error` | With `fit_frames`: error of the position of a curve, in degrees of rotation, default 0.01 |
+| `anisotropic_mosaic` | With `fit_frames`: 1 = the mosaic spread depends on the direction in the crystal, 6 numbers instead of 1. Default 0 |
 | `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
 | `plot_curves` | Writes `*_rocking_curves.pdf`, with simulated and observed rocking curves of every reflection, in this order: `'frame'`, `'hkl'`, `'intensity'` or `'misfit'` (worst first). Default `''`, no plot. Also for `refine_mode = 'S'`. Reflections that were not used are at the end |
 
@@ -131,6 +132,21 @@ Curves are broadened with three parameters, which are refined: the width of a Lo
 divergence), and an exponential distribution of orientations about the rotation axis for a part of the crystal. This
 gives a tail on the same side of all curves, as for a bent crystal. *R of the curves* is the sum of all differences
 between frames, relative to the counts.
+
+**Anisotropic mosaic spread.** A tilt moves a reflection through the Ewald sphere only if it is about the axis at right
+angles to **g** and to the beam. With `anisotropic_mosaic = 1` the half width of tilts about a unit vector **n** is
+|M **n**|, where M is a symmetric matrix, fixed to the crystal. Its eigenvalues are the half widths for tilts about three
+principal axes, which are printed with their directions in the orthogonal frame of the crystal (x along **a**, z along
+**c***). The width of a curve in 1/Å is proportional to |**g**|, as for a range of beam directions, so the two are
+different only if the spread depends on the direction. Integrated intensities do not depend on it. Directions that never are
+at right angles to the beam during the rotation are not determined well, and have large uncertainties.
+
+**Second tilt.** Angles beta in the `.cif_pets` file are used: the crystal is turned by beta, then by alpha about the
+rotation axis. Beta can have any value, but may not change by more than 5 degrees.
+
+**Angles refined by PETS.** If PETS has refined the angles of single frames, their errors can be a large part of the step
+between frames, which spoils the simulation. If they are more than 5% of the step, Felix uses a constant speed and a
+constant beta instead, and says so. Slow changes are found again from the Bragg positions (`orientation_window`).
 
 The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
 

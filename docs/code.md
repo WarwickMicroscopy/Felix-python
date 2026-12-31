@@ -410,6 +410,7 @@ Makes the .pdf. Each page has its own function.
 | `settings_page` | The settings in felix.inp |
 | `write_report` | Writes \*\_report.pdf in the folder with the results |
 
+| `cred_mosaic_rows` | Mosaic and bending, for the table on the first page |
 | `cred_summary` | First page for cRED data |
 | `cred_orientation_page` | Corrections of the orientation, and what is left |
 | `cred_match_page` | Observed and calculated amplitudes, and the worst reflections |
@@ -428,6 +429,7 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | Function | What it does |
 |---|---|
 | `Rotation` | The data: orientation, angle of each frame, reflections and their intensity in each frame |
+| `steady_angles` | A constant speed, if the angles in the file are noisy |
 | `read_pets` | Reads a .cif\_pets file: unit cell, orientation matrix, wavelength, frames, intensities |
 | `read_profiles` | Reads the rocking curves written by PETS2 |
 | `bragg_position` | Centroid of a rocking curve, only using the part around the maximum |
@@ -482,6 +484,10 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `comparison` | One of these two |
 | `slopes` | Derivative of the curves for the frame number |
 | `blur_matrix` | Changes simulated curves into those of a crystal with a range of orientations, including a bent part |
+| `mosaic_matrix`, `principal_widths` | Anisotropic mosaic: matrix, half widths and axes |
+| `tilt_axes` | The axis in the crystal of the tilt that moves each reflection |
+| `limited_blur`, `blur_text` | Limits of these values, and how they are printed |
+| `frame_pairs` | All pairs of frames of the same reflection, for `blur_matrix` |
 | `blurred_rows` | The curves after this |
 | `path_ratio` | How much a tilt at right angles to the rotation axis moves each curve |
 | `align` | The blur, and a better orientation from complete curves |
