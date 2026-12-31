@@ -485,11 +485,18 @@ def find_orientation(xtal, bloch, data, window):
 # ---------------------------------------------------------------------------
 # simulation
 # ---------------------------------------------------------------------------
-def structure_table(here, hkl):
-    """U_g / K for a list of indices, the elastic and absorptive part"""
+def structure_table(here, hkl, atoms=None):
+    """
+    U_g / K for a list of indices, the elastic and absorptive part.  With atoms,
+    a list of numbers in the basis, the part of these atoms.
+    """
     xtal, basis, cell, _, bloch, _, rc = here
-    total, absorbed = px.structure_factors(xtal, basis, cell, rc, hkl,
-                                           bloch.electron_velocity)
+    parts = np.array_split(hkl, WORKERS if len(hkl) > 5000 else 1)
+    with ThreadPoolExecutor(WORKERS) as pool:
+        total, absorbed = (np.concatenate(x) for x in zip(*pool.map(
+            lambda part: px.structure_factors(xtal, basis, cell, rc, part,
+                                              bloch.electron_velocity, atoms),
+            parts)))
     if xtal.structure_factors:
         pot.apply_groups(xtal.structure_factors, hkl, total,
                          xtal.cell_volume / pot.VOLTS)
@@ -520,13 +527,20 @@ def index_code(hkl):
 
 
 def index_table(lists):
-    """the different indices in a list of arrays [..., 3], and their codes"""
-    found = [np.unique(index_code(x)) for x in lists]
-    code = np.unique(np.concatenate(found))
-    l_ = ((code + (1 << 19)) & ((1 << 20) - 1)) - (1 << 19)
-    rest = (code - l_) >> 20
-    k = ((rest + (1 << 19)) & ((1 << 20) - 1)) - (1 << 19)
-    return np.stack(((rest - k) >> 20, k, l_), axis=-1).astype(int), code
+    """
+    The different indices in a list of arrays [..., 3], in order, and a function
+    that gives the places of indices in this table
+    """
+    lists = [x for x in lists if x.size]
+    low = np.min([x.reshape(-1, 3).min(axis=0) for x in lists], axis=0)
+    high = np.max([x.reshape(-1, 3).max(axis=0) for x in lists], axis=0)
+    found = np.zeros(high - low + 1, dtype=bool)
+    for x in lists:
+        found[tuple(np.moveaxis(x - low, -1, 0))] = True
+    place = np.zeros(found.shape, dtype=np.int32)
+    place[found] = np.arange(np.count_nonzero(found))
+    return np.argwhere(found) + low, \
+        lambda x: place[tuple(np.moveaxis(x - low, -1, 0))]
 
 
 def choose_beams(here, data, number, wider=1.0, reach=0.0):
@@ -535,7 +549,9 @@ def choose_beams(here, data, number, wider=1.0, reach=0.0):
 
     Always included are the reflections measured in these frames.  The others
     are those that are close to the Bragg condition and couple strongly to the
-    incident beam or to the measured reflections, as in sim.choose_beams.
+    incident beam or to the measured reflections, as in sim.choose_beams.  The
+    limit for this is the same in all blocks, so a block has more beams if more
+    of them matter.  It takes as much time as with number beams in each.
     Beams further away are weak and included as a perturbation, up to a
     deviation parameter WEAK * wider.  The beam has a range of directions, and
     these have to be the right beams up to a tilt of reach (radians).
@@ -579,22 +595,29 @@ def choose_beams(here, data, number, wider=1.0, reach=0.0):
         data.blocks.append(Block(frames, measured, None, rows,
                                  beam.ravel() + 1))
     zero = np.zeros((1, 3), dtype=int)
-    hkl, code = index_table([near[:, None] - np.concatenate((zero, b.strong))
-                             for near, b in zip(nearby, data.blocks)])
+    hkl, place = index_table([near[:, None] - np.concatenate((zero, b.strong))
+                              for near, b in zip(nearby, data.blocks)])
     potential = np.abs(structure_table(here, hkl))
-    for b, near, s in zip(data.blocks, nearby, distance):
+    scores = []
+    for k, (b, near, s) in enumerate(zip(data.blocks, nearby, distance)):
         others = ~np.isin(index_code(near), index_code(b.strong))
-        near, s = near[others], s[others]
-        u = potential[np.searchsorted(code, index_code(
-            near[:, None] - np.concatenate((zero, b.strong))))]
-        score = (u[:, 0] + u[:, 1:].mean(axis=1)) / np.maximum(s, 5e-3)
+        nearby[k], distance[k] = near, s = near[others], s[others]
+        u = potential[place(near[:, None] - np.concatenate((zero, b.strong)))]
+        scores.append((u[:, 0] + u[:, 1:].mean(axis=1)) / np.maximum(s, 5e-3))
+
+    # the time is proportional to the square of the number of beams
+    least = np.array([len(b.strong) + 1 for b in data.blocks])
+    limits = np.append(np.unique(np.concatenate(scores)), np.inf)
+    ranked = [np.sort(x) for x in scores]
+    low, high = 0, len(limits) - 1  # high: only measured reflections
+    while low < high:
+        middle = (low + high) // 2
+        n = least + [len(x) - np.searchsorted(x, limits[middle]) for x in ranked]
+        low, high = (middle + 1, high) if np.mean(n.astype(float)**2) \
+            > number**2 else (low, middle)
+    for b, near, s, score in zip(data.blocks, nearby, distance, scores):
         # beams with nearly the same importance stay together
-        n = max(number - len(b.strong) - 1, 0)
-        chosen = np.zeros(len(near), dtype=bool)
-        if n >= len(near):
-            chosen[:] = True
-        elif n > 0:
-            chosen = score >= np.sort(score)[::-1][n-1] * (1 - 1e-6)
+        chosen = score >= limits[low] * (1 - 1e-6)
         b.strong = np.concatenate((zero, b.strong, near[chosen]))
         b.weak = near[~chosen & (s > 0.01)]
     make_table(data)
@@ -608,10 +631,9 @@ def make_table(data):
     """
     pairs = [(b.strong[:, None] - b.strong, b.strong[:, None] - b.weak,
               b.weak[:, None] - b.strong) for b in data.blocks]
-    data.table, code = index_table([x for p in pairs for x in p if x.size])
+    data.table, place = index_table([x for p in pairs for x in p if x.size])
     for b, p in zip(data.blocks, pairs):
-        b.inside, b.inwards, b.outwards = (
-            np.searchsorted(code, index_code(x)).astype(np.int32) for x in p)
+        b.inside, b.inwards, b.outwards = (place(x) for x in p)
 
 
 def propagate(potential, s_g, m, scale, thickness, out):
@@ -678,6 +700,50 @@ def propagate(potential, s_g, m, scale, thickness, out):
     return result
 
 
+def prepare_block(here, data, b, sampling, thickest):
+    """
+    For a block: the number of angles in each frame (see simulate), the slope of
+    the surface, the correction m for its inclination, and the vectors g
+    """
+    xtal, _, _, _, bloch, _, rc = here
+    normal = xtal.t_mat_c2o @ rc.normal
+    normal = normal / np.linalg.norm(normal)
+    middle = rotations(data, [b.frames.mean()])[0]
+    slope = 1 / abs(middle[2] @ normal) if rc.plate else 1.0
+    if slope > 6:
+        raise ValueError(
+            "plate = 1, but the surface with the direction normal = "
+            f"{rc.normal.tolist()} is seen edge-on in frame "
+            f"{b.frames[0]+1}. Is this the right direction?")
+    g_o = b.strong @ xtal.t_mat_cr2or.T
+    g_y = np.abs(g_o[np.unique(b.beam)] @ middle[1]).max()
+    n = int(np.ceil(sampling * g_y * data.step * thickest * slope
+                    / (2 * np.pi)))
+    m = np.ones(len(g_o)) if not rc.plate else 1 / np.sqrt(
+        1 - (g_o @ (normal / (middle[2] @ normal))) / bloch.big_k_mag)
+    return max(n, 1), slope, m, g_o
+
+
+def block_matrix(here, data, b, u, g_o, n, angles):
+    """
+    For a block with n directions in each frame: the matrix of the potential,
+    with the weak beams as a perturbation, and the deviation parameters
+    [n_tilts, n_frames * n, n_beams]
+    """
+    xtal, big_k = here[0], here[4].big_k_mag
+    inside = (np.arange(n) + 0.5) / n - 0.5
+    position = np.add.outer(b.frames, inside).ravel()
+    up = np.array([rotations(data, position, x)[:, 2] for x in angles])
+    s = up @ g_o.T - np.sum(g_o**2, axis=1) / (2 * big_k)
+    s[..., 0] = 0
+    weak = b.weak @ xtal.t_mat_cr2or.T
+    s_weak = weak @ up.mean(axis=(0, 1)) - np.sum(weak**2, axis=1) / (2 * big_k)
+    part = u[b.inside] - (u[b.inwards] / s_weak) @ u[b.outwards]
+    # U_0 is already in K, but its absorption is not
+    np.fill_diagonal(part, 1j * np.diag(part).imag)
+    return part, s
+
+
 def simulate(here, data, thickness, sampling=1.0, tilts=None):
     """
     Intensity of each measurement (row) for a list of thicknesses,
@@ -706,25 +772,6 @@ def simulate(here, data, thickness, sampling=1.0, tilts=None):
     n_a = len(angles)
     thickness = np.atleast_1d(np.asarray(thickness, dtype=float))
     result = np.zeros((n_a, len(thickness), len(data.frame)), np.float32)
-    normal = xtal.t_mat_c2o @ rc.normal
-    normal = normal / np.linalg.norm(normal)
-
-    def prepare(b):
-        """the number of angles in each frame, and the slope of the surface"""
-        middle = rotations(data, [b.frames.mean()])[0]
-        slope = 1 / abs(middle[2] @ normal) if rc.plate else 1.0
-        if slope > 6:
-            raise ValueError(
-                "plate = 1, but the surface with the direction normal = "
-                f"{rc.normal.tolist()} is seen edge-on in frame "
-                f"{b.frames[0]+1}. Is this the right direction?")
-        g_o = b.strong @ xtal.t_mat_cr2or.T
-        g_y = np.abs(g_o[np.unique(b.beam)] @ middle[1]).max()
-        n = int(np.ceil(sampling * g_y * data.step * thickness.max() * slope
-                        / (2 * np.pi)))
-        m = np.ones(len(g_o)) if not rc.plate else 1 / np.sqrt(
-            1 - (g_o @ (normal / (middle[2] @ normal))) / bloch.big_k_mag)
-        return max(n, 1), slope, m, g_o
 
     def calculate(group):
         """several blocks, with the largest number of beams and angles"""
@@ -737,24 +784,13 @@ def simulate(here, data, thickness, sampling=1.0, tilts=None):
         s = np.zeros((len(group), n_a, BLOCK * n, n_beams))
         m = np.ones((len(group), n_beams))
         slope = np.array([prepared[i][1] for i in group])
-        inside = (np.arange(n) + 0.5) / n - 0.5
         for i, b in enumerate(blocks):
             _, _, m_b, g_o = prepared[group[i]]
             size, n_angles = len(g_o), len(b.frames) * n
-            position = np.add.outer(b.frames, inside).ravel()
-            up = np.array([rotations(data, position, x)[:, 2] for x in angles])
-            s[i, :, :n_angles, :size] = up @ g_o.T \
-                - np.sum(g_o**2, axis=1) / (2 * bloch.big_k_mag)
-            weak = b.weak @ xtal.t_mat_cr2or.T
-            s_weak = weak @ up.mean(axis=(0, 1)) \
-                - np.sum(weak**2, axis=1) / (2 * bloch.big_k_mag)
-            part = u[b.inside] - (u[b.inwards] / s_weak) @ u[b.outwards]
-            # U_0 is already in K, but its absorption is not
-            np.fill_diagonal(part, 1j * np.diag(part).imag)
-            potential[i, :size, :size] = part
+            potential[i, :size, :size], s[i, :, :n_angles, :size] = \
+                block_matrix(here, data, b, u, g_o, n, angles)
             out[i, :len(outs[i])] = outs[i]
             m[i, :size] = m_b
-        s[..., 0] = 0
         values = propagate(potential, s.reshape(len(group), -1, n_beams), m,
                            slope, thickness, out).reshape(
             len(thickness), len(group), n_a, BLOCK, n, -1).mean(axis=4)
@@ -764,7 +800,8 @@ def simulate(here, data, thickness, sampling=1.0, tilts=None):
                     :, i, a, data.frame[b.rows] - b.frames[0],
                     np.searchsorted(outs[i], b.beam)]
 
-    prepared = [prepare(b) for b in data.blocks]
+    prepared = [prepare_block(here, data, b, sampling, thickness.max())
+                for b in data.blocks]
     # blocks of nearly the same size together
     order = sorted(range(len(prepared)), key=lambda i: (
         prepared[i][0] * len(data.blocks[i].strong)**2))
@@ -773,6 +810,113 @@ def simulate(here, data, thickness, sampling=1.0, tilts=None):
         list(pool.map(calculate, groups[::-1]))
     rc.iter_count += 1
     return result[0] if tilts is None else result
+
+
+# ---------------------------------------------------------------------------
+# derivatives
+# ---------------------------------------------------------------------------
+GEOMETRY = (30, 31, 32, 33, 34, 35, 41)  # variables that move the reflections
+DIRECT = 4  # with fewer variables finite differences are faster
+
+
+def table_slopes(here, data, values):
+    """
+    Derivatives of the structure factors in data.table for all variables,
+    [n_variables, n].  Only the atoms that a variable changes are calculated.
+    """
+    xtal, basis, cell, _, bloch, _, rc = here
+
+    def move(x):
+        rc.refined_variable = np.array(x, dtype=float)
+        sim.update_variables(xtal, basis, rc)
+        sim.prepare_crystal(xtal, basis, cell, bloch, rc)
+        return np.column_stack((
+            basis.atom_position, basis.u_aniso.reshape(basis.n_atoms, -1),
+            basis.occupancy, basis.kappa, basis.pv))
+
+    result = np.zeros((len(values), len(data.table)), np.complex64)
+    for i, typ in enumerate(rc.refined_variable_type):
+        if typ in GEOMETRY:
+            continue
+        d = np.zeros(len(values))
+        d[i] = 0.01 * rc.refined_variable_scale[i]
+        ends = [sim.within_limits(basis, rc, values + x) for x in (d, -d)]
+        step = ends[0][i] - ends[1][i]
+        if step == 0:
+            continue
+        atoms = None
+        if not xtal.structure_factors:
+            atoms = np.flatnonzero(np.any(np.abs(
+                move(ends[0]) - move(ends[1])) > 1e-6 * abs(step), axis=1))
+        for x, sign in zip(ends, (1, -1)):
+            move(x)
+            result[i] += sign / step * structure_table(here, data.table, atoms)
+    move(values)
+    return result
+
+
+def derivatives(here, data, values, thickness, weight, sampling=1.0, tilts=None):
+    """
+    Derivatives of the intensities in simulate for all variables, [n_variables,
+    n_rows], summed over thicknesses and tilts with weight [n_tilts,
+    n_thickness].
+
+    The wave is exp(iAt) psi_0 and with the eigenvectors C and eigenvalues e of
+    A its derivative is known exactly,
+
+        C [(C^-1 dA C) * F] C^-1 psi_0,
+        F_jk = (exp(i e_j t) - exp(i e_k t)) / (e_j - e_k)
+
+    (see e.g. Najfeld & Havel, Adv. Appl. Math. 16, 321 (1995)).  So the
+    eigenvectors are needed once for each direction, and two products of
+    matrices for each variable, instead of a complete simulation.  The change
+    of the small correction for weak beams is not included.
+    """
+    slopes_u = table_slopes(here, data, values)
+    u = structure_table(here, data.table)
+    angles = np.zeros(1) if tilts is None else np.asarray(tilts, dtype=float)
+    thickness = np.atleast_1d(np.asarray(thickness, dtype=float))
+    result = np.zeros((len(values), len(data.frame)), np.float32)
+
+    def calculate(b):
+        n, slope, m, g_o = prepare_block(here, data, b, sampling, thickness.max())
+        part, s = block_matrix(here, data, b, u, g_o, n, angles)
+        both = np.outer(m, m) * slope
+        size, part = len(m), part * both
+        change = slopes_u[:, b.inside]
+        middle = np.arange(size)
+        change[:, middle, middle] = 1j * change[:, middle, middle].imag
+        change = (change * both.astype(np.float32)).reshape(-1, size)
+        for f, frame in enumerate(b.frames):
+            rows = b.rows[data.frame[b.rows] == frame]
+            if len(rows) == 0:
+                continue
+            out = b.beam[data.frame[b.rows] == frame]
+            for k_a in range(len(angles)):
+                for diagonal in s[k_a, f*n:(f+1)*n]:
+                    e_, c_ = np.linalg.eig(part + np.diag(diagonal * m**2 * slope))
+                    back = np.linalg.inv(c_)
+                    start = back[:, 0] / m[0]
+                    leave = (c_[out] * m[out, None])
+                    inner = (back.astype(np.complex64) @ (
+                        change @ c_.astype(np.complex64)).reshape(-1, size, size)
+                             ).reshape(len(change) // size, -1)
+                    for k_t, t in enumerate(thickness):
+                        x = (e_[:, None] - e_) * t / 2
+                        x = np.where(np.abs(x) < 1e-5, 1e-5, x)
+                        factor = 1j * t * np.sin(x) / x * np.exp(
+                            0.5j * t * (e_[:, None] + e_)) * start
+                        wave = leave @ (np.exp(1j * e_ * t) * start)
+                        # sum over k, then j
+                        turn = (np.conj(wave)[:, None] * leave)
+                        moved = np.einsum('vjk,jk->vj', inner.reshape(
+                            -1, size, size), factor.astype(np.complex64))
+                        result[:, rows] += weight[k_a, k_t] * 2 / n * (
+                            moved @ turn.T.astype(np.complex64)).real
+
+    with sim.threadpool_limits(1, "blas"), ThreadPoolExecutor(WORKERS) as pool:
+        list(pool.map(calculate, data.blocks))
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1102,6 +1246,18 @@ def simulate_at(here, data, values, t, spread, width=0.0, blur=None):
         np.concatenate((blurred_rows(data, easy, blur), change))
 
 
+def direct_slopes(here, data, values, t, spread, width, blur):
+    """
+    The derivatives of the first result of simulate_at for all variables, from
+    the eigenvectors.  Those of the variables in GEOMETRY are zero.
+    """
+    nodes, w = spread_thickness(t, spread)
+    tilts = np.outer(tilt_weights(data.tilts, width)[0], w)
+    rows = derivatives(here, data, np.array(values, dtype=float), nodes, tilts,
+                       2.0 if data.by_frame else 1.0, data.tilts).astype(float)
+    return blurred_rows(data, rows, blur) if data.by_frame else data.total(rows)
+
+
 def integrated(data, values):
     """sums over the frames, if the values are those of single frames"""
     return data.total(values) if data.by_frame else values
@@ -1318,7 +1474,15 @@ def refine(here, data, max_cycles=30):
         fresh = raw is None
         if fresh:
             raw = np.zeros((n_v, len(now)))
-            for i in range(n_v):
+            direct = ~np.isin(rc.refined_variable_type, GEOMETRY)
+            if np.count_nonzero(direct) < DIRECT:
+                direct[:] = False
+            else:
+                print(f"  Finding derivatives of {np.count_nonzero(direct)} "
+                      "variables")
+                raw[direct] = direct_slopes(here, data, best, t, spread, width,
+                                            blur)[direct]
+            for i in np.flatnonzero(~direct):
                 print(f"  Finding derivative, variable {i+1} of {n_v}: "
                       f"{sim.variable_label(basis, rc, i)}")
                 d, trial = 0.02 * rc.refined_variable_scale[i], np.copy(best)

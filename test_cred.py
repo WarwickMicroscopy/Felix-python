@@ -258,8 +258,10 @@ def test_rotation_geometry(make):
 
 def test_index_codes():
     hkl = np.random.default_rng(0).integers(-300, 300, (500, 3))
-    table, code = cred.index_table([hkl[:200], hkl[200:]])
-    assert np.array_equal(table[np.searchsorted(code, cred.index_code(hkl))], hkl)
+    table, place = cred.index_table([hkl[:200], hkl[200:]])
+    assert np.array_equal(table[place(hkl)], hkl)
+    code = cred.index_code(table)  # different, and in the same order
+    assert np.all(np.diff(code) > 0)
 
 
 @pytest.mark.parametrize("window", [0, 15])
@@ -407,6 +409,41 @@ def test_sampling_and_beams(make, capsys):
     cred.simulate(here, data, 600.0)
     assert cred.check_beams(here, data) > 2 * good
     assert "too few beams" in rc.warnings[-1]
+
+
+def test_beams_where_they_are_needed(make):
+    """more beams in some frames than others, for the same time"""
+    here = prepared(make())
+    data = crossings(here, empty_data(here, wobble()))
+    cred.choose_beams(here, data, 30)
+    n = np.array([len(b.strong) for b in data.blocks])
+    assert n.max() > n.min() and 25 < np.sqrt(np.mean(n**2)) <= 30
+    for b in data.blocks:  # measured ones are always there
+        assert np.array_equal(b.strong[b.beam], data.hkl[data.reflection[b.rows]])
+
+
+@pytest.mark.parametrize("options", [
+    dict(refine_mode='BD'), dict(refine_mode='BD', plate=1, normal=[0, 0, 1]),
+    dict(refine_mode='JK', scatter_factor_method=4),
+    dict(refine_mode='AB', ug_list=[[1, 0, 0], [1, 0, 1]])])
+def test_direct_derivatives(make, options):
+    """derivatives from the eigenvectors are the same as finite differences"""
+    here = prepared(make(**options))
+    basis, rc = here[1], here[6]
+    if rc.refined_variable is None or len(rc.refined_variable) == 0:
+        cred.st.set_up_variables(here[0], basis, rc)
+    data = crossings(here, empty_data(here), limit=0.8)
+    data.tilts = cred.beam_tilts(0.05)
+    cred.choose_beams(here, data, 10**4)  # no weak beams
+    values = np.array(rc.refined_variable, dtype=float)
+    direct = cred.direct_slopes(here, data, values, 400.0, 0.1, 0.05, None)
+    for i in range(len(values)):
+        d = 0.05 * rc.refined_variable_scale[i] * np.eye(len(values))[i]
+        more, less = (cred.simulate_at(here, data, values + x, 400.0, 0.1, 0.05)[0]
+                      for x in (d, -d))
+        slope = (more - less) / (2 * d[i])
+        assert np.linalg.norm(slope) > 0
+        assert np.linalg.norm(direct[i] - slope) < 0.01 * np.linalg.norm(slope)
 
 
 # ---------------------------------------------------------------------------

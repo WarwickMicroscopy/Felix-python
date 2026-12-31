@@ -105,6 +105,7 @@ Calculations that do not depend on the experiment.
 | `reference_frames` | The orthogonal, crystal and microscope reference frames, and the reciprocal lattice |
 | `update_coordinates` | Positions and displacement tensors of all atoms in the microscope frame |
 | `hkl_make` | Makes the beam pool: reflections allowed by the lattice centring that are close to the Bragg condition, in order of \|g\| |
+| `plane_wave` | exp(-2πi hkl·r) for a list of indices |
 | `structure_factors` | Sum of the scattering factors of all atoms in the unit cell, in Angstroms, for a list of indices [n, 3]: the elastic and the absorptive part |
 | `Fg_matrix` | Makes the matrix of structure factors U[g-h] for all pairs of beams in the pool, bloch.ug\_matrix, size [n\_hkl, n\_hkl] |
 | `deviation_parameter` | Deviation parameters (K^2 - \|K+g\|^2)/2K for all pixels of a pattern of n\_pix x n\_pix, bloch.s\_g, size [n\_pix, n\_pix, n\_hkl], and the wave vector of each pixel |
@@ -125,6 +126,7 @@ Calculations that do not depend on the experiment.
 | `heavy_atom` | Orbitals and numbers of electrons of the atoms Cs to Lr, from the tables of Koga et al. |
 | `shell_density` | Radial electron density of a set of orbitals; r in Bohr radii |
 | `shell_factor` | X-ray scattering factor of a set of orbitals; q in 1/Bohr radius |
+| `shell_factor_table` | The same, remembered for the next atom of the same kind |
 | `electron_density` | Sets up the core and valence populations pc and pv, and the radial electron densities of both for plotting (electrons per A^3, r in A) |
 | `f_kappa` | Electron scattering factor in the kappa formalism: the X-ray scattering factors of core and valence shells (analytical integrals of the Slater-type functions), converted with the Mott-Bethe formula |
 
@@ -448,14 +450,19 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 
 | Function | What it does |
 |---|---|
-| `structure_table` | U\_g / K for a list of indices, the elastic and absorptive part |
+| `structure_table` | U\_g / K for a list of indices, the elastic and absorptive part, of all atoms or some of them |
 | `Block` | A few frames that share a list of beams |
 | `index_code` | One number for each triple of indices |
-| `index_table` | The different indices in a list of arrays |
-| `choose_beams` | The beams for each few frames of the rotation, chosen once |
+| `index_table` | The different indices in a list of arrays, and where each of them is |
+| `choose_beams` | The beams for each few frames of the rotation, chosen once. More for the frames that need more |
 | `make_table` | The structure factors that are needed, and where each block finds them |
 | `propagate` | As sim.propagate, for several blocks at once |
+| `prepare_block` | The number of angles in each frame, and the effect of an inclined surface |
+| `block_matrix` | The matrix of the potential, and the deviation parameters |
 | `simulate` | Intensity of each reflection in each frame, averaged over the range of angles |
+| `table_slopes` | Derivatives of the structure factors for all variables |
+| `derivatives` | Derivatives of the intensities for all variables, from the eigenvectors of the structure matrix |
+| `direct_slopes` | Derivatives of the integrated intensities, or of single frames, for the refinement |
 
 **Refinement**
 
