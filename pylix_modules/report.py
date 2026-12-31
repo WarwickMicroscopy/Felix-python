@@ -196,7 +196,9 @@ def result_tables(page, here):
                f"{basis.occupancy[j]:.3f}", f"{b[j]:.3f}"]
         if extra:
             charge = basis.atomic_number[j] - basis.pc[j] - basis.pv[j]
-            row += [f"{basis.pv[j]:.3f}", f"{basis.kappa[j]:.3f}", f"{charge:+.2f}"]
+            row += [f"{basis.pv[j]:.3f}", f"{basis.kappa[j]:.3f}",
+                    f"{charge:+.2f}" if rc.charge_sigma is None else
+                    px.with_uncertainty(charge, rc.charge_sigma[j], 2)]
         rows.append(row)
     page.table(("atom", "x", "y", "z", "occupancy", "B") +
                (("valence", "kappa", "charge") if extra else ()), rows,
@@ -780,6 +782,104 @@ def cred_curves_page(page, here, data, columns=4, rows=6):
         ax.tick_params(labelsize=6)
         ax.set_title(" ".join(map(str, data.hkl[i])), size=7, color=INK)
     page.y = 0.05
+
+
+CURVE_ORDERS = ("frame", "hkl", "intensity", "misfit")
+
+
+def curve_order(data, compare, order):
+    """the numbers of the reflections in one of the orders in CURVE_ORDERS"""
+    if order == "hkl":
+        return np.lexsort((data.centre, *data.hkl.T[::-1]))
+    return np.argsort({"frame": data.centre, "intensity": -compare.measured,
+                       "misfit": -compare.misfit(data.simulated)}[order],
+                      kind="stable")
+
+
+def draw_curve(ax, frame, counts, error, curve=None):
+    """
+    One rocking curve, observed (points with error bars) and simulated (line).
+    Frames far from the reflection are not shown.
+    """
+    by = np.argsort(frame)
+    frame, counts, error = frame[by] + 1, counts[by], error[by]
+    size = np.maximum(counts, 0) if curve is None else curve[by]
+    inside = frame[size > (0.1 if curve is None else 0.02) * size.max()]
+    top = frame[np.argmax(counts)]
+    k = (frame >= min(inside.min(), top) - 5) & (frame <= max(inside.max(), top) + 5)
+    ax.axhline(0, color=LINE, linewidth=0.8)
+    ax.errorbar(frame[k], counts[k], error[k], fmt=".", color=INK, markersize=3,
+                elinewidth=0.6)
+    if curve is not None:
+        ax.plot(frame[k], curve[by][k], color=BLUE, linewidth=1.2)
+    tidy(ax)
+    ax.grid(False)
+    ax.set_yticks([])
+    ax.spines["left"].set_visible(False)
+    ax.xaxis.set_major_locator(MaxNLocator(3, integer=True))
+    ax.tick_params(labelsize=5.5, pad=1.5, length=2)
+
+
+def write_curves(here, data, columns=5, rows=8):
+    """
+    writes *_rocking_curves.pdf, observed and simulated rocking curves of every
+    reflection, in the order given by rc.plot_curves
+    """
+    xtal, rc = here[0], here[6]
+    constant, mosaic, curves = data.width
+    compare = cred.Comparison(data, rc)
+    size = np.linalg.norm(data.hkl @ xtal.t_mat_cr2or.T, axis=1) / (2 * np.pi)
+    order = curve_order(data, compare, rc.plot_curves)
+    items = []
+    for i in order:
+        k = slice(data.first[i], data.first[i+1])
+        items.append((data.hkl[i], f"frame {data.centre[i]+1:.0f}   {size[i]:.2f} 1/\u00c5\n"
+                      f"obs/calc {compare.measured[i]/max(data.simulated[i], 1e-9):.2f}",
+                      (data.frame[k], data.counts[k], data.error[k], curves[k])))
+    for reason, hkl, centre, *curve in data.left_out:
+        items.append((hkl, f"frame {centre+1:.0f}, not used:\n{reason}", curve))
+    name, folder = sim.output_names(xtal, rc)
+    path = os.path.join(folder, f"{name}_rocking_curves.pdf")
+    note = (
+        "Points: observed, with the error given by PETS2. Line: simulated, summed "
+        "over the angles in each frame. Axis: frame number. Each graph has its "
+        "own intensity scale, but the simulation has the common scale of all "
+        "reflections, not a scale for each one. Obs/calc: ratio of the "
+        "integrated intensities. The line is broadened by a Lorentzian with "
+        f"half widths {1000*constant:.2f}e-3 1/\u00c5 and {mosaic:.4f} degrees, the "
+        "same for all reflections"
+        + (", in addition to beam_spread" if rc.beam_spread else "")
+        + f". Thickness {rc.refined_thickness/10:.1f} nm. "
+        f"{len(order)} reflections in order of {rc.plot_curves}"
+        + (f", then {len(data.left_out)} that were not used." if data.left_out
+           else "."))
+    try:
+        with PdfPages(path) as pdf:
+            for start in range(0, len(items), columns * rows):
+                part = items[start:start + columns * rows]
+                fig = Figure(figsize=A4)
+                fig.text(0.05, 0.965, f"{xtal.chemical_formula}: rocking curves "
+                         f"{start+1} - {start+len(part)} of {len(items)}", size=13,
+                         color=INK, weight="bold")
+                fig.text(0.05, 0.958, textwrap.fill(note, 150) if start == 0 else
+                         "Points: observed. Line: simulated.", size=7, color=GREY,
+                         va="top")
+                for n, (hkl, text, curve) in enumerate(part):
+                    x = 0.05 + 0.185 * (n % columns)
+                    y = 0.813 - 0.1125 * (n // columns)
+                    ax = fig.add_axes([x, y, 0.165, 0.066])
+                    draw_curve(ax, *curve)
+                    fig.text(x, y + 0.087, " ".join(map(str, hkl)), size=7.5,
+                             color=INK, weight="bold", va="top")
+                    fig.text(x + 0.165, y + 0.087, text, size=5.5, color=GREY,
+                             va="top", ha="right")
+                pdf.savefig(fig)
+    except PermissionError:
+        print(f"***{path} is open in another program, no rocking curves "
+              "written***")
+        return None
+    print(f"Rocking curves of {len(items)} reflections saved in {path}")
+    return path
 
 
 def write_cred_report(here, data, seconds):

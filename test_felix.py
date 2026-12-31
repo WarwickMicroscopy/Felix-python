@@ -103,6 +103,27 @@ def make(tmp_path):
     return f
 
 
+def refine(here):
+    """one refinement, ending with a simulation without binning"""
+    scan = np.copy(here[6].thickness)
+    sim.start_refinement(here)
+    sim.refine_together(here)
+    sim.final_simulation(here, scan)
+
+
+@pytest.mark.parametrize("change, message", [
+    (dict(refine_mode='X'), "refine_mode X"),
+    (dict(refine_mode='BX'), "refine_mode X"),
+    (dict(refine_mode='B', refine_stages=['B', 'BX']), "refine_mode X"),
+    (dict(refine_mode='B', correlation_type=2), "correlation_type must be"),
+    (dict(refine_mode='B', correlation_type=6), "correlation_type must be")])
+def test_removed_options(make, change, message):
+    """options that no longer exist stop with an explanation"""
+    with pytest.raises(ValueError, match=message):
+        make(**change)
+    make(refine_mode='O', correlation_type=0)  # nothing is compared
+
+
 def test_tables():
     """atomic numbers and space group numbers are complete"""
     assert list(fu.atomic_number_map.values()) == list(range(1, 104))
@@ -413,6 +434,43 @@ def test_neutral(make):
     assert np.isclose(charge[4], -0.75)  # Sr and Ca are neutral here
 
 
+def test_charge_groups(make):
+    """groups of atoms with one charge, the last one balances the others"""
+    options = dict(refine_mode='J', atomic_sites=[], scatter_factor_method=4)
+    xtal, basis, *_, rc = make(charge_groups=[[0, 1], [2], [3, 4]], **options)
+    number = np.array([.7, .3, 1, 1, 2])
+    assert list(rc.refined_variable_type) == [52, 52]
+    assert np.allclose(rc.refined_variable, 0)
+    for _ in range(2):  # the same again changes nothing
+        rc.refined_variable = np.array([1.0, 2.0])
+        sim.update_variables(xtal, basis, rc)
+        charge = basis.atomic_number - basis.pc - basis.pv
+        assert np.allclose(charge, [.5, .5, 2, -2.5/3, -2.5/3])
+        assert np.isclose(number @ charge, 0)
+    # a set of charges without a sum is refined on its own
+    xtal, basis, *_, rc = make(charge_groups=[{2: 3, 3: -1, 4: -1}], **options)
+    assert rc.neutral_group is None and rc.n_variables == 1
+    rc.refined_variable = np.array([0.5])
+    sim.update_variables(xtal, basis, rc)
+    charge = basis.atomic_number - basis.pc - basis.pv
+    assert np.allclose(charge, [0, 0, 1.5, -.5, -.5])
+    for wrong, text in (([[2]], "balance"), ([[2, 3], [3, 4]], "one group"),
+                        ([[2], [9]], "not exist"), ([{2: 0}], "zero")):
+        with pytest.raises(ValueError, match=text):
+            make(charge_groups=wrong, **options)
+
+
+def test_same_kappa(make):
+    """one kappa for all atoms of an element"""
+    xtal, basis, *_, rc = make(refine_mode='K', atomic_sites=[],
+                               scatter_factor_method=4, same_kappa=1)
+    assert rc.atom_refine_flag == [0, 1, 2, 3]
+    assert st.variable_names(basis, rc)[0][3] == "O kappa"
+    rc.refined_variable = np.array([1.0, 1.01, 1.02, 0.97])
+    sim.update_variables(xtal, basis, rc)
+    assert np.allclose(basis.kappa, [1, 1.01, 1.02, 0.97, 0.97])
+
+
 @pytest.mark.parametrize("normal", [[1, 0, 0], [5, 1, 0]])
 def test_propagation(normal):
     """the Chebyshev series gives the same answer as the eigenvalues"""
@@ -531,7 +589,7 @@ def test_thickness_gradient(make):
     here = make(initial_thickness=525.0, **settings)
     sim.simulate(*here)
     here[5].lacbed_expt_raw = data
-    sim.refine(*here)
+    refine(here)
     rc = here[6]
     assert np.allclose(rc.refined_variable[1:], [25, -15], atol=3)
     assert abs(rc.refined_thickness - 530) < 2
@@ -1014,7 +1072,7 @@ def test_refinement(make, common):
     rc = everything[6]
     sim.simulate(*everything)
     everything[5].lacbed_expt_raw = data
-    sim.refine(*everything)
+    refine(everything)
     error = np.abs(rc.refined_variable - correct)
     assert np.all(error < [0.0015, 0.0015, 0.03, 0.02])
     assert abs(rc.thickness[rc.best_t] - 530) < 4
@@ -1372,7 +1430,7 @@ def test_blur(make):
                 blur_radius=0.5)
     sim.simulate(*here)
     here[5].lacbed_expt_raw = data
-    sim.refine(*here)
+    refine(here)
     rc = here[6]
     assert list(rc.refined_variable_type) == [40, 44]
     assert abs(rc.refined_variable[1] - 1.3) < 0.05

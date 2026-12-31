@@ -9,6 +9,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/simulate.py` | Simulation, comparison with experiment, refinement, plots |
 | `pylix_modules/strategy.py` | Choice of variables, stages, test of the indices, checks |
 | `pylix_modules/cred.py` | Continuous rotation data: orientation, simulation, refinement |
+| `pylix_modules/frames.py` | Rocking curves from the detector frames of cRED data |
 | `pylix_modules/ecp.py` | Electron channelling patterns |
 | `pylix_modules/potential.py` | Refined structure factors, maps of the potential and electron density |
 | `pylix_modules/report.py` | The report |
@@ -23,7 +24,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `docs/code.md` | This file |
 | `combine_results.py` | `python combine_results.py folder1 folder2 ...` compares the structures from several refinements, and tests if they agree, before they are combined |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
-| `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 1 minute |
+| `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 3 minutes |
 | `test_ecp.py` | Tests for channelling patterns, `python -m pytest test_ecp.py`, about 1 minute |
 
 ## `felixrefine.py`
@@ -104,6 +105,7 @@ Calculations that do not depend on the experiment.
 | `reference_frames` | The orthogonal, crystal and microscope reference frames, and the reciprocal lattice |
 | `update_coordinates` | Positions and displacement tensors of all atoms in the microscope frame |
 | `hkl_make` | Makes the beam pool: reflections allowed by the lattice centring that are close to the Bragg condition, in order of \|g\| |
+| `plane_wave` | exp(-2πi hkl·r) for a list of indices |
 | `structure_factors` | Sum of the scattering factors of all atoms in the unit cell, in Angstroms, for a list of indices [n, 3]: the elastic and the absorptive part |
 | `Fg_matrix` | Makes the matrix of structure factors U[g-h] for all pairs of beams in the pool, bloch.ug\_matrix, size [n\_hkl, n\_hkl] |
 | `deviation_parameter` | Deviation parameters (K^2 - \|K+g\|^2)/2K for all pixels of a pattern of n\_pix x n\_pix, bloch.s\_g, size [n\_pix, n\_pix, n\_hkl], and the wave vector of each pixel |
@@ -124,6 +126,7 @@ Calculations that do not depend on the experiment.
 | `heavy_atom` | Orbitals and numbers of electrons of the atoms Cs to Lr, from the tables of Koga et al. |
 | `shell_density` | Radial electron density of a set of orbitals; r in Bohr radii |
 | `shell_factor` | X-ray scattering factor of a set of orbitals; q in 1/Bohr radius |
+| `shell_factor_table` | The same, remembered for the next atom of the same kind |
 | `electron_density` | Sets up the core and valence populations pc and pv, and the radial electron densities of both for plotting (electrons per A^3, r in A) |
 | `f_kappa` | Electron scattering factor in the kappa formalism: the X-ray scattering factors of core and valence shells (analytical integrals of the Slater-type functions), converted with the Mott-Bethe formula |
 
@@ -138,7 +141,6 @@ Calculations that do not depend on the experiment.
 
 | Function | What it does |
 |---|---|
-| `read_mask` | Loads images in the Masks folder into cbed.lacbed\_mask\_i (files 0\_) and cbed.lacbed\_mask\_j (files 1\_), size [n\_correlations, d, d, n\_out] |
 | `read_dm3` | Reads a .dm3 file, finds tags (ignores their structure and content), and extracts image data |
 | `get_git` | The version of the code, the git commit |
 | `hkl_string` | Indices as in the file names, e.g. +1-1+0 |
@@ -189,8 +191,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `zncc` | Zero-mean normalised cross correlation of two sets of images, both [pix\_x, pix\_y, n], using only valid pixels |
 | `one_scale` | The scale A of the simulation, the same for all patterns, that gives the best match with experiment, A\*sim + background (one for each pattern) |
 | `mismatch` | Figure of merit of each pattern, 0 = perfect |
-| `dotc` | As zncc, but the mean is not subtracted |
-| `best_shift` | The shift (rows, columns) of a simulated image, up to +/- limit pixels in each direction, that gives the best correlation with experiment |
 | `blur` | Gaussian blur of a set of images [..., pix\_x, pix\_y, n] |
 | `total_blur` | Radius of the blur in binned pixels, with the average over a binned pixel |
 | `blur_derivative` | dI/d(blur\_radius), from the diffusion equation, without a simulation |
@@ -205,7 +205,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `normal_equations` | Least-squares equations for the parameters and the distortion |
 | `fit_distortion` | Finds the smooth distortion, common to all patterns, that gives the best match with the simulation, including the penalty |
 | `figure_of_merit` | Compares cbed.lacbed\_sim [n\_thickness, pix\_x, pix\_y, n\_out] with experiment and returns a figure of merit, 0 = perfect, for the best thickness (rc.best\_t) |
-| `edges` | Size of the gradient for a set of images [pix\_x, pix\_y, n] |
 
 **Variables**
 
@@ -217,6 +216,8 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `variable_check` | Keeps variable x of type t within its limits. Returns the value, and False if it had to be changed |
 | `within_limits` | The nearest allowed values, including the total occupancy of a site |
 | `same_b_iso` | The atoms that have the same B as another one |
+| `group_charge` | Charge of a group of atoms, or the scale of its charges, for `charge_groups` |
+| `group_name` | Name of such a variable |
 | `update_variables` | Puts the values in rc.refined\_variable into xtal, basis and rc |
 
 **Refinement**
@@ -224,7 +225,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | Function | What it does |
 |---|---|
 | `sim_fom` | Simulation and figure of merit for an array of variables |
-| `refine` | One refinement of the variables in rc, ending with a simulation at the best point without binning |
 | `start_refinement` | Prepares the experiment and clears the record of the refinement |
 | `compare_thickness` | Figure of merit of every pattern against thickness, for the refined structure and the thicknesses in scan (20 nm on each side of the refined one if there are fewer than four) |
 | `final_simulation` | Simulation of the refined structure with all pixels, for the refined thickness and the values in scan that are close to it |
@@ -252,9 +252,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | Function | What it does |
 |---|---|
 | `optimise_pool` | Simulations with decreasing numbers of strong beams, compared with the largest number, to help choose min\_strong\_beams for a refinement |
-| `correlations` | Changes each variable and gives the correlation of the changes in each LACBED pattern |
-| `remove_outliers` | Replaces pixels that differ from a median filtered image by more than 100 times the median difference |
-| `save_masks` | Saves weighting masks, mask\_i (0\_) and mask\_j (1\_) |
 
 **Output files**
 
@@ -273,7 +270,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `print_montage` | Images [pix\_x, pix\_y, n], labelled with their indices |
 | `print_LACBED` | All patterns in a montage: 0 = simulation, 1 = experiment, 2 = difference, 3 = specific changes |
 | `variable_label` | Name of variable i for graphs and text |
-| `print_sig_pattern` | Signature (dI/dp) of variable i, pattern j |
 | `plot_unit_cell` | Drawing of the unit cell seen along the beam |
 | `plot_beam_pool` | The beam pool, coloured by Laue zone; strong beams are larger |
 | `draw_thickness` | Figure of merit against thickness, a line for each pattern and red points for the average. scan: thickness, figure of merit [n\_thickness, n\_out] |
@@ -282,7 +278,6 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `plot_charge_density` | Radial electron density of the core and valence shells |
 | `plot_f_e` | Electron scattering factors |
 | `plot_f_x` | Utility subroutine to plot x-ray scattering factors |
-| `plot_correlation` | Correlations between variables for each reflection, as a coloured table |
 
 ## `pylix_modules/strategy.py`
 
@@ -297,6 +292,8 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `enough_beams` | Compares the starting simulation with one that has 1.5 times as many beams, and gives a warning if they are different, or uses more (`auto_beams`) |
 | `find_exchange` | For cation order: two sites with the same elements, which exchange atoms while the composition stays the same (`exchange_sites`) |
 | `set_up_variables` | Makes the list of variables for a refine mode: values, types, step sizes, and how each atom may move |
+| `charge_weights` | The groups of atoms in `charge_groups`, and which of them balances the others |
+| `atom_charges` | Charges of all atoms and groups, with their uncertainties |
 | `moves_across_beam`, `u_across_beam` | Leave out the coordinates and U\_ij along the beam, also when that is a combination such as *x* + *y* (beam along [110]) |
 | `seen_across_beam` | The linear algebra for these two |
 | `warn` | Prints a warning and keeps it for the report |
@@ -337,6 +334,26 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `keep_result` | The values after the last stage, to compare the checks with |
 | `run_checks` | Does the checks in rc.checks after the last stage |
 | `judge` | Warnings that follow from the checks |
+
+## `pylix_modules/frames.py`
+
+Rocking curves from detector frames, with the unit cell and orientation of PETS.
+
+| Function | What it does |
+|---|---|
+| `Frames` | The detector frames as a sequence of arrays |
+| `each` | Applies a function to all items, in parallel |
+| `Geometry` | Position on the detector of a g-vector |
+| `direct_beam` | Centre of the brightest spot |
+| `spot_centres` | Centroids of the spots near calculated positions |
+| `find_geometry` | Finds the direction of the rotation axis, and refines the geometry |
+| `predict` | All reflections that cross the Ewald sphere, and their frames |
+| `background` | Background around each spot, without the pixels of other spots |
+| `integrate` | Counts of each reflection in each frame, and their errors |
+| `neighbours` | Counts of other reflections close to each one |
+| `find_radius` | The radius of the spots |
+| `write_profiles` | Writes rocking curves in the format of PETS |
+| `run` | Everything, called by `cred.load` |
 
 ## `pylix_modules/potential.py`
 
@@ -397,6 +414,8 @@ Makes the .pdf. Each page has its own function.
 | `cred_orientation_page` | Corrections of the orientation, and what is left |
 | `cred_match_page` | Observed and calculated amplitudes, and the worst reflections |
 | `cred_curves_page` | Rocking curves, experiment and simulation |
+| `curve_order`, `draw_curve` | Order of the reflections, and one graph, for `write_curves` |
+| `write_curves` | Writes \*\_rocking_curves.pdf, all rocking curves |
 | `cred_thickness_page` | Figure of merit against thickness, for ranges of \|g\| and all reflections |
 | `write_cred_report` | Writes \*\_report.pdf for cRED data |
 
@@ -413,7 +432,8 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `read_profiles` | Reads the rocking curves written by PETS2 |
 | `bragg_position` | Centroid of a rocking curve, only using the part around the maximum |
 | `crystal_orientation` | The rotation from the orthogonal frame of the crystal to that of the microscope at angle 0 |
-| `load` | Reads the data named in felix.inp |
+| `load` | Reads the data named in felix.inp, and measures the frames if there are any |
+| `load_pets` | The data as they were integrated by PETS |
 | `set_rows` | Puts a list of rocking curves into the data |
 | `usable` | True for reflections that were recorded completely |
 
@@ -434,14 +454,19 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 
 | Function | What it does |
 |---|---|
-| `structure_table` | U\_g / K for a list of indices, the elastic and absorptive part |
+| `structure_table` | U\_g / K for a list of indices, the elastic and absorptive part, of all atoms or some of them |
 | `Block` | A few frames that share a list of beams |
 | `index_code` | One number for each triple of indices |
-| `index_table` | The different indices in a list of arrays |
-| `choose_beams` | The beams for each few frames of the rotation, chosen once |
+| `index_table` | The different indices in a list of arrays, and where each of them is |
+| `choose_beams` | The beams for each few frames of the rotation, chosen once. More for the frames that need more |
 | `make_table` | The structure factors that are needed, and where each block finds them |
 | `propagate` | As sim.propagate, for several blocks at once |
+| `prepare_block` | The number of angles in each frame, and the effect of an inclined surface |
+| `block_matrix` | The matrix of the potential, and the deviation parameters |
 | `simulate` | Intensity of each reflection in each frame, averaged over the range of angles |
+| `table_slopes` | Derivatives of the structure factors for all variables |
+| `derivatives` | Derivatives of the intensities for all variables, from the eigenvectors of the structure matrix |
+| `direct_slopes` | Derivatives of the integrated intensities, or of single frames, for the refinement |
 
 **Refinement**
 
@@ -453,6 +478,14 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `tilt_sums` | Integrated intensities for each tilt |
 | `spread_sums` | Integrated intensities averaged over the directions of the beam |
 | `find_width` | The best angular width of the beam, from one simulation |
+| `FrameComparison` | The same for every frame of the rocking curves, with errors that the frames of a curve have in common |
+| `comparison` | One of these two |
+| `slopes` | Derivative of the curves for the frame number |
+| `blur_matrix` | Changes simulated curves into those of a crystal with a range of orientations, including a bent part |
+| `blurred_rows` | The curves after this |
+| `path_ratio` | How much a tilt at right angles to the rotation axis moves each curve |
+| `align` | The blur, and a better orientation from complete curves |
+| `integrated` | Sums over the frames, if single frames are fitted |
 | `spread_thickness` | Thicknesses and their weights for a crystal that is not flat |
 | `simulate_at` | Integrated intensities for a set of variables, and the derivatives for thickness, its spread and the width of the beam |
 | `equivalents` | A number for each group of reflections equivalent by symmetry |

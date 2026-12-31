@@ -32,6 +32,8 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `absorption_scale` | Multiplies the Bird & King absorption, default 1 |
 | `atomic_sites = []` | All atoms. Mode C then only refines the occupancy of shared sites, unless `occupancy_sites` is given |
 | `equal_b = [[1, 3]]` | The site of atom 1 and that of atom 3 have the same B (mode D) or U<sub>ij</sub> (mode E), for sites that one zone axis can't separate |
+| `same_kappa` | 1 = one kappa for all atoms of an element (mode K). Default 0, one for each atom |
+| `charge_groups` | Mode J: one variable for a group of atoms, instead of one for each. `[[0, 1], [2, 3], [4, 5, 6]]`: the atoms of a group have the same charge, the variable is their sum, and the last group balances the others. `[{0: 0.7, 1: -0.35, 2: -0.35}]`: assumed charges, the variable is their scale (0 = neutral, 1 = as given) |
 | `exchange_sites = [[1, 3]]` | Mode C, cation order: the site of atom 1 and that of atom 3 exchange atoms, and the composition of the crystal stays the same |
 | `no_of_ugs`, `ug_list` | Mode A: how many structure factors to refine, or which |
 | `auto_beams` | 1 = increase `min_strong_beams` and `min_reflection_pool` at the start until 1.5 times as many make no difference (more than 0.3% as a figure of merit) |
@@ -67,13 +69,35 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 |---|---|
 | `cred_file` | Name of the `.cif_pets` file. This is what switches cRED on |
 | `cred_profiles` | Name of the file with rocking curves |
+| `cred_frames` | Name of the detector frames, e.g. `'frames/*.tif'`. Felix then measures the rocking curves itself, see below. Default `''`, use those of PETS |
+| `pixel_size` | With `cred_frames`: size of a pixel in 1/Å, `aperpixel` in the `.pts` file of PETS. It is refined, but has to be right within a few % |
+| `beam_centre` | With `cred_frames`: position (x, y) of the direct beam in pixels. Default (0, 0) = find the brightest spot. Needed if there is a beam stop |
+| `spot_radius` | With `cred_frames`: radius of the spots in pixels. Default 0 = find it |
+| `cred_resolution` | With `cred_frames`: largest \|g\| to measure, 1/Å. Default 0 = the same as in the PETS data |
+| `cred_signal` | With `cred_frames`: smallest intensity to use, relative to its error, default 10 |
 | `orientation_window` | Half the width, in frames, of the rolling window that is used to correct the orientation, default 25. 0 = one correction for all frames |
-| `g_limit`, `min_strong_beams` | The beams: largest \|g\| in 1/Å (0 = 3.0), and how many are included fully in each group of 4 frames |
+| `g_limit`, `min_strong_beams` | The beams: largest \|g\| in 1/Å (0 = 3.0), and how many are included fully in each group of 4 frames. This is a (root mean square) average: frames with many important beams get more and others fewer, for the same time |
 | `thickness_spread` | Standard deviation of the thickness, relative. A value above 0 is a starting value and is refined. Default 0, the same thickness everywhere |
 | `beam_spread` | Angular spread of the beam: half width at half maximum of a Lorentzian, in degrees. A value above 0, e.g. 0.02, is a starting value and is refined. Default 0, a parallel beam. Takes about 9 times longer |
 | `scale_points` | The scale of the simulation is linear between this number of points in the rotation, for an illuminated volume that changes. Default 1 = constant |
 | `cred_error` | Relative error of an intensity, in addition to the sigma of PETS, default 0.05 |
+| `fit_frames` | 1 = compare every frame of each rocking curve. Default 0, only integrated intensities |
+| `frame_error` | With `fit_frames`: error of each frame, relative to the maximum of its curve, default 0.03 |
+| `position_error` | With `fit_frames`: error of the position of a curve, in degrees of rotation, default 0.01 |
 | `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
+| `plot_curves` | Writes `*_rocking_curves.pdf`, with simulated and observed rocking curves of every reflection, in this order: `'frame'`, `'hkl'`, `'intensity'` or `'misfit'` (worst first). Default `''`, no plot. Also for `refine_mode = 'S'`. Reflections that were not used are at the end |
+
+**Detector frames.** With `cred_frames` only the unit cell, the orientation and a first list of strong reflections are
+taken from PETS. The positions of the spots are calculated from the orientation, for all reflections that cross the
+Ewald sphere, so weak ones and those with small angles are not lost. The direction of the rotation axis on the detector
+(also for a mirror image), the pixel size, distortions and a drift of the direct beam are found by least squares. Each
+spot is added up inside a circle, and the background comes from a ring around it, at the same distance from the direct
+beam. Reflections that touch the direct beam are left out, and the error includes 2% of strong spots nearby. Check the
+lines that are printed: spots should be less than about half a pixel from the calculated positions. The curves are
+written to `*_profiles.dat`, which can be used as `cred_profiles` (without `cred_frames`) to save time. The frames are read
+in the order of their names, and there must be as many as in PETS. `.tif` needs the package `tifffile`, a `.npy` file
+with all frames needs nothing, other formats need `fabio`. Bad pixels are not treated, and the counts should be
+linear, without saturation.
 
 **Orientation.** The frame where each reflection should be is predicted from the orientation matrix, and compared with
 the centre of its rocking curve. The stage does not turn with a perfectly constant speed about a fixed axis, so the
@@ -88,10 +112,25 @@ another time in the rotation. Those at right angles to it change which other ref
 represented by 9 tilts about y. When the width is refined only their weights change. A mosaic spread of the crystal and
 small random errors of the orientation have nearly the same effect, so the width is the sum of all of these.
 
+**Derivatives.** With 4 or more variables the derivatives for the least-squares fit are calculated directly, from the
+eigenvectors of the structure matrix, and not from one simulation for each variable. Lattice parameters, angles and the
+voltage still need simulations. The change of the correction for weak beams is left out, which gives an error of a few
+% in the derivatives, but none in the figure of merit.
+
 **Comparison.** The sum of all frames in which a reflection was measured. The figure of merit is *wR*² for intensities;
 *R* for amplitudes and *wR* are printed too. The width of the rocking curves is found at the
 end, with a Lorentzian, only for the graphs. It does not affect the refinement. With `beam_spread = 0` its angle is a good
 starting value for `beam_spread`; otherwise it is only what is needed in addition to `beam_spread`, and should be small. `*_curves.txt` has all curves.
+
+**Single frames.** With `fit_frames = 1` the figure of merit is for complete rocking curves. Their shape depends on the
+thickness and on strong structure factors, and is lost in an integrated intensity. The errors of the frames in a curve
+are not independent: each curve has an error of its intensity (`cred_error`) and position (`position_error`), and each
+frame has one of its own (`frame_error`), so a curve in many frames does not count more. The orientation is refined
+again by moving complete simulated curves, as the centroid of an unsymmetrical curve is not at the Bragg position.
+Curves are broadened with three parameters, which are refined: the width of a Lorentzian (mosaic spread and beam
+divergence), and an exponential distribution of orientations about the rotation axis for a part of the crystal. This
+gives a tail on the same side of all curves, as for a bent crystal. *R of the curves* is the sum of all differences
+between frames, relative to the counts.
 
 The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
 

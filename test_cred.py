@@ -6,14 +6,18 @@ The data are simulated, for a made-up crystal with a known structure, thickness
 and orientation, and written in the format of PETS2.
 """
 import os
+import re
+import shutil
 import numpy as np
 import pytest
 from scipy.linalg import expm
 
 import felixrefine as felix
 from pylix_modules import cred
+from pylix_modules import frames as fr
 from pylix_modules import potential as pot
 from pylix_modules import pylix as px
+from pylix_modules import report
 from pylix_modules import simulate as sim
 from pylix_modules import strategy as st
 from test_felix import CIF, INP
@@ -76,9 +80,8 @@ def write_profiles(path, curves):
     path.write_text(text)
 
 
-@pytest.fixture
-def make(tmp_path):
-    """returns a function that prepares a calculation"""
+def make_in(tmp_path):
+    """returns a function that prepares a calculation in this folder"""
     def f(cif=CIF, **changes):
         (tmp_path / "felix.cif").write_text(cif)
         if not (tmp_path / "data.cif_pets").exists():
@@ -88,6 +91,12 @@ def make(tmp_path):
             {**SETTINGS, **changes}.items()))
         return felix.read_inputs(str(tmp_path))
     return f
+
+
+@pytest.fixture
+def make(tmp_path):
+    """returns a function that prepares a calculation"""
+    return make_in(tmp_path)
 
 
 def prepared(here):
@@ -144,14 +153,15 @@ def beam_directions(width, n=60):
 
 
 def simulated_data(make, tmp_path, turn=None, noise=0.0, thickness=400.0,
-                   change=None, blur=0.01, beam=0.0, **settings):
+                   change=None, blur=0.01, beam=0.0, sampling=1.0,
+                   **settings):
     """writes simulated data for the structure in CIF, after change(here)"""
     here = prepared(make(**settings))
     if change:
         change(here)
     data = crossings(here, empty_data(here, turn))
     rows = 1e6 * cred.simulate(
-        here, data, thickness, 1.0, beam_directions(beam)
+        here, data, thickness, sampling, beam_directions(beam)
         )[:, 0].astype(float).mean(axis=0)
     # curves of real crystals are broad
     g = cred.deviation(here[0], here[4], data, data.hkl, data.centre)[1]
@@ -248,8 +258,10 @@ def test_rotation_geometry(make):
 
 def test_index_codes():
     hkl = np.random.default_rng(0).integers(-300, 300, (500, 3))
-    table, code = cred.index_table([hkl[:200], hkl[200:]])
-    assert np.array_equal(table[np.searchsorted(code, cred.index_code(hkl))], hkl)
+    table, place = cred.index_table([hkl[:200], hkl[200:]])
+    assert np.array_equal(table[place(hkl)], hkl)
+    code = cred.index_code(table)  # different, and in the same order
+    assert np.all(np.diff(code) > 0)
 
 
 @pytest.mark.parametrize("window", [0, 15])
@@ -399,6 +411,43 @@ def test_sampling_and_beams(make, capsys):
     assert "too few beams" in rc.warnings[-1]
 
 
+def test_beams_where_they_are_needed(make):
+    """more beams in some frames than others, for the same time"""
+    here = prepared(make())
+    data = crossings(here, empty_data(here, wobble()))
+    cred.choose_beams(here, data, 30)
+    n = np.array([len(b.strong) for b in data.blocks])
+    assert n.max() > n.min() and 25 < np.sqrt(np.mean(n**2)) <= 30
+    for b in data.blocks:  # measured ones are always there
+        assert np.array_equal(b.strong[b.beam], data.hkl[data.reflection[b.rows]])
+
+
+@pytest.mark.parametrize("options", [
+    dict(refine_mode='BD'), dict(refine_mode='BD', plate=1, normal=[0, 0, 1]),
+    dict(refine_mode='JK', scatter_factor_method=4),
+    dict(refine_mode='JK', scatter_factor_method=4, atomic_sites=[],
+         same_kappa=1, charge_groups=[[2], {0: 1, 3: -0.5}, [1, 4]]),
+    dict(refine_mode='AB', ug_list=[[1, 0, 0], [1, 0, 1]])])
+def test_direct_derivatives(make, options):
+    """derivatives from the eigenvectors are the same as finite differences"""
+    here = prepared(make(**options))
+    basis, rc = here[1], here[6]
+    if rc.refined_variable is None or len(rc.refined_variable) == 0:
+        cred.st.set_up_variables(here[0], basis, rc)
+    data = crossings(here, empty_data(here), limit=0.8)
+    data.tilts = cred.beam_tilts(0.05)
+    cred.choose_beams(here, data, 10**4)  # no weak beams
+    values = np.array(rc.refined_variable, dtype=float)
+    direct = cred.direct_slopes(here, data, values, 400.0, 0.1, 0.05, None)
+    for i in range(len(values)):
+        d = 0.05 * rc.refined_variable_scale[i] * np.eye(len(values))[i]
+        more, less = (cred.simulate_at(here, data, values + x, 400.0, 0.1, 0.05)[0]
+                      for x in (d, -d))
+        slope = (more - less) / (2 * d[i])
+        assert np.linalg.norm(slope) > 0
+        assert np.linalg.norm(direct[i] - slope) < 0.01 * np.linalg.norm(slope)
+
+
 # ---------------------------------------------------------------------------
 # refinement
 # ---------------------------------------------------------------------------
@@ -427,6 +476,138 @@ def test_equations_of_the_misfit(make):
         change = [compare.misfit(i_0 + x * d[k]).mean() for x in (1e-4, -1e-4)]
         assert np.isclose(-(change[0] - change[1]) / 2e-4,
                           2 * vector[:, k].sum(), rtol=1e-3)
+
+
+def frame_data(here):
+    """complete curves for tests of single frames"""
+    data = crossings(here, empty_data(here), half=6)
+    data.by_frame, data.path = True, cred.path_ratio(here, data)
+    return data
+
+
+def test_blur_of_the_curves(make):
+    here = prepared(make())
+    data = frame_data(here)
+    peak = np.zeros(len(data.frame))
+    middle = (data.first[:-1] + data.first[1:]) // 2
+    peak[middle] = 1.0
+    away = data.frame - data.frame[middle][data.reflection]
+    # nothing changes without blur, and a Lorentzian with linear interpolation
+    assert np.allclose(cred.blurred_rows(data, peak, (1e-9, 0.1, 0.0)), peak,
+                       atol=0.1)
+    width = np.radians(0.1) / data.step * np.hypot(1, data.path)
+    x = np.tan(np.pi * ((np.arange(20000) + 0.5) / 20000 - 0.5))
+    curve = cred.blurred_rows(data, peak, (0.1, 0.1, 0.0))
+    for i in (0, 9):
+        k = slice(data.first[i], data.first[i+1])
+        right = [np.maximum(1 - np.abs(width[i] * x - a), 0).mean()
+                 for a in away[k]]
+        assert np.allclose(curve[k], right, atol=1e-3)
+    for bend in (0.2, -0.2):
+        curve = cred.blurred_rows(data, peak, (0.0005, bend, 0.4))
+        assert np.allclose(data.total(curve), 1, atol=0.03)
+        assert np.abs(data.total(curve * away)).max() < 0.15  # no shift
+        third = data.total(curve * away**3)
+        assert np.all(third * bend > 0)  # tail for both directions
+    # a smooth function of the bending
+    x = [cred.blurred_rows(data, peak, (0.01, b, 0.4)) for b in (-1e-3, 0, 1e-3)]
+    assert np.abs(x[0] - x[1]).max() < 0.02 and np.abs(x[2] - x[1]).max() < 0.02
+
+
+def test_errors_of_single_frames(make):
+    """the same as with the complete covariance matrix"""
+    here = prepared(make(scale_points=2, fit_frames=1))
+    rc = here[6]
+    data = frame_data(here)
+    rng = np.random.default_rng(0)
+    rows = cred.blurred_rows(data, cred.simulate(here, data, 400.0, 2.0)[0].astype(
+        float), (0.05, 0.1, 0.3))
+    data.counts = 1e6 * rows * rng.normal(1, 0.05, len(rows))
+    data.error = np.full(len(rows), 1e6 * rows.max() * 1e-3)
+    compare = cred.comparison(data, rc)
+    whiten = compare.whitening(rows)
+    x = rng.normal(size=(2, len(rows)))
+    white = whiten(x)
+    slope = cred.slopes(data, rows)
+    for i in (0, 7):
+        k = slice(data.first[i], data.first[i+1])
+        assert np.allclose(slope[k], np.gradient(rows[k]))
+        size = data.counts[k].sum() / rows[k].sum()
+        u = size * rc.cred_error * rows[k]
+        v = size * rc.position_error / STEP * slope[k]
+        matrix = np.diag(data.error[k]**2 + (
+            rc.frame_error * data.counts[k].max())**2) \
+            + np.outer(u, u) + np.outer(v, v)
+        assert np.allclose(white[:, k] @ white[:, k].T,
+                           x[:, k] @ np.linalg.inv(matrix) @ x[:, k].T)
+    # the scale is right, even if the shape is wrong
+    assert np.allclose(compare.scale(rows), 1e6, rtol=0.02)
+    wrong = cred.blurred_rows(data, rows, (0.1, 0.0, 0.0))
+    ratio = data.total(wrong).sum() / data.total(rows).sum()
+    assert np.allclose(compare.scale(wrong), 1e6 / ratio, rtol=0.3)
+    # one value for each reflection, and the derivative of the figure of merit
+    assert len(compare.misfit(rows)) == len(data.hkl)
+    d = rows * np.repeat(rng.normal(size=len(data.hkl)), np.diff(data.first))
+    _, vector = compare.equations(rows, d[None])
+    more, less = (compare.misfit(rows + 1e-4 * s * d).mean() for s in (1, -1))
+    assert np.isclose(-(more - less) / 2e-4, 2 * vector.sum(), rtol=0.05)
+
+
+def test_derivatives_of_single_frames(make):
+    here = make(refine_mode='D', thickness_spread=0.15, fit_frames=1)
+    prepared(here)
+    data = frame_data(here)
+    b = here[6].refined_variable
+    p = np.array([400.0, 0.15, 0.03, 0.1, 0.3])
+
+    def at(p):
+        return cred.simulate_at(here, data, b, p[0], p[1], 0.0, p[2:])
+    now, easy = at(p)
+    assert len(now) == len(data.frame) and len(easy) == 5
+    for k, d in enumerate((2.0, 0.005, 5e-4, 5e-4, 5e-3)):
+        step = d * (np.arange(5) == k)
+        difference = (at(p + step)[0] - at(p - step)[0]) / (2 * d)
+        assert np.allclose(easy[k], difference,
+                           atol=0.03 * np.abs(difference).max())
+
+
+def test_refinement_of_single_frames(make, tmp_path, capsys):
+    """
+    Known answer, with a bent crystal, a wobble of the stage and noise.  The
+    width and the tail of the curves are found too.
+    """
+    true = simulated_data(make, tmp_path, wobble(), noise=0.1, thickness=430.0,
+                          blur=0.0, sampling=4.0)
+    here = prepared(make())
+    true.counts = np.concatenate([c[:, 1] for _, c in cred.read_profiles(
+        tmp_path / "curves.dat")])
+    true.path = cred.path_ratio(here, true)
+    size = np.maximum.reduceat(true.counts, true.first[:-1])
+    rng = np.random.default_rng(1)
+    rows = cred.blurred_rows(true, true.counts, (0.03, 0.25, 0.4)) \
+        + 0.01 * size[true.reflection] * rng.normal(size=len(true.counts))
+    write_profiles(tmp_path / "curves.dat", [
+        (true.hkl[i], true.frame[k], rows[k], true.error[k])
+        for i in range(len(true.hkl))
+        for k in [slice(true.first[i], true.first[i+1])]])
+    cif = CIF.replace("0.5 0.5 0.52 1 0.4", "0.5 0.5 0.51 1 0.4")
+    here = make(cif=cif, refine_mode='BD', atomic_sites=[2],
+                initial_thickness=350.0, final_thickness=501.0,
+                delta_thickness=50.0, orientation_window=15, fit_frames=1,
+                frame_error=0.01)
+    data = cred.run(here)
+    rc = here[6]
+    assert abs(rc.refined_thickness - 430) < 10
+    assert abs(rc.best_var[0] - 0.52) < 0.002 and abs(rc.best_var[1] - 0.4) < 0.05
+    assert np.allclose(data.blur, (0.03, 0.25, 0.4), atol=(0.008, 0.06, 0.08))
+    assert len(data.simulated) == len(data.hkl) == len(rc.pattern_fom)
+    error = np.abs(cred.bragg_error(here[0], here[4], data)[0])
+    assert np.median(error) < 0.01
+    assert "R of the curves" in capsys.readouterr().out
+    folder = os.path.join(rc.path, sim.output_names(here[0], rc)[1])
+    table = np.loadtxt(next(os.path.join(folder, f) for f in os.listdir(folder)
+                            if f.endswith("curves.txt")))
+    assert np.abs(table[:, 4] - table[:, 6]).sum() < 0.1 * np.abs(table[:, 4]).sum()
 
 
 def test_thickness_derivatives(make):
@@ -569,6 +750,31 @@ def test_cred_charge(make, tmp_path):
     assert np.isclose(basis.pv[4] - neutral[4], 0.4, atol=0.03)
 
 
+def test_cred_charge_of_groups(make, tmp_path, capsys):
+    """one scale for assumed charges, and one kappa for each element"""
+    def ions(here):
+        here[1].pv += 0.6 * np.array([0, 0, -2, 2/3, 2/3])
+        here[1].kappa[[3, 4]] = 0.96
+
+    options = dict(scatter_factor_method=4, atomic_sites=[2, 3, 4])
+    simulated_data(make, tmp_path, change=ions, **options)
+    here = make(refine_stages=['K', 'JK'], refine_mode='K', same_kappa=1,
+                charge_groups=[{2: 2, 3: -2/3, 4: -2/3}],
+                orientation_window=15, initial_thickness=390.0, **options)
+    cred.run(here)
+    basis, rc = here[1], here[6]
+    assert rc.stages[1].labels == ["scale of charges " + " ".join(
+        basis.atom_label[k] for k in (2, 3, 4)), "Ti1 kappa", "O kappa"]
+    sigma = rc.refined_variable_sigma
+    assert np.all(np.abs(rc.best_var - [0.6, 1, 0.96]) < 3 * sigma)
+    assert sigma[0] < 0.1 and sigma[2] < 0.01
+    assert rc.stages[1].gain > 3 * rc.stages[1].gain_error
+    # all charges follow from one variable
+    assert np.allclose(rc.charge_sigma[2:] / rc.refined_variable_sigma[0],
+                       [2, 2/3, 2/3], rtol=1e-3)
+    assert "Charges of the atoms and of the groups" in capsys.readouterr().out
+
+
 def test_cred_structure_factors(make, tmp_path):
     """mode A: not limited to one zone"""
     def change(here):
@@ -633,6 +839,193 @@ def test_cred_simulation_only(make, tmp_path, capsys):
     data.blocks = None  # the beams were chosen for the other orientation
     right = data.total(cred.simulate(here, data, 400.0)[0].astype(float))
     assert compare.misfit(right).mean() < 1e-6
+
+
+def test_plot_of_all_curves(make, tmp_path):
+    """every reflection is in the .pdf, also those that were not used"""
+    true = simulated_data(make, tmp_path)
+    curves = [(true.hkl[i], true.frame[k], true.counts[k], true.error[k])
+              for i in range(len(true.hkl))
+              for k in [slice(true.first[i], true.first[i+1])]]
+    # one that ends at its maximum
+    hkl, frame, counts, error = curves[0]
+    curves[0] = (hkl, frame, 4.0**np.arange(len(frame)), error)
+    write_profiles(tmp_path / "curves.dat", curves)
+    here = make(plot_curves='frame')
+    data = cred.run(here)
+    n = len(curves)
+    assert len(data.left_out) == 1 and len(data.hkl) == n - 1
+    assert data.left_out[0][0] == "incomplete"
+    assert np.array_equal(data.left_out[0][1], hkl)
+    compare = cred.Comparison(data, here[6])
+    found = {order: report.curve_order(data, compare, order)
+             for order in report.CURVE_ORDERS}
+    for x in found.values():
+        assert sorted(x) == list(range(n - 1))
+    assert np.all(np.diff(data.centre[found['frame']]) >= 0)
+    assert np.all(np.diff(compare.measured[found['intensity']]) <= 0)
+    assert np.all(np.diff(compare.misfit(data.simulated)[found['misfit']]) <= 0)
+    indices = data.hkl[found['hkl']].tolist()
+    assert indices == sorted(indices)
+    folder = os.path.join(here[6].path, sim.output_names(here[0], here[6])[1])
+    path = next(os.path.join(folder, f) for f in os.listdir(folder)
+                if f.endswith("rocking_curves.pdf"))
+    with open(path, "rb") as file:
+        assert file.read().count(b"/Type /Page ") == -(-n // 40)
+    with pytest.raises(ValueError, match="plot_curves"):
+        make(plot_curves='size')
+
+
+# ---------------------------------------------------------------------------
+# detector frames
+# ---------------------------------------------------------------------------
+PIXEL = 0.0075  # 1/Angstrom
+SPOT = 1.2  # pixels, standard deviation
+
+
+def detector_position(g, frame):
+    """mirror image, rotation axis at 62 degrees, centre that moves"""
+    c, s = np.cos(np.radians(62)), np.sin(np.radians(62))
+    t = np.asarray(frame) / N_FRAMES
+    centre = np.column_stack((163.3 + 1.5 * t, 148.6 - 1.0 * t**2))
+    return centre + g[:, :2] / (2 * np.pi * PIXEL) @ np.array([[c, s], [s, -c]]).T
+
+
+@pytest.fixture(scope="module")
+def recorded(tmp_path_factory):
+    """the data are simulated once, returns a folder and the true data"""
+    folder = tmp_path_factory.mktemp("frames")
+    return folder, write_frames(make_in(folder), folder)
+
+
+def copy_frames(recorded, tmp_path):
+    """the recorded data in the folder of a test, returns the true data"""
+    folder, true = recorded
+    for name in ("frames.npy", "curves.dat", "data.cif_pets"):
+        shutil.copy(folder / name, tmp_path)
+    return true
+
+
+def write_frames(make, tmp_path, counts=2e4):
+    """
+    Frames with counting noise, a direct beam and a steep background, and
+    starting intensities with large errors.  Returns the true data.
+    """
+    data = simulated_data(make, tmp_path, turn=wobble(), blur=0.05,
+                          cred_frames='frames.npy', pixel_size=PIXEL)
+    here = prepared(make())
+    curves = cred.read_profiles(tmp_path / "curves.dat")
+    data.counts = np.maximum(np.concatenate([c[:, 1] for _, c in curves]), 0)
+    data.counts *= counts / np.median(data.total(data.counts))
+    y, x = np.mgrid[:300, :320]
+    rng = np.random.default_rng(5)
+    g = cred.deviation(here[0], here[4], data, data.hkl[data.reflection],
+                       data.frame)[1]
+    position = detector_position(g, data.frame)
+    stack = np.zeros((N_FRAMES, 300, 320), dtype=np.uint32)
+    for f in range(N_FRAMES):
+        centre = detector_position(np.zeros((1, 3)), [f])[0]
+        r = np.hypot(x - centre[0], y - centre[1])
+        image = 2 + 300 / (1 + (r / 12)**2) + 5e4 * np.exp(-r**2 / 8)
+        for i in np.flatnonzero(data.frame == f):
+            a, b = position[i]
+            i0, j0 = int(b), int(a)
+            if not (10 < i0 < 289 and 10 < j0 < 309):
+                continue
+            part = np.s_[i0-9:i0+11, j0-9:j0+11]
+            image[part] += data.counts[i] / (2 * np.pi * SPOT**2) * np.exp(
+                -((x[part] - a)**2 + (y[part] - b)**2) / (2 * SPOT**2))
+        stack[f] = rng.poisson(image)
+    np.save(tmp_path / "frames.npy", stack)
+    # as from an integration with a wrong size
+    wrong = rng.uniform(0.5, 1, len(data.hkl))
+    write_profiles(tmp_path / "curves.dat", [
+        (data.hkl[i], data.frame[k], wrong[i] * data.counts[k] + 1,
+         np.ones(k.stop - k.start))
+        for i in range(len(data.hkl))
+        for k in [slice(data.first[i], data.first[i+1])]])
+    return data
+
+
+def matching(data, true):
+    """pairs of the same reflection, in the same part of the rotation"""
+    return np.array([(i, j) for i in range(len(data.hkl)) for j in np.flatnonzero(
+        np.all(true.hkl == data.hkl[i], axis=1)
+        & (np.abs(true.centre - data.centre[i]) < 5))])
+
+
+def test_integration_of_frames(recorded, make, tmp_path, capsys):
+    true = copy_frames(recorded, tmp_path)
+    here = prepared(make(cred_frames='frames.npy', pixel_size=PIXEL))
+    data = cred.load(here[0], here[4], here[6])
+    out = capsys.readouterr().out
+    assert "mirror image" in out
+    assert abs(float(re.search(r"axis at ([\d.]+)", out)[1]) - 62) < 0.05
+    pairs = matching(data, true)
+    # the simulation of a reflection is for the same frames too
+    expected = np.array([sum(
+        true.counts[k] for k in range(true.first[j], true.first[j+1])
+        if true.frame[k] in data.frame[data.first[i]:data.first[i+1]])
+        for i, j in pairs])
+    found = data.total(data.counts)[pairs[:, 0]]
+    sigma = np.sqrt(data.total(data.error**2))[pairs[:, 0]]
+    assert len(pairs) > 0.8 * len(true.hkl) and len(pairs) > 100
+    # nothing is found where there is no spot
+    assert len(data.hkl) - len(pairs) <= 0.02 * len(data.hkl)
+    part = np.median(found / expected)
+    assert 0.88 < part < 0.97  # radius for 93%
+    # no more scatter than the counting errors, and 1% for the edge
+    pull = (found - part * expected) / np.hypot(sigma, 0.01 * found)
+    assert 0.6 < np.std(pull) < 1.4 and np.abs(np.mean(pull)) < 0.3
+    # the file that is written has the same data
+    path = [os.path.join(a, f) for a, _, c in os.walk(tmp_path) for f in c
+            if f.endswith("_profiles.dat")]
+    here = prepared(make(cred_profiles=path[0]))
+    again = cred.load(here[0], here[4], here[6])
+    assert np.array_equal(again.hkl, data.hkl)
+    assert np.array_equal(again.frame, data.frame)
+    assert np.allclose(again.counts, data.counts, atol=1e-3)
+    assert np.allclose(again.centre, data.centre, atol=1e-3)
+
+
+def test_wrong_frames(recorded, make, tmp_path):
+    copy_frames(recorded, tmp_path)
+    for change, message in ((dict(pixel_size=0.0), "pixel_size is needed"),
+                            (dict(pixel_size=1.3 * PIXEL), "calculated positions"),
+                            (dict(cred_frames='none*.tif'), "no frames")):
+        here = prepared(make(**{**dict(cred_frames='frames.npy',
+                                       pixel_size=PIXEL), **change}))
+        with pytest.raises(ValueError, match=message):
+            cred.load(here[0], here[4], here[6])
+    stack = np.load(tmp_path / "frames.npy")
+    np.save(tmp_path / "short.npy", stack[:-1])
+    here = prepared(make(cred_frames='short.npy', pixel_size=PIXEL))
+    with pytest.raises(ValueError, match="299 frames"):
+        cred.load(here[0], here[4], here[6])
+
+
+def test_reading_tif_frames(tmp_path):
+    tifffile = pytest.importorskip("tifffile")
+    images = np.random.default_rng(0).integers(0, 900, (12, 20, 30)).astype(np.int32)
+    for i, image in enumerate(images):
+        tifffile.imwrite(tmp_path / f"a_{i+1:04d}.tif", image)
+    for largest in (3e9, 0):  # in memory or not
+        frames = fr.Frames(str(tmp_path / "a_*.tif"), largest)
+        assert len(frames) == 12 and frames.shape == (20, 30)
+        assert np.array_equal(np.array([frames[i] for i in range(12)]), images)
+        assert np.array_equal(frames[3], images[3])
+
+
+def test_background_with_other_spots():
+    y, x = np.mgrid[-14:15, -14:15]
+    away = np.tile(x.astype(float), (200, 1, 1))
+    truth = 20 - 1.5 * x + 0.05 * x**2
+    boxes = np.random.default_rng(1).poisson(np.tile(np.maximum(truth, 0), (200, 1, 1))
+                                             ).astype(float)
+    boxes[:, 20:25, 14:18] += 500  # a strong spot on the ring
+    ring = (np.hypot(x, y) > 5) & (np.abs(x) < 5)
+    c, _, _ = fr.background(boxes, np.tile(ring, (200, 1, 1)), away)
+    assert np.abs(c[:, 0].mean() - 20) < 0.4
 
 
 def test_modes_not_for_cred(make):

@@ -95,6 +95,7 @@ pattern before and after.
 | Vacancies on one site | `['BDH', 'BCDH']` | `occupancy_sites = [i]`, one atom, not the others on its site |
 | Charge transfer | `['BDH', 'BDHJ']` | `scatter_factor_method = 4`, `charge_sites`, and starting `_atom_site_pv` in the `.cif` |
 | Charge, and size of the atoms | `['BDH', 'BDHJ', 'BDHJK']` | as above |
+| Charge transfer in a molecular crystal | `['BD', 'BDK', 'BDJK']` | `same_kappa = 1`, `charge_groups` |
 | All of these | `['BDH', 'BDHJ', 'BDHJK', 'BCDHJK']` | as above |
 
 **You decide** what makes sense for the material:
@@ -112,6 +113,10 @@ pattern before and after.
   electrons (O⁻) and the rest from neutrality. The last atom in `charge_sites` balances the charge
   of the others. An atom without valence electrons (Li⁺, Mg²⁺) can't be refined and needs a small
   number such as 0.001, since 0 means a neutral atom.
+* *Many atoms.* The charge of every atom is usually too much to ask, and their size (kappa) can hide the charge: bonded
+  hydrogen is smaller than a free atom, with a kappa of about 1.2. Use one kappa for each element (`same_kappa = 1`), and
+  refine charges of whole groups or the scale of a set of assumed charges (`charge_groups`). Compare the stages `'BDK'`
+  and `'BDJK'`: this shows what the charge adds. A stage without J or K uses neutral Kirkland atoms.
 * *Charge of heavy atoms* (Cs to Lr). Their orbitals (Koga et al., 2000) are not relativistic, so they only give the
   change from the neutral atom, which is relativistic. The outer s shell of atoms like Pb and Bi is really somewhat smaller, and
   a refined kappa includes this. The 4f and 5f electrons of the lanthanides and actinides are part of the core.
@@ -241,12 +246,20 @@ patterns were made with a fixed axial ratio or angle, that is what will be found
 Process the data with PETS2 as usual, and export the file for dynamical refinement (`.cif_pets`) and the
 reflection profiles. Then, in a copy of [examples/cRED](../examples/cRED) outside the Felix folder:
 
+0. **Check the integration in PETS.** The `reflection size` has to be larger than the spots, with all of their tails. If
+   it is too small, the part that is lost is different for each reflection, and no refinement can correct this. Integrate
+   with two sizes: the ratio of the intensities should be nearly constant. Check also that the smallest d\* includes the
+   strong reflections with low angles. Or let Felix measure the frames again, with `cred_frames` and `pixel_size`. This
+   doesn't depend on the settings of the integration in PETS, only on its unit cell and orientation.
 1. **Orientation and thickness.** Use `refine_mode = 'S'` and a range of thicknesses, e.g. 20 to 300 nm in steps of
    10 nm. Look at the error of the Bragg positions first. With the rolling window it should be a small part of the
    angle of a frame. The value printed is for reflections left out of the fit, so if a smaller `orientation_window` makes
    it larger the window is too narrow. If it is still large, look at `*_reflections.txt` for the frames where it goes wrong.
 2. **Beams.** The change with more beams is printed. More than 1% is too much: increase `min_strong_beams` and
    `g_limit`. High-angle reflections need a large `g_limit`, at least 3 Å⁻¹.
+   Large cells have many more beams and need a smaller `g_limit`. Check with the change that is printed.
+   A change much smaller than the *R* factor of the fit makes no difference to the result, so use fewer beams at first.
+   Use `scatter_factor_method` 4 or 5 only for charge (step 8), it is slower and brings nothing for coordinates and *B*.
 3. **Refine** *B* first (`'D'`), then the coordinates (`'BD'`), with `refine_stages`.
 4. **Scale and shape of the crystal.** Try `scale_points = 8` and `thickness_spread = 0.2`. Keep them if *wR* is clearly
    better. They can change *B*, so compare the values with and without.
@@ -254,7 +267,12 @@ reflection profiles. Then, in a copy of [examples/cRED](../examples/cRED) outsid
    its width. It is slow, so add it when the rest is right. A good starting value is the angle of the rocking
    curves, which is printed at the end of a refinement without it. Afterwards that angle is only what is still missing,
    and should be small.
-6. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
+6. **Look at the rocking curves.** `plot_curves = 'misfit'` writes a .pdf with all of them, the worst first. A wrong
+   shape for strong reflections points to the thickness or orientation. The right shape with a wrong area points
+   to the structure, the scale, or the measured intensity.
+7. **Single frames.** `fit_frames = 1` uses the shape of the curves too. It is about twice as slow. Do it when the
+   integrated intensities fit well, and use `thickness_spread` with it.
+8. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
    for charge. They need a very good match before, since the effect is on a few reflections with small |g|.
 
 The uncertainties come from the scatter between groups of equivalent reflections. Systematic errors, for example
