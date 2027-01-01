@@ -121,16 +121,23 @@ def bare(ax):
         side.set_linewidth(0.4)
 
 
-def fraction_of_beam(cbed, rc):
-    """experiment and fit as fractions of the incident beam, [n, n, n_out]"""
+def fraction_of_beam(cbed, rc, compare=False):
+    """
+    Experiment and fit as fractions of the incident beam, [n, n, n_out].  The
+    level of each pattern is that of the simulation.  To compare them, this is
+    the smooth background that is free in the refinement (rc.background_order).
+    """
     expt, fit = np.array(cbed.lacbed_expt, float), cbed.lacbed_fit
     common = sim.one_scale(cbed, fit) if rc.common_scale else None
     for j in np.flatnonzero(cbed.weight):
         ok = cbed.valid[:, :, j]
         a, b = expt[:, :, j][ok], fit[:, :, j][ok]
-        slope = common or max((a - a.mean()) @ (b - b.mean())
-                              / ((b - b.mean()) @ (b - b.mean()) + 1e-30), 1e-30)
-        expt[:, :, j] = (expt[:, :, j] - a.mean()) / slope + b.mean()
+        p, q = (sim.without_background(cbed, v, j) for v in (a, b))
+        slope = common or max(p @ q / (q @ q + 1e-30), 1e-30)
+        if compare:
+            expt[:, :, j][ok] = b + p / slope - q
+        else:
+            expt[:, :, j] = (expt[:, :, j] - a.mean()) / slope + b.mean()
     return np.where(cbed.valid, expt, np.nan), \
         np.where(cbed.valid, fit, np.nan)
 
@@ -192,7 +199,7 @@ def comparison(here):
         return None
     groups = families(here, chosen)
     part = without_margin(cbed)
-    expt, fit = (x[part, part] for x in fraction_of_beam(cbed, rc))
+    expt, fit = (x[part, part] for x in fraction_of_beam(cbed, rc, True))
     foms = 100 * rc.fom_array[rc.best_t]
     blocks = int(np.ceil(len(groups) / ACROSS))
     gap, head, left = 0.03, 0.17, 0.17  # inches
@@ -245,7 +252,7 @@ CAPTIONS = {
         "is equivalent by symmetry; the number on the right is its figure of "
         "merit, {merit:.2f} % on average. Numbers below are the grey scale and "
         "that of the difference, in % of the incident beam{scaled}; red: the "
-        "experiment is brighter.")}
+        "experiment is brighter.{smooth}")}
 
 
 def write_figures(here):
@@ -260,7 +267,9 @@ def write_figures(here):
         width=angle(here[5], rc),
         scaled=" (one factor for all patterns, from the simulation)"
         if rc.common_scale else
-        " (each pattern scaled separately to the simulation)")
+        " (each pattern scaled separately to the simulation)",
+        smooth=" A smooth background, free in each pattern in the "
+        "refinement, was removed." if rc.background_order > 0 else "")
     done, captions = [], []
     with matplotlib.rc_context(STYLE):
         for kind, draw in (("patterns", measured_patterns), ("fit", comparison)):

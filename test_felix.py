@@ -1304,6 +1304,18 @@ def test_stages_checks_and_report(make, tmp_path, monkeypatch):
     for s in groups:  # the same length, and the same figure for the simulation
         g = np.linalg.norm(bloch.g_pool[bloch.hkl_output][s], axis=1)
         assert np.allclose(g, g[0], atol=1e-3)
+    # the difference in the figure is the misfit, also with a free background
+    for order in (0, 2):
+        rc.background_order = order
+        sim.figure_of_merit(bloch, cbed, rc)
+        expt, fit = figures.fraction_of_beam(cbed, rc, True)
+        for j in chosen:
+            ok = cbed.valid[:, :, j]
+            d = (expt - fit)[:, :, j][ok]
+            p = sim.without_background(cbed, expt[:, :, j][ok], j)
+            assert np.isclose(d @ d / (2 * p @ p), rc.fom_array[rc.best_t, j],
+                              rtol=0.1, atol=2e-4)
+    rc.background_order = 0
     files = figures.write_figures(e)
     assert len(files) == 4 and all(os.path.getsize(x) > 1e4 for x in files)
 
