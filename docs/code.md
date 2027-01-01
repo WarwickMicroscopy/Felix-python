@@ -159,6 +159,9 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `pixel_positions` | Up and right of each pixel of a pattern, -1 to 1 between the edges |
 | `beam_symmetries` | Crystal symmetry operations that change neither the beam direction nor the surface normal |
 | `pattern_symmetry` | Symmetry of the patterns, so that only some of the pixels are calculated |
+| `effective_potential` | The potential between the strong beams of one part of the pattern, with the weak beams as a perturbation |
+| `intensities_at` | Intensities at any beam directions, each with the beams that `simulate` uses in that part of the pattern |
+| `prepare_beams` | The pool, structure factors and strong beams, without a simulation |
 | `prepare_crystal` | Everything that does not depend on the pattern: the wave vector, reference frames and atoms of the unit cell |
 | `simulate` | Calculates cbed.lacbed\_sim [n\_thickness, n\_pix, n\_pix, n\_out] for the current values in xtal, basis and rc |
 
@@ -290,6 +293,7 @@ The order of a refinement and how far the answer can be trusted. Nothing here de
 | `select_groups` | Mode A: finds the effect of each structure factor on the patterns and its expected uncertainty, and leaves out those that can't be determined (`ug_max_sigma`, three times less for those without a pattern) |
 | `measured_groups` | Mode A: a warning for structure factors without a pattern of their own |
 | `enough_beams` | Compares the starting simulation with one that has 1.5 times as many beams, and gives a warning if they are different, or uses more (`auto_beams`) |
+| `two_fold_test` | After the last simulation: does each pattern have a 2-fold axis about its centre, and does it change with 1.5 times as many beams? Gives a warning if there are too few beams |
 | `find_exchange` | For cation order: two sites with the same elements, which exchange atoms while the composition stays the same (`exchange_sites`) |
 | `set_up_variables` | Makes the list of variables for a refine mode: values, types, step sizes, and how each atom may move |
 | `charge_weights` | The groups of atoms in `charge_groups`, and which of them balances the others |

@@ -58,7 +58,9 @@ beams than a long one**: 100–140 in each part of the pattern, `accurate_beams`
 `min_reflection_pool` of 700. With too few beams the wrong structure can win.
 Felix compares the first simulation with one that has 1.5 times as many beams. With `auto_beams = 1` it then
 increases the number until this makes no difference, which is safest; otherwise it only gives a warning if the
-number is too small. Heavy atoms need more, 120 (50 nm thick) to 180 (100 nm). **A superlattice needs about
+number is too small. After the last simulation it also checks every pattern: with too few beams a pattern loses the 2-fold
+axis about its own centre. If more beams do not bring it back, the crystal has no mirror perpendicular to the beam and
+nothing is wrong. Heavy atoms need more, 120 (50 nm thick) to 180 (100 nm). **A superlattice needs about
 twice as many again**, since its weak reflections are also beams: for an ordered double perovskite along ⟨110⟩
 with 120 instead of 240 beams the order parameter was wrong by many standard deviations.
 

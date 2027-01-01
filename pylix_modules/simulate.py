@@ -348,8 +348,9 @@ def intensities_at(here, k_xy, thickness):
     s_all[:, 0] = 0.0
     s_g, tiles = bloch.s_g.reshape(-1, bloch.n_hkl), tile_numbers(len(bloch.s_g))
     full = 2 * np.pi**2 * bloch.ug_matrix / bloch.big_k_mag
-    part = np.clip(((k_xy / edge + 1) / 2 * TILES).astype(int), 0, TILES - 1)
-    part = part[:, 1] * TILES + part[:, 0]
+    n_pix = len(bloch.s_g)
+    pixel = np.clip(((k_xy / edge + 1) / 2 * n_pix).astype(int), 0, n_pix - 1)
+    part = tiles[pixel[:, 1] * n_pix + pixel[:, 0]]
     result = np.empty((len(k), bloch.n_out))
 
     def calculate(tile):

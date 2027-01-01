@@ -937,6 +937,34 @@ def test_enough_beams(make):
     assert not rc.warnings
 
 
+def test_two_fold_test(make, capsys):
+    """too few beams are found, and nothing is changed by the test"""
+    zone = dict(incident_beam_direction=[0, 0, 1], normal=[0, 0, 1],
+                x_direction=[1, 0, 0], convergence_angle=0.9, refine_mode='D',
+                final_thickness=0.0)
+    worst = []
+    for strong, pool in ((25, 60), (150, 300)):
+        here = make(min_strong_beams=strong, min_reflection_pool=pool, **zone)
+        sim.simulate(*here)
+        bloch, cbed, rc = here[4:]
+        # the intensities at the pixels are those of the simulation
+        n = cbed.lacbed_sim.shape[1]
+        edge = 2 * np.pi * rc.convergence_angle
+        up, right = edge * sim.pixel_positions(n)
+        k = np.column_stack((up.ravel(), right.ravel()))[::7]
+        assert np.allclose(
+            sim.intensities_at(here, k, rc.thickness[0]),
+            cbed.lacbed_sim[0].reshape(n * n, -1)[::7], atol=1e-5)
+        before, n_beams = np.copy(cbed.lacbed_sim), bloch.n_beams
+        rc.refined_thickness = rc.thickness[0]
+        worst.append(np.nanmax(st.two_fold_test(here)[:, 0]))
+        assert np.array_equal(before, cbed.lacbed_sim)
+        assert (bloch.n_beams, rc.min_strong_beams) == (n_beams, strong)
+        assert len(rc.warnings) == (strong == 25)
+    assert worst[1] < 0.01 < worst[0]
+    assert "There are enough beams" in capsys.readouterr().out
+
+
 def test_equivalents_along_beam(make, monkeypatch):
     """a move along the beam counts if equivalent atoms move across it"""
     cubic = "\n".join(f"{n+1} '{t}'" for n, t in enumerate(
