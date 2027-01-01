@@ -4,7 +4,7 @@ import functools
 import glob
 import re
 import numpy as np
-from scipy.constants import c
+from scipy.constants import angstrom, atomic_mass, c, e, h, m_e
 from scipy.special import gammaln
 from CifFile import CifFile
 import struct
@@ -15,6 +15,8 @@ import os
 import sys
 import shutil
 import subprocess
+import textwrap
+import time
 import zipfile
 
 
@@ -170,6 +172,8 @@ def read_cif(filename):
         "_atom_type_oxidation_number",
         "_atom_site_pv",
         "_atom_site_kappa",
+        "_felix_valence_pv",
+        "_felix_valence_kappa",
         "_atom_site_fract_x",
         "_atom_site_fract_y",
         "_atom_site_fract_z",
@@ -235,6 +239,11 @@ def read_cif(filename):
                 for val in param:
                     value_list.append(val)
                 cif_dict[var_name] = value_list
+
+    # names that are not in the CIF dictionary have a prefix in new files
+    for name in ("pv", "kappa"):
+        if "felix_valence_" + name in cif_dict:
+            cif_dict["atom_site_" + name] = cif_dict.pop("felix_valence_" + name)
 
     # modify to remove invalid characters
     original_keys = list(cif_dict.keys())
@@ -790,10 +799,122 @@ def with_uncertainty(value, sigma, digits=5):
     return f"{value:.{digits}f}({round(sigma * 10**digits)})"
 
 
+def electron_wavelength(voltage_kv):
+    """wavelength in a vacuum, Angstroms"""
+    volts = voltage_kv * 1000.0
+    return h / np.sqrt(2.0 * m_e * e * volts
+                       * (1.0 + e * volts / (2.0 * m_e * c**2))) / angstrom
+
+
+def formula_sum(xtal, basis):
+    """
+    The formula of one formula unit in the order of Hill (C, H, then the
+    alphabet), the number of these in the unit cell and the formula weight,
+    from the atoms.  A shared site counts as one, so (Ca,Sr)TiO3 is
+    Ca0.6 O3 Sr0.4 Ti.
+    """
+    count, sites, weight = {}, [], 0.0
+    for j in range(basis.n_atoms):
+        m = site_multiplicity(xtal.symmetry_matrix, xtal.symmetry_vector,
+                              basis.atom_position[j])
+        sites.append(m)
+        element = re.match(r"[A-Za-z]{1,2}", basis.type_symbol[j]).group()
+        count[element] = count.get(element, 0) + m * basis.occupancy[j]
+        weight += m * basis.occupancy[j] \
+            * fu.atomic_weights[int(basis.atomic_number[j]) - 1]
+    first = np.unique(basis.mult_occ, return_index=True)[1]
+    total = {}  # of sites with the same atoms
+    for j in first:
+        key = tuple(sorted(basis.type_symbol[k] for k in np.flatnonzero(
+            basis.mult_occ == basis.mult_occ[j])))
+        total[key] = total.get(key, 0) + sites[j]
+    units = int(np.gcd.reduce(list(total.values())))
+    first = ["C", "H"] if "C" in count else []
+    order = [x for x in first if x in count] + sorted(set(count) - set(first))
+    text = [x if abs(count[x] / units - 1) < 5e-4 else
+            f"{x}{round(count[x] / units, 3):g}" for x in order
+            if count[x] / units >= 5e-4]
+    return " ".join(text), units, weight / units
+
+
+def crystal_system(number):
+    """name of the crystal system of a space group"""
+    return next(name for last, name in (
+        (2, "triclinic"), (15, "monoclinic"), (74, "orthorhombic"),
+        (142, "tetragonal"), (167, "trigonal"), (194, "hexagonal"),
+        (230, "cubic")) if number <= last)
+
+
+def refinement_details(xtal, basis, rc):
+    """how the structure was refined, in words, for the .cif"""
+    kinds = {10: "structure factors", 11: "structure factors",
+             20: "atom coordinates", 21: "occupancies",
+             22: "isotropic displacement parameters",
+             40: "convergence angle", 41: "accelerating voltage",
+             42: "thickness gradient", 43: "thickness gradient", 44: "blur",
+             50: "kappa of the valence shells", 51: "valence populations",
+             52: "charges"}
+    kinds.update(dict.fromkeys(range(23, 29), "anisotropic displacement parameters"))
+    kinds.update(dict.fromkeys(range(30, 36), "unit cell"))
+    types = np.ravel(rc.refined_variable_type) \
+        if rc.refined_variable_type is not None else []
+    refined = list(dict.fromkeys(kinds[int(t)] for t in types if int(t) in kinds))
+    fixed = [name for name in ("unit cell", "atom coordinates", "occupancies")
+             if name not in refined]
+    if not any("displacement" in name for name in refined):
+        fixed.append("displacement parameters")
+    factors = ("Kirkland", "Lobato", "Peng", "Doyle & Turner", "Coppens RHF",
+               "Bunge RHF")
+    absorption = ("none", "proportional", "Bird & King, parameters of Thomas")
+    text = ["Dynamical refinement with Bloch waves against "
+            + ("continuous rotation electron diffraction (cRED) data."
+               if rc.cred_file else "digital large-angle convergent beam "
+               "electron diffraction (D-LACBED) patterns.")]
+    if refined:
+        text.append("Refined: thickness, " + ", ".join(refined) + ".")
+    text.append("Not refined, as in the starting structure: "
+                + ", ".join(fixed) + ". Values without an uncertainty were "
+                "not refined, or are fixed by symmetry.")
+    if rc.stages:
+        stage = rc.stages[-1]
+        if not rc.cred_file:
+            text.append(f"Beam direction {vector_text(rc.incident_beam_direction)}.")
+            if stage.patterns is not None:
+                text.append(f"Number of patterns {np.size(stage.patterns)}.")
+        text.append(f"Thickness {with_uncertainty(stage.thickness/10, stage.thickness_sigma/10, 2)} nm.")
+        text.append(f"Figure of merit {100*stage.misfit:.3f} %"
+                    + ("." if rc.cred_file else ", the mean over all patterns "
+                       "of 1 - correlation" + (", with one intensity scale."
+                                               if rc.common_scale else ".")))
+    if rc.scatter_factor_method is not None:
+        text.append(f"Atomic scattering factors: {factors[rc.scatter_factor_method]}.")
+    if rc.absorption_method is not None:
+        text.append(f"Absorption: {absorption[rc.absorption_method]}.")
+    text.append("Uncertainties are one standard deviation, from the scatter "
+                "between " + ("reflections" if rc.cred_file else "patterns")
+                + ", and do not include errors of the model. R factors and a "
+                "list of reflections, as for X-ray data, do not apply.")
+    return " ".join(text)
+
+
+def vector_text(v):
+    """[1 -1 0]"""
+    return "[" + " ".join(f"{x:g}" for x in v) + "]"
+
+
+def text_field(text):
+    """a long text for a .cif, ASCII, in lines of less than 80 characters"""
+    text = text.encode("ascii", "replace").decode()
+    return [";", *(" " + line for line in textwrap.wrap(text, 76)), ";"]
+
+
 def write_cif(filename, xtal, basis, rc):
     """
-    Writes the refined structure.  Refinement does not change the symmetry of
-    a site, so the Wyckoff symbols are those of the starting structure.
+    Writes the refined structure, with what is needed to publish it.
+
+    Refinement does not change the symmetry of a site, so the Wyckoff symbols
+    are those of the starting structure.  All names are in the core dictionary
+    of the IUCr, except those that start with _felix.
     """
     n = basis.n_atoms
     s_xyz, s_occ, s_b = np.zeros((n, 3)), np.zeros(n), np.zeros(n)
@@ -842,21 +963,52 @@ def write_cif(filename, xtal, basis, rc):
     u_eq = b_iso / (8 * np.pi**2)
     extra = rc.scatter_factor_method > 3
     known = basis.wyckoff is not None and len(basis.wyckoff) == n
-    lines = ["data_felix", "_audit_creation_method 'Felix, Bloch wave refinement'",
-             f"_chemical_formula_sum '{xtal.chemical_formula}'"]
+    formula, units, weight = formula_sum(xtal, basis)
+    a, b, g = (np.cos(np.radians(x)) for x in cell[3:])
+    volume = np.prod(cell[:3]) * np.sqrt(1 - a*a - b*b - g*g + 2*a*b*g)
+    name = str(xtal.chemical_formula).replace("'", "")
+    lines = ["data_" + (re.sub(r"[^A-Za-z0-9_.-]", "_", name) or "felix"),
+             f"_audit_creation_date {time.strftime('%Y-%m-%d')}",
+             "_audit_creation_method 'Felix, Bloch wave refinement'",
+             "_computing_structure_refinement",
+             *text_field(f"Felix {get_git()[:8]}, "
+                         "https://github.com/WarwickMicroscopy/Felix-python"),
+             f"_chemical_formula_structural '{name}'",
+             f"_chemical_formula_sum '{formula}'",
+             f"_chemical_formula_weight {weight:.2f}",
+             f"_cell_formula_units_Z {units}"]
     lines += [f"_cell_{name} {with_uncertainty(x, s)}" for name, x, s in zip(
         ("length_a", "length_b", "length_c", "angle_alpha", "angle_beta",
          "angle_gamma"), cell, s_cell)]
-    lines += [f"_space_group_name_H-M_alt '{xtal.space_group_symbol}'"]
+    lines += [f"_cell_volume {volume:.3f}",
+              "_cell_measurement_temperature ?",
+              "_exptl_crystal_density_diffrn "
+              f"{units * weight * atomic_mass * 1e27 / volume:.3f}",
+              f"_space_group_name_H-M_alt '{xtal.space_group_symbol}'"]
     if xtal.space_group_number:
-        lines += [f"_space_group_IT_number {xtal.space_group_number}"]
+        lines += [f"_space_group_IT_number {xtal.space_group_number}",
+                  "_space_group_crystal_system "
+                  + crystal_system(xtal.space_group_number)]
+    lines += ["_diffrn_ambient_temperature ?",
+              "_diffrn_radiation_probe electron",
+              "_diffrn_radiation_type electron"]
+    if rc.accelerating_voltage_kv:
+        lines += ["_diffrn_radiation_wavelength "
+                  f"{electron_wavelength(rc.accelerating_voltage_kv):.5f}",
+                  f"_diffrn_source_voltage {rc.accelerating_voltage_kv:g}"]
+    lines += ["_diffrn_measurement_method '"
+              + ("continuous rotation" if rc.cred_file else "D-LACBED") + "'"]
+    lines += ["_refine_special_details",
+              *text_field(refinement_details(xtal, basis, rc))]
     lines += ["loop_", "_space_group_symop_id", "_space_group_symop_operation_xyz"]
     lines += [f"{k+1} '{xyz_string(m, v)}'" for k, (m, v) in enumerate(
         zip(xtal.symmetry_matrix, xtal.symmetry_vector))]
     lines += ["loop_"] + ["_atom_site_" + name for name in (
-        "label", "type_symbol", "symmetry_multiplicity", "Wyckoff_symbol",
-        "fract_x", "fract_y", "fract_z", "occupancy", "B_iso_or_equiv",
-        *(("kappa", "pv") if extra else ()))]
+        "label", "type_symbol", "site_symmetry_multiplicity", "Wyckoff_symbol",
+        "fract_x", "fract_y", "fract_z", "occupancy", "U_iso_or_equiv",
+        "adp_type")]
+    anisotropic = [j for j in range(n) if np.abs(
+        basis.u_aniso[j] - u_eq[j] * unit).max() > 1e-7]
     for j in range(n):
         items = [basis.atom_label[j], basis.type_symbol[j], str(site_multiplicity(
             xtal.symmetry_matrix, xtal.symmetry_vector, basis.atom_position[j])),
@@ -864,12 +1016,18 @@ def write_cif(filename, xtal, basis, rc):
         items += [with_uncertainty(x, s) for x, s in zip(
             basis.atom_position[j], s_xyz[j])]
         items += [with_uncertainty(basis.occupancy[j], s_occ[j], 4),
-                  with_uncertainty(b_iso[j], s_b[j], 4)]
-        if extra:
-            items += [f"{basis.kappa[j]:.4f}", f"{basis.pv[j]:.4f}"]
+                  with_uncertainty(u_eq[j], s_b[j] / (8 * np.pi**2), 6),
+                  "Uani" if j in anisotropic else "Uiso"]
         lines.append(" ".join(items))
-    anisotropic = [j for j in range(n) if np.abs(
-        basis.u_aniso[j] - u_eq[j] * unit).max() > 1e-7]
+    # B = 8 pi^2 U again, as in felix.inp; U is the standard for publication
+    lines += ["loop_", "_felix_atom_site_label", "_felix_atom_site_B_iso"]
+    lines += [f"{basis.atom_label[j]} {with_uncertainty(b_iso[j], s_b[j], 4)}"
+              for j in range(n)]
+    if extra:  # valence shells, not in the CIF dictionary
+        lines += ["loop_"] + ["_felix_valence_" + x
+                              for x in ("label", "kappa", "pv")]
+        lines += [f"{basis.atom_label[j]} {basis.kappa[j]:.4f} {basis.pv[j]:.4f}"
+                  for j in range(n)]
     if anisotropic:
         index = ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2))
         lines += ["loop_", "_atom_site_aniso_label"]

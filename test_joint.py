@@ -134,7 +134,8 @@ def test_joint_refinement(make, tmp_path, monkeypatch, capsys):
     assert abs(weight @ rc.pattern_fom - rc.stages[-1].misfit) < 2e-4
     name, folder = sim.output_names(here[0], rc)
     for end in ("refined.cif", "result.json", "report.pdf", "1_refined.cif",
-                "2_refined.cif", "1_thickness.png", "2_thickness.txt"):
+                "2_refined.cif", "1_thickness.png", "2_thickness.txt",
+                "1_patterns.pdf", "2_fit.png"):
         assert os.path.getsize(os.path.join(folder, f"{name}_{end}")) > 100, end
     assert "Data set 2: figure of merit" in capsys.readouterr().out
 

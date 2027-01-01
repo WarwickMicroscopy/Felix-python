@@ -273,9 +273,17 @@ In `output_folder`, in a folder with the name of the material:
   determine each variable, and the settings used
 * `*_log.txt`: everything that is printed on the screen, written as it happens. After each cycle it has the
   figure of merit, the improvement, the thickness, and the value, uncertainty and change of each variable
-* `*_thickness.png` and `.txt`: figure of merit against thickness for the refined structure, for every
+* `*_thickness.pdf`, `.png` and `.txt`: figure of merit against thickness for the refined structure, for every
   pattern and the average. The report has this graph too, and the one from before the refinement
-* `*_refined.cif`: the refined structure, which can be used as the next `felix.cif`
+* `*_refined.cif`: the refined structure, which can be used as the next `felix.cif`. It has what is needed for
+  publication: formula, *Z*, density, electron wavelength, symmetry, sites with uncertainties, and in
+  `_refine_special_details` how it was refined and what was kept fixed. Names are those of the IUCr core dictionary,
+  apart from some that start with `_felix_` (*B*, and the valence shells). Fill in the items with `?`, such as
+  the temperature. checkCIF will still ask for R factors and a list of reflections, which these data don't have
+* `*_patterns.pdf`, `.png`: figure for publication, 180 mm wide, of all measured patterns on a common scale
+* `*_fit.pdf`, `.png`: the same for experiment, simulation and difference, one pattern of each set that is equivalent
+  by symmetry. Patterns without their centre, where the Bragg condition is met, are left out of both
+* `*_captions.txt`: captions for these figures
 * mode A: `*_structure_factors.txt`, and four maps of the potential in the unit cell, `*.xplor`, which
   [VESTA](https://jp-minerals.org/vesta/en/) can read: refined − model, refined − neutral atoms, model − neutral
   atoms. The report has the same maps, projected along the beam

@@ -16,6 +16,7 @@ from scipy.linalg import eig, expm, solve
 import combine_results
 import felixrefine as felix
 from pylix_modules import cred
+from pylix_modules import figures
 from pylix_modules import pylix as px
 from pylix_modules import pylix_class as pc
 from pylix_modules import pylix_dicts as fu
@@ -327,10 +328,48 @@ def test_write_cif(make, tmp_path):
     text = (tmp_path / "felix.cif").read_text()
     assert "Ti1 Ti4+ 1 b 0.50000 0.50000 0.5200(12)" in text
     assert "0.700(13)" in text and "0.300(13)" in text
+    assert max(map(len, text.splitlines())) <= 80 and text.isascii()
+    # all names are in the core dictionary of the IUCr, or are our own
+    known = """audit_creation_date audit_creation_method
+        computing_structure_refinement chemical_formula_structural
+        chemical_formula_sum chemical_formula_weight cell_formula_units_Z
+        cell_length_a cell_length_b cell_length_c cell_angle_alpha
+        cell_angle_beta cell_angle_gamma cell_volume
+        cell_measurement_temperature exptl_crystal_density_diffrn
+        space_group_name_H-M_alt space_group_IT_number
+        space_group_crystal_system space_group_symop_id
+        space_group_symop_operation_xyz diffrn_ambient_temperature
+        diffrn_radiation_probe diffrn_radiation_type
+        diffrn_radiation_wavelength diffrn_source_voltage
+        diffrn_measurement_method refine_special_details atom_site_label
+        atom_site_type_symbol atom_site_site_symmetry_multiplicity
+        atom_site_Wyckoff_symbol atom_site_fract_x atom_site_fract_y
+        atom_site_fract_z atom_site_occupancy atom_site_U_iso_or_equiv
+        atom_site_adp_type atom_site_aniso_label atom_site_aniso_U_11
+        atom_site_aniso_U_22 atom_site_aniso_U_33 atom_site_aniso_U_12
+        atom_site_aniso_U_13 atom_site_aniso_U_23""".split()
+    names = [x.split()[0] for x in text.splitlines() if x.startswith("_")]
+    assert len(set(names)) == len(names)
+    assert {x[1:] for x in names if not x.startswith("_felix_")} <= set(known)
     again = felix.read_inputs(str(tmp_path))
     assert np.allclose(again[1].atom_position, basis.atom_position)
     assert np.allclose(again[1].u_aniso, basis.u_aniso, atol=1e-5)
     assert list(again[1].wyckoff) == ['a', 'a', 'b', 'b', 'c']
+
+
+def test_formula(make):
+    """formula, number of formula units and weight come from the atoms"""
+    xtal, basis = make()[:2]
+    formula, units, weight = px.formula_sum(xtal, basis)
+    assert units == 1 and " O3 " in f" {formula} " and " Ti" in formula
+    total = sum(px.site_multiplicity(xtal.symmetry_matrix, xtal.symmetry_vector,
+                                     basis.atom_position[j]) * basis.occupancy[j]
+                * fu.atomic_weights[basis.atomic_number[j] - 1]
+                for j in range(basis.n_atoms))
+    assert np.isclose(weight * units, total)
+    assert abs(px.electron_wavelength(200) - 0.025079) < 1e-6
+    for number, name in ((1, "triclinic"), (99, "tetragonal"), (225, "cubic")):
+        assert px.crystal_system(number) == name
 
 
 def test_wyckoff_letters(make, tmp_path):
@@ -1258,6 +1297,15 @@ def test_stages_checks_and_report(make, tmp_path, monkeypatch):
     sim.final_simulation(e, scan)
     path = report.write_report(e, 1.0)
     assert open(path, "rb").read(4) == b"%PDF" and os.path.getsize(path) > 5e4
+    # figures: each pattern with its centre is in one family
+    chosen = np.flatnonzero(figures.with_centre(bloch, cbed, rc))
+    groups = figures.families(e, chosen)
+    assert sorted(j for s in groups for j in s) == list(chosen)
+    for s in groups:  # the same length, and the same figure for the simulation
+        g = np.linalg.norm(bloch.g_pool[bloch.hkl_output][s], axis=1)
+        assert np.allclose(g, g[0], atol=1e-3)
+    files = figures.write_figures(e)
+    assert len(files) == 4 and all(os.path.getsize(x) > 1e4 for x in files)
 
 
 @pytest.mark.parametrize("wrong", (False, True))

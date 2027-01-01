@@ -296,8 +296,7 @@ def prepare_crystal(xtal, basis, cell, bloch, rc):
     bloch.relativistic_correction = 1.0 + e * volts / (m_e * c**2)
     bloch.electron_velocity = \
         c * np.sqrt(1.0 - 1.0 / bloch.relativistic_correction**2)
-    wavelength = h / np.sqrt(2.0 * m_e * e * volts *
-                             (1.0 + e * volts / (2.0 * m_e * c**2))) / angstrom
+    wavelength = px.electron_wavelength(rc.accelerating_voltage_kv)
 
     # unit cell and reference frames
     px.reference_frames(xtal, cell, rc)
@@ -1323,13 +1322,14 @@ def compare_thickness(here, scan):
     fig = Figure(figsize=(15, 10), layout='constrained')
     draw_thickness(fig.add_subplot(), bloch, cbed, rc.thickness_final)
     fig.savefig(path + ".png", dpi=100)
+    fig.savefig(path + ".pdf")
     names = [px.hkl_string(bloch.hkl_indices[bloch.hkl_output[i]])
              for i in used]
     np.savetxt(path + ".txt", np.column_stack(
         (rc.thickness / 10, 100 * foms @ cbed.weight, 100 * foms[:, used])),
         fmt="%10.4f", comments="", header="Figure of merit, %\n" + " ".join(
             f"{n:>10s}" for n in ["nm", "average"] + names))
-    print(f"Graph and table of figure of merit and thickness: {path}.png, .txt")
+    print(f"Graph and table of figure of merit and thickness: {path}.png, .pdf, .txt")
 
 
 def final_simulation(here, scan):

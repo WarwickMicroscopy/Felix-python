@@ -1264,8 +1264,8 @@ def test_joint_refinement(make, tmp_path, capsys):
                   encoding="utf-8") as file:
             atom = [x.split() for x in file if x.startswith(basis.atom_label[2]
                                                             + " ")][0]
-        assert any(abs(float(re.sub(r"\(.*", "", x)) - true) < 0.05
-                   for x in atom[7:] if re.match(r"[\d.]+", x)), atom
+        u = float(re.sub(r"\(.*", "", atom[8]))  # U_iso
+        assert abs(8 * np.pi**2 * u - true) < 0.05, atom
     for end in ("report.pdf", "refined.cif", "result.json"):
         assert os.path.exists(os.path.join(folder, f"{name}_{end}"))
     text = capsys.readouterr().out

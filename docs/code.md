@@ -84,7 +84,12 @@ Calculations that do not depend on the experiment.
 | `wyckoff_letters` | The Wyckoff letter of each position, or '?' if it is not known |
 | `xyz_string` | A symmetry operation as text, x+1/2,-y,z |
 | `with_uncertainty` | A number as in a .cif, 0.2755(4), or without a known uncertainty |
-| `write_cif` | Writes the refined structure. Refinement does not change the symmetry of a site, so the Wyckoff symbols are those of the starting structure |
+| `electron_wavelength` | Wavelength in a vacuum, from the voltage |
+| `formula_sum` | Formula, number of formula units in the cell and formula weight, from the atoms |
+| `crystal_system` | Name of the crystal system of a space group |
+| `refinement_details` | How the structure was refined, in words, for the .cif |
+| `vector_text`, `text_field` | A direction, and a long text, for the .cif |
+| `write_cif` | Writes the refined structure, with what is needed to publish it. Refinement does not change the symmetry of a site, so the Wyckoff symbols are those of the starting structure |
 
 **What symmetry allows to change**
 
@@ -433,6 +438,22 @@ Makes the .pdf. Each page has its own function.
 | `write_curves` | Writes \*\_rocking_curves.pdf, all rocking curves |
 | `cred_thickness_page` | Figure of merit against thickness, for ranges of \|g\| and all reflections |
 | `write_cred_report` | Writes \*\_report.pdf for cRED data |
+
+## `pylix_modules/figures.py`
+
+Figures for publication, from the last simulation.
+
+| Function | |
+|---|---|
+| `index_label` | Indices with bars |
+| `with_centre` | Which patterns have data where the Bragg condition is met |
+| `families` | Groups of patterns that are equivalent by symmetry |
+| `without_margin` | The part of the patterns that has data |
+| `angle`, `scale_bar`, `bare` | Range of beam directions, scale bar, frame of a picture |
+| `fraction_of_beam` | Experiment and simulation as fractions of the incident beam |
+| `measured_patterns` | Figure of all measured patterns |
+| `comparison` | Figure of experiment, simulation and difference |
+| `write_figures` | Writes both, and their captions, in the folder with the results |
 
 ## `pylix_modules/joint.py`
 
