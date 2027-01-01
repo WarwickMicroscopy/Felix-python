@@ -42,12 +42,13 @@ class Pages:
 
     def __init__(self, pdf):
         self.pdf, self.fig, self.y = pdf, None, 0.0
+        self.prefix = ''  # of all titles, the number of the data set
 
     def new(self, title):
         self.close()
         self.title = title
         self.fig = Figure(figsize=A4)
-        self.fig.text(0.08, 0.95, title, size=16, color=INK, weight='bold')
+        self.fig.text(0.08, 0.95, self.prefix + title, size=16, color=INK, weight='bold')
         self.y = 0.92
 
     def close(self):
@@ -683,6 +684,41 @@ def cred_summary(page, here, data, seconds):
     result_tables(page, here)
 
 
+def cred_joint_summary(page, here, sets, seconds):
+    """first page for several cRED data sets that were refined together"""
+    xtal, rc = here[0], here[6]
+    page.new(f"{xtal.chemical_formula}: joint cRED refinement report")
+    page.text(f"{time.strftime('%d %B %Y, %H:%M')}.  Felix {px.get_git()[:8]}.  "
+              f"{seconds/60:.1f} minutes, {rc.iter_count} simulations.", 8, GREY)
+    page.text(rc.path, 8, GREY)
+    rows = []
+    for h, data in sets:
+        own, compare = h[6], cred.Comparison(data, h[6])
+        page.text(f"{own.data_number}: {own.cred_file}", 8, GREY)
+        f = np.sqrt(np.maximum(compare.measured, 0))
+        r = np.abs(f - np.sqrt(np.maximum(data.simulated, 0))).sum() / f.sum()
+        rows.append((own.data_number, len(data.hkl), f"{100*r:.2f} %",
+                     f"{100*np.sqrt(own.misfit_final):.2f} %",
+                     f"{own.refined_thickness/10:.1f} +/- "
+                     f"{own.thickness_sigma/10:.1f} nm",
+                     f"{own.beam_spread:.4f} +/- {own.beam_sigma:.4f}"
+                     if own.beam_spread else "none",
+                     f"{np.median(np.abs(cred.bragg_error(h[0], h[4], data)[0])):.4f}"))
+    page.table(("data set", "reflections", "R", "wR", "thickness",
+                "beam spread, degrees", "Bragg positions, degrees"), rows,
+               (0.08, 0.10, 0.09, 0.09, 0.15, 0.16, 0.17))
+    page.text(f"Figure of merit for all reflections: {100*rc.misfit_final:.3f} %. "
+              f"Space group {xtal.space_group}, number {xtal.space_group_number}. "
+              + ("Each data set has its own displacement parameters. " if max(
+                  rc.variable_data) else "") + "The structure below is for data set 1, "
+              "the others are in their .cif.", 8, GREY)
+    for h, data in sets:
+        if cred_mosaic_rows(data):
+            page.table((f"Data set {h[6].data_number}", ""), cred_mosaic_rows(data),
+                       (0.45, 0.39))
+    result_tables(page, here)
+
+
 def cred_orientation_page(page, here, data):
     """corrections of the orientation, and what is left"""
     error, frames = cred.bragg_error(here[0], here[4], data)
@@ -877,7 +913,9 @@ def write_curves(here, data, columns=5, rows=8):
             for start in range(0, len(items), columns * rows):
                 part = items[start:start + columns * rows]
                 fig = Figure(figsize=A4)
-                fig.text(0.05, 0.965, f"{xtal.chemical_formula}: rocking curves "
+                fig.text(0.05, 0.965, f"{xtal.chemical_formula}"
+                         + (f", data set {rc.data_number}" if rc.data_number
+                            else "") + ": rocking curves "
                          f"{start+1} - {start+len(part)} of {len(items)}", size=13,
                          color=INK, weight="bold")
                 fig.text(0.05, 0.958, textwrap.fill(note, 150) if start == 0 else
@@ -901,20 +939,31 @@ def write_curves(here, data, columns=5, rows=8):
     return path
 
 
-def write_cred_report(here, data, seconds):
-    """writes *_report.pdf for cRED data, see cred.run"""
+def write_cred_report(here, sets, seconds):
+    """
+    writes *_report.pdf for cRED data, see cred.run.  sets = [(here, data), ...],
+    one for each data set
+    """
     xtal, rc = here[0], here[6]
     name, folder = sim.output_names(xtal, rc)
     path = os.path.join(folder, f"{name}_report.pdf")
     try:
         with PdfPages(path) as pdf:
             page = Pages(pdf)
-            cred_summary(page, here, data, seconds)
+            if len(sets) > 1:
+                cred_joint_summary(page, here, sets, seconds)
+            else:
+                cred_summary(page, *sets[0], seconds)
             stages_page(page, here)
-            cred_orientation_page(page, here, data)
-            cred_match_page(page, here, data)
-            cred_curves_page(page, here, data)
-            cred_thickness_page(page, here, data)
+            for h, data in sets:
+                page.close()
+                page.prefix = f"Data set {h[6].data_number}: " if len(sets) > 1 else ""
+                cred_orientation_page(page, h, data)
+                cred_match_page(page, h, data)
+                cred_curves_page(page, h, data)
+                cred_thickness_page(page, h, data)
+            page.close()
+            page.prefix = ""
             if rc.n_variables > 1:
                 correlation_page(page, here)
             if xtal.structure_factors:

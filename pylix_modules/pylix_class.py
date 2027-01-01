@@ -184,6 +184,7 @@ class RunControl:
     beam_spread = 0.0  # half width of the range of beam directions, degrees
     thickness_spread = 0.0  # standard deviation / thickness.  0 = one thickness
     plate = 0  # 1: the crystal is a plate with the direction normal
+    separate_b = 1  # 1: with several data sets, each has its own B_iso or U_ij
     plot_curves = ''  # rocking curves of all reflections in this order:
     #                   'frame', 'hkl', 'intensity' or 'misfit'.  '' = no
     # electron channelling patterns, see ecp.py
@@ -200,6 +201,14 @@ class RunControl:
         for key, value in data.items():
             if hasattr(self, key):
                 setattr(self, key, value)
+
+    def applies(self, i):
+        """
+        With several data sets (cRED), does variable i belong to this one?  The
+        structure for all of them together has the B of the first.
+        """
+        return self.variable_data is None \
+            or self.variable_data[i] in (0, self.data_number or 1)
 
 # ----------------------------------------------------------------------------
 # run control variables derived from felix.inp
@@ -241,6 +250,10 @@ class RunControl:
     atom_refine_flag: NDArray[np.integer] | None = None
     atom_refine_vec: NDArray[np.floating] | None = None
     n_variables: int = 0
+    # several cRED data sets, see cred.data_settings
+    data_sets: list | None = None  # the settings of each one
+    data_number: int = 0  # from 1, 0 = the only one, or all of them together
+    variable_data: list | None = None  # for each variable, 0 = all data sets
     structure_factor_names: list | None = None  # mode A
     best_fit: float = 0.0
     best_var: NDArray[np.floating] | None = None

@@ -150,6 +150,11 @@ anisotropic_mosaic: 1 = with fit_frames, the mosaic spread depends on the direct
     crystal, 0 = it is the same for all directions (default)
 plot_curves: *_rocking_curves.pdf with the rocking curves of all reflections, simulated and observed,
     in the order 'frame', 'hkl', 'intensity' or 'misfit' (worst first).  '' = no (default)
+Several cRED data sets can be refined together, with one structure: make cred_file a list, e.g.
+    ['a.cif_pets', 'b.cif_pets'].  cred_profiles, cred_frames, pixel_size, beam_centre, spot_radius,
+    cred_resolution, initial_thickness, final_thickness, delta_thickness, thickness_spread and
+    beam_spread can be lists too, or one value for all data sets
+separate_b: with several data sets, 1 = each has its own B_iso or U_ij (default), 0 = the same for all
 plate: 1 = the crystal is a plate with the surface normal given by normal, 0 = the thickness along
     the beam is the same for all angles (default)
     For cRED g_limit is the largest |g| of the beams, 1/A (0 = 3.0), and min_strong_beams the number

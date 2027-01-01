@@ -196,6 +196,7 @@ def read_inputs(path):
             "refine_mode X (correlation analysis) no longer exists.  Every "
             "refinement gives the correlations, and the part of the change "
             "of the patterns that is specific to each variable")
+    cred.data_settings(rc)  # several data sets?
     if rc.cred_file:  # the crystal turns, so these can be any directions
         rc.incident_beam_direction, rc.x_direction = [0, 0, 1], [1, 0, 0]
         rc.image_processing = 0
@@ -224,12 +225,7 @@ def read_inputs(path):
     rc.warnings = []
 
     # thickness
-    if rc.final_thickness > rc.initial_thickness + rc.delta_thickness:
-        rc.thickness = np.arange(rc.initial_thickness, rc.final_thickness,
-                                 rc.delta_thickness, dtype=float)
-    else:
-        rc.thickness = np.array([rc.initial_thickness], dtype=float)
-    rc.n_thickness = len(rc.thickness)
+    sim.set_thickness(rc)
     if not rc.cred_file and (2 * rc.image_radius) % rc.image_binning != 0:
         raise ValueError("image_binning must divide the image size, "
                          f"{2*rc.image_radius} pixels")

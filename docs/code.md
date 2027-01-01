@@ -162,6 +162,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `effective_potential` | The potential between the strong beams of one part of the pattern, with the weak beams as a perturbation |
 | `intensities_at` | Intensities at any beam directions, each with the beams that `simulate` uses in that part of the pattern |
 | `prepare_beams` | The pool, structure factors and strong beams, without a simulation |
+| `set_thickness` | The list of thicknesses to try |
 | `prepare_crystal` | Everything that does not depend on the pattern: the wave vector, reference frames and atoms of the unit cell |
 | `simulate` | Calculates cbed.lacbed\_sim [n\_thickness, n\_pix, n\_pix, n\_out] for the current values in xtal, basis and rc |
 
@@ -416,6 +417,7 @@ Makes the .pdf. Each page has its own function.
 
 | `cred_mosaic_rows` | Mosaic and bending, for the table on the first page |
 | `cred_summary` | First page for cRED data |
+| `cred_joint_summary` | First page for several data sets that were refined together |
 | `cred_orientation_page` | Corrections of the orientation, and what is left |
 | `cred_match_page` | Observed and calculated amplitudes, and the worst reflections |
 | `cred_curves_page` | Rocking curves, experiment and simulation |
@@ -433,6 +435,9 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | Function | What it does |
 |---|---|
 | `Rotation` | The data: orientation, angle of each frame, reflections and their intensity in each frame |
+| `data_settings` | Several data sets: the settings of each one, from the lists in felix.inp |
+| `separate` | A copy of everything for each data set |
+| `set_name` | The number of the data set, for messages |
 | `steady_angles` | A constant speed, if the angles in the file are noisy |
 | `read_pets` | Reads a .cif\_pets file: unit cell, orientation matrix, wavelength, frames, intensities |
 | `read_profiles` | Reads the rocking curves written by PETS2 |
@@ -502,7 +507,10 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `uncertainty` | Covariance of the parameters from the scatter between groups of equivalent reflections |
 | `scan_thickness` | Misfit of each reflection for a list of thicknesses |
 | `start_refinement` | Clears the record of the refinement, and finds the best thickness |
-| `refine` | Refines all variables, the thickness, its spread and the angular width of the beam together by least squares |
+| `start_together` | `start_refinement` for several data sets |
+| `Part` | One data set in a refinement, with its thickness, widths, simulation and derivatives |
+| `all_equations` | Least-squares equations of all data sets together |
+| `refine` | Refines all variables, the thickness, its spread and the angular width of the beam together by least squares, for one or more data sets |
 | `check_beams` | Compares the simulation with one that has at least twice as many beams |
 
 **Results**
@@ -512,7 +520,10 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | `blurred` | Simulated rocking curves with the width that experimental ones have |
 | `fit_curves` | Finds the width of the rocking curves |
 | `save` | Tables of the reflections, the orientation of each frame, and the rocking curves |
-| `run` | Everything for a cRED data set, called by the main program |
+| `prepare` | Reads a data set, and finds its orientation, thickness and beams |
+| `compare_only` | For `refine_mode = 'S'` |
+| `finish` | Everything that is written for each data set |
+| `run` | Everything for cRED data, called by the main program |
 
 ## `pylix_modules/ecp.py`
 

@@ -800,6 +800,8 @@ def write_cif(filename, xtal, basis, rc):
     s_u, s_cell = np.zeros((n, 3, 3)), np.zeros(6)
     if rc.covariance is not None:
         for k, typ in enumerate(rc.refined_variable_type):
+            if not rc.applies(k):  # of another data set
+                continue
             j, sigma = rc.atom_refine_flag[k], rc.refined_variable_sigma[k]
             same_site = basis.mult_occ == basis.mult_occ[j]
             if typ == 20:

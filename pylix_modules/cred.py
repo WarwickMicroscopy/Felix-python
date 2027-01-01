@@ -10,7 +10,8 @@ refine_orientation  small corrections, from the observed Bragg positions
 choose_beams        the beams in each part of the rotation
 simulate            Bloch wave calculation of all reflections in all frames
 refine              variables, thickness etc. by least squares
-                    on integrated intensities or on single frames
+                    on integrated intensities or on single frames, for one
+                    data set or for several together
 run                 everything, called by felixrefine.py
 
 The Bloch wave calculation, structure factors, absorption, charges and the list
@@ -20,6 +21,7 @@ Coordinates: x is the rotation axis and the beam travels along -z, as in PETS.
 A reflection g satisfies the Bragg condition when g_z = g^2/2K.  Vectors
 include 2 pi, as everywhere in Felix.  Frames are counted from 0.
 """
+import copy
 import os
 import re
 import time
@@ -45,6 +47,10 @@ SLOWEST = 0.15  # see crossing_speed, slower reflections are not refined
 TILTS = (0.0, 0.6, 1.5, 3.5, 9.0)
 UNSTEADY = 0.05  # scatter of the angular steps, more is noise, see steady_angles
 WIDEST = 0.5  # degrees, limit for the mosaic and bending in blur_matrix
+# settings that can be a list with one value for each data set, see data_settings
+FOR_EACH = ("cred_file", "cred_profiles", "cred_frames", "pixel_size",
+            "beam_centre", "spot_radius", "cred_resolution", "initial_thickness",
+            "final_thickness", "delta_thickness", "thickness_spread", "beam_spread")
 WORKERS = max((os.cpu_count() or 2) // 2, 1)
 
 
@@ -112,6 +118,58 @@ class Rotation:
 # ---------------------------------------------------------------------------
 # input
 # ---------------------------------------------------------------------------
+def data_settings(rc):
+    """
+    Several data sets of the same material, to refine together: rc.cred_file is
+    a list, and the other settings in FOR_EACH can be lists too.  Makes
+    rc.data_sets, the settings of each data set, and leaves those of the first in
+    rc.
+    """
+    if not isinstance(rc.cred_file, (list, tuple)):
+        return
+    n = len(rc.cred_file)
+    if n == 0:
+        raise ValueError("cred_file is an empty list")
+    rc.data_sets = [{} for _ in range(n)]
+    for name in FOR_EACH:
+        value = getattr(rc, name)
+        several = isinstance(value, (list, tuple))
+        if name == "beam_centre":  # one of them is already a pair
+            several = isinstance(value[0], (list, tuple))
+        if several and len(value) != n:
+            raise ValueError(f"{name} in felix.inp has {len(value)} values, but there "
+                             f"are {n} data sets in cred_file")
+        for k, settings in enumerate(rc.data_sets):
+            settings[name] = value[k] if several else value
+    rc.update_from_dict(rc.data_sets[0])
+    if n == 1:
+        rc.data_sets = None
+
+
+def separate(here):
+    """
+    For each data set its own copy of everything, with its own settings.  The
+    results of a refinement are the same, except what each data set has on its
+    own.  With only one there is no copy.
+    """
+    rc = here[6]
+    if rc.data_sets is None:
+        return [here]
+    result = []
+    for k, settings in enumerate(rc.data_sets):
+        mine = copy.copy(rc)  # the list of warnings is the same one
+        mine.update_from_dict(settings)
+        mine.data_number = k + 1
+        sim.set_thickness(mine)
+        result.append((*(copy.deepcopy(x) for x in here[:6]), mine))
+    return result
+
+
+def set_name(rc):
+    """to start a message with, if there are several data sets"""
+    return f"Data set {rc.data_number}: " if rc.data_number else ""
+
+
 def read_pets(path):
     """
     Reads a .cif_pets file.  Returns a dictionary with
@@ -877,7 +935,7 @@ def table_slopes(here, data, values):
 
     result = np.zeros((len(values), len(data.table)), np.complex64)
     for i, typ in enumerate(rc.refined_variable_type):
-        if typ in GEOMETRY:
+        if typ in GEOMETRY or not rc.applies(i):
             continue
         d = np.zeros(len(values))
         d[i] = 0.01 * rc.refined_variable_scale[i]
@@ -914,10 +972,14 @@ def derivatives(here, data, values, thickness, weight, sampling=1.0, tilts=None)
     of the small correction for weak beams is not included.
     """
     slopes_u = table_slopes(here, data, values)
+    useful = np.any(slopes_u, axis=1)
+    slopes_u = slopes_u[useful]
+    if len(slopes_u) == 0:
+        return np.zeros((len(values), len(data.frame)), np.float32)
     u = structure_table(here, data.table)
     angles = np.zeros(1) if tilts is None else np.asarray(tilts, dtype=float)
     thickness = np.atleast_1d(np.asarray(thickness, dtype=float))
-    result = np.zeros((len(values), len(data.frame)), np.float32)
+    result = np.zeros((len(slopes_u), len(data.frame)), np.float32)
 
     def calculate(b):
         n, slope, m, g_o = prepare_block(here, data, b, sampling, thickness.max())
@@ -957,7 +1019,9 @@ def derivatives(here, data, values, thickness, weight, sampling=1.0, tilts=None)
 
     with sim.threadpool_limits(1, "blas"), ThreadPoolExecutor(WORKERS) as pool:
         list(pool.map(calculate, data.blocks))
-    return result
+    everything = np.zeros((len(values), len(data.frame)), np.float32)
+    everything[useful] = result
+    return everything
 
 
 # ---------------------------------------------------------------------------
@@ -1479,7 +1543,8 @@ def start_refinement(here, data):
         print(f"  Best thickness {rc.thickness[rc.best_t]/10:.1f} nm, figure "
               f"of merit {100*foms.mean(axis=1)[rc.best_t]:.2f}%")
         if rc.best_t in (0, len(rc.thickness) - 1):
-            text = f"The best thickness, {rc.thickness[rc.best_t]/10:g} nm, is at " \
+            text = set_name(rc) + "The best thickness, " \
+                f"{rc.thickness[rc.best_t]/10:g} nm, is at " \
                 "the end of the range. Change initial_thickness or final_thickness"
             print(f"  ***{text}***")
             if text not in rc.warnings:
@@ -1575,6 +1640,143 @@ def find_width(here, data):
           f"figure of merit {100*min(foms):.2f}%")
 
 
+def start_together(here, sets):
+    """
+    start_refinement for several data sets, sets = [(here, data), ...].  The
+    variables are those in here, and displacement parameters can have a
+    different value for each data set.
+    """
+    xtal, basis, _, _, _, cbed, rc = here
+    values = np.array(rc.refined_variable, dtype=float)
+    for h, _ in sets:
+        mine = h[6]
+        for name in ("refine_mode", "scatter_factor_method", "n_variables",
+                     "refined_variable_type", "refined_variable_scale",
+                     "atom_refine_flag", "atom_refine_vec", "variable_data",
+                     "structure_factor_names", "neutral_atom", "neutral_group",
+                     "exchange"):
+            setattr(mine, name, getattr(rc, name))
+        h[0].structure_factors = copy.deepcopy(xtal.structure_factors)
+        h[1].multiplicity = basis.multiplicity
+        if rc.stages:  # continue from the stage before
+            mine.thickness, mine.n_thickness = np.array([mine.refined_thickness]), 1
+            h[4].strong_beam_indices = None
+        for i, typ in enumerate(rc.refined_variable_type):
+            if rc.variable_data[i] == mine.data_number:
+                j = rc.atom_refine_flag[i]
+                values[i] = px.equivalent_b(h[0], h[1].u_aniso)[j] if typ == 22 \
+                    else h[1].u_aniso[j][((0, 0), (1, 1), (2, 2), (0, 1), (0, 2),
+                                          (1, 2))[typ - 23]]
+    for h, data in sets:
+        print(f"Data set {h[6].data_number}")
+        h[6].refined_variable = np.copy(values)
+        sim.update_variables(h[0], h[1], h[6])
+        start_refinement(h, data)
+    rc.refined_variable = values
+    sim.update_variables(xtal, basis, rc)
+    rc.fit_log, rc.param_log, rc.best_fit, rc.best_t = [], [], np.inf, 0
+    n = sum(len(data.hkl) for _, data in sets)
+    cbed.weight = np.full(n, 1 / n)
+
+
+class Part:
+    """
+    One data set in a refinement: its thickness, spread of thickness, width of
+    the beam and blur of the curves, and the simulation for these.  For
+    several data sets each has a number of reflections, and share is the
+    fraction of all of them.  place has the position of its own parameters, in
+    the order of easy, in the list of all.
+    """
+
+    def __init__(self, here, data, share, values):
+        rc = here[6]
+        self.here, self.data, self.share = here, data, share
+        self.compare = comparison(data, rc)
+        self.n_s, self.n_b = int(rc.thickness_spread > 0), int(rc.beam_spread > 0)
+        self.own = tuple(float(x) for x in (
+            rc.thickness[rc.best_t], rc.thickness_spread, rc.beam_spread)) \
+            + (np.array(data.blur),)
+        self.now, self.easy = self.simulate(values, self.own)
+        self.raw = self.place = None
+        self.mine = np.array([rc.applies(i) for i in range(rc.n_variables)])
+
+    def simulate(self, values, own):
+        """intensities, and derivatives for the parameters in own"""
+        return simulate_at(self.here, self.data, values, *own)
+
+    def misfit(self, simulated=None):
+        """of each reflection"""
+        return self.compare.misfit(self.now if simulated is None else simulated)
+
+    def moved(self, step):
+        """own after this step of all parameters, within its limits"""
+        t, spread, width, blur = self.own
+        step = step[self.place]
+        return (max(t + step[0], 20.0),
+                float(np.clip(spread + step[1], 0.01, 0.6)) if self.n_s else 0,
+                float(np.clip(width + step[1+self.n_s], width / 3, 3 * width))
+                if self.n_b else 0.0,
+                limited_blur(blur, step[-len(blur):]) if self.data.by_frame
+                else blur)
+
+    def text(self):
+        """R factors"""
+        r, wr = self.compare.r_factors(self.now)
+        return f"R = {100*r:.2f}%, wR = {100*wr:.2f}%" + (
+            f", R of the curves = {100*self.compare.r_curves(self.now):.2f}%"
+            if self.data.by_frame else "")
+
+    def rest(self, covariance):
+        """own, as text"""
+        t, spread, width, blur = self.own
+        covariance = covariance[np.ix_(self.place, self.place)]
+        sigma = np.sqrt(np.diag(covariance))
+        return f"  Thickness {t/10:.2f} +/- {sigma[0]/10:.2f} nm" + (
+            f", spread {100*spread:.1f} +/- {100*sigma[1]:.1f}%"
+            if self.n_s else "") + (
+            f"\n  Angular width of the beam {width:.4f} +/- "
+            f"{sigma[self.n_s+1]:.4f} degrees" if self.n_b else "") + (
+            "".join("\n  " + line for line in blur_text(
+                blur, covariance[-len(blur):, -len(blur):]))
+            if self.data.by_frame else "")
+
+    def find_derivatives(self, values):
+        """of the intensities for all variables"""
+        rc, basis, n_v = self.here[6], self.here[1], len(values)
+        self.raw = np.zeros((n_v, len(self.now)))
+        direct = self.mine & ~np.isin(rc.refined_variable_type, GEOMETRY)
+        if np.count_nonzero(direct) < DIRECT:
+            direct[:] = False
+        else:
+            print(f"  Finding derivatives of {np.count_nonzero(direct)} variables")
+            self.raw[direct] = direct_slopes(self.here, self.data, values,
+                                             *self.own)[direct]
+        for i in np.flatnonzero(self.mine & ~direct):
+            print(f"  Finding derivative, variable {i+1} of {n_v}: "
+                  f"{sim.variable_label(basis, rc, i)}")
+            d, trial = 0.02 * rc.refined_variable_scale[i], np.copy(values)
+            trial[i] += d
+            if np.any(sim.within_limits(basis, rc, trial) != trial):
+                d = -d
+                trial[i] = values[i] + d
+            self.raw[i] = (self.simulate(trial, self.own)[0] - self.now) / d
+
+
+def all_equations(parts, size):
+    """
+    Least-squares matrix for all parameters, and vector for each reflection, of
+    all data sets together
+    """
+    matrix, vectors = np.zeros((size, size)), []
+    for p in parts:
+        k = np.append(np.arange(len(p.raw)), p.place)
+        one, vector = p.compare.equations(p.now, np.concatenate((p.raw, p.easy)))
+        matrix[np.ix_(k, k)] += p.share * one
+        vectors.append(np.zeros((len(vector), size)))
+        vectors[-1][:, k] = p.share * vector
+    return matrix, np.concatenate(vectors)
+
+
 def refine(here, data, max_cycles=30):
     """
     Refines all variables, the thickness, its spread and the angular width of
@@ -1582,105 +1784,98 @@ def refine(here, data, max_cycles=30):
     intensities, or on every frame if rc.fit_frames = 1.  As in
     sim.refine_together the derivatives are calculated at the start and at the
     end, and corrected after each step in between.
+
+    data : a data set, or a list of (here, data) for several of them, see
+    start_together.  The figure of merit is then the mean for all reflections.
     """
     xtal, basis, _, _, _, cbed, rc = here
-    compare = comparison(data, rc)
-    group = equivalents(xtal, data.hkl)
-    n_v, n_s = rc.n_variables, int(rc.thickness_spread > 0)
-    n_b = int(rc.beam_spread > 0)
-    t, spread, width = (float(x) for x in (
-        rc.thickness[rc.best_t], rc.thickness_spread, rc.beam_spread))
+    sets = data if isinstance(data, list) else [(here, data)]
     best = np.array(rc.refined_variable, dtype=float)
-    blur = np.array(data.blur)
-    now, easy = simulate_at(here, data, best, t, spread, width, blur)
-    fom = compare.misfit(now).mean()
+    hkl = np.concatenate([d.hkl for _, d in sets])
+    parts = [Part(h, d, len(d.hkl) / len(hkl), best) for h, d in sets]
+    group = equivalents(xtal, hkl)
+    n_v, n_t = rc.n_variables, len(parts)
+    size = n_v + n_t  # all thicknesses are in front of the other parameters
+    for k, p in enumerate(parts):
+        p.place = np.append(n_v + k, np.arange(size, size + len(p.easy) - 1))
+        size += len(p.easy) - 1
 
-    def text(simulated):
-        r, wr = compare.r_factors(simulated)
-        return f"R = {100*r:.2f}%, wR = {100*wr:.2f}%" + (
-            f", R of the curves = {100*compare.r_curves(simulated):.2f}%"
-            if data.by_frame else "")
+    def figure_of_merit(simulated=None):
+        return sum(p.share * p.misfit(None if simulated is None else
+                                      simulated[k][0]).mean()
+                   for k, p in enumerate(parts))
+
+    def count():
+        """simulations, of all data sets"""
+        if n_t > 1:
+            rc.iter_count = sum(p.here[6].iter_count for p in parts)
+        return rc.iter_count
+
+    def text():
+        """R factors: on the same line if there is one data set"""
+        return parts[0].text() if n_t == 1 else "".join(
+            f"\n  Data set {k+1}: {p.text()}" for k, p in enumerate(parts))
 
     def rest():
-        return f"  Thickness {t/10:.2f} +/- {sigma[n_v]/10:.2f} nm" + (
-            f", spread {100*spread:.1f} +/- {100*sigma[n_v+1]:.1f}%"
-            if n_s else "") + (
-            f"\n  Angular width of the beam {width:.4f} +/- "
-            f"{sigma[n_v+n_s+1]:.4f} degrees" if n_b else "") + (
-            "".join("\n  " + line for line in blur_text(
-                blur, covariance[-len(blur):, -len(blur):]))
-            if data.by_frame else "")
+        return "\n".join((f"  Data set {k+1}\n" if n_t > 1 else "")
+                         + p.rest(covariance) for k, p in enumerate(parts))
 
-    print(f"  At the start: figure of merit {100*fom:.3f}%, {text(now)}, "
-          f"{len(data.hkl)} reflections"
-          + (f", {len(now)} frames of them" if data.by_frame else ""))
+    fom = figure_of_merit()
+    print(f"  At the start: figure of merit {100*fom:.3f}%, "
+          f"{len(hkl)} reflections"
+          + (f", {sum(len(p.now) for p in parts)} frames of them"
+             if parts[0].data.by_frame else "") + (", " if n_t == 1 else "")
+          + text())
     sim.print_values(basis, rc, best)
-    raw, damping, small = None, 1e-3, 0.2 * abs(rc.precision)
+    fresh, again, damping, small = True, True, 1e-3, 0.2 * abs(rc.precision)
     for _ in range(max_cycles):
-        fresh = raw is None
+        fresh = again
         if fresh:
-            raw = np.zeros((n_v, len(now)))
-            direct = ~np.isin(rc.refined_variable_type, GEOMETRY)
-            if np.count_nonzero(direct) < DIRECT:
-                direct[:] = False
-            else:
-                print(f"  Finding derivatives of {np.count_nonzero(direct)} "
-                      "variables")
-                raw[direct] = direct_slopes(here, data, best, t, spread, width,
-                                            blur)[direct]
-            for i in np.flatnonzero(~direct):
-                print(f"  Finding derivative, variable {i+1} of {n_v}: "
-                      f"{sim.variable_label(basis, rc, i)}")
-                d, trial = 0.02 * rc.refined_variable_scale[i], np.copy(best)
-                trial[i] += d
-                if np.any(sim.within_limits(basis, rc, trial) != trial):
-                    d = -d
-                    trial[i] = best[i] + d
-                raw[i] = (simulate_at(here, data, trial, t, spread, width,
-                                      blur)[0] - now) / d
+            for p in parts:
+                p.find_derivatives(best)
+            again = False
+        for p in parts:
+            p.here[6].refined_variable = np.copy(best)
+            sim.update_variables(p.here[0], p.here[1], p.here[6])
         rc.refined_variable = np.copy(best)
         sim.update_variables(xtal, basis, rc)
-        derivatives = np.concatenate((raw, easy))
-        matrix, vector = compare.equations(now, derivatives)
+        matrix, vector = all_equations(parts, size)
         covariance = uncertainty(matrix, vector, group)
         sigma, accepted = np.sqrt(np.diag(covariance)), False
         for _ in range(5):
             trial, step = sim.limited_step(basis, rc, best, matrix,
-                                           vector.sum(axis=0), damping)
+                                           vector.sum(axis=0), damping, n_t=n_t)
             # nothing to gain, or only what a smaller step would give?
             if damping < 0.02 and 2 * step @ vector.sum(axis=0) \
                     - step @ matrix @ step < 0.1 * small:
                 break
-            t_new = max(t + step[n_v], 20.0)
-            s_new = float(np.clip(spread + step[n_v+1], 0.01, 0.6)) if n_s else 0
-            b_new = float(np.clip(width + step[n_v+n_s+1], width / 3, 3 * width)
-                          ) if n_b else 0.0
-            blur_new = blur if not data.by_frame else limited_blur(
-                blur, step[-len(blur):])
-            new, easy_new = simulate_at(here, data, trial, t_new, s_new, b_new,
-                                        blur_new)
-            result = compare.misfit(new).mean()
+            own = [p.moved(step) for p in parts]
+            new = [p.simulate(trial, x) for p, x in zip(parts, own)]
+            result = figure_of_merit(new)
             if result <= fom:
                 accepted = True
                 break
-            print(f"  {rc.iter_count:3d}: figure of merit {100*result:.3f}%, "
+            print(f"  {count():3d}: figure of merit {100*result:.3f}%, "
                   "not better")
             damping = max(10 * damping, 1e-2)
             if not fresh or result - fom < small:
                 break
         gain, last = fom - result if accepted else 0.0, best
         if accepted:
-            sim.correct_derivatives(sigma[:n_v], raw, step[:n_v], new - now
-                                    - step[n_v:] @ easy)
-            best, t, spread, width, blur, now, easy, fom = \
-                trial, t_new, s_new, b_new, blur_new, new, easy_new, result
+            for p, x, (now, easy) in zip(parts, own, new):
+                # its derivatives for variables of other data sets stay zero
+                sim.correct_derivatives(
+                    sigma[:n_v], p.raw, np.where(p.mine, step[:n_v], 0),
+                    now - p.now - step[p.place] @ p.easy)
+                p.own, p.now, p.easy = x, now, easy
+            best, fom = trial, result
             damping = max(damping / 10, 1e-6)
             rc.fit_log.append(fom)
             rc.param_log.append(np.copy(best))
             print("-------------------------------")
-            print(f"Cycle {len(rc.fit_log)}, {rc.iter_count} simulations")
+            print(f"Cycle {len(rc.fit_log)}, {count()} simulations")
             print(f"  Figure of merit {100*fom:.3f}%, improvement "
-                  f"{100*gain:.4f}%, {text(now)}")
+                  f"{100*gain:.4f}%" + (", " if n_t == 1 else "") + text())
             print(rest())
             sim.print_values(basis, rc, best, last, sigma)
         done = gain < small and np.all(np.abs(best - last) < 0.2 * sigma[:n_v])
@@ -1689,33 +1884,40 @@ def refine(here, data, max_cycles=30):
         if done or not accepted:
             if fresh:  # no improvement with new derivatives
                 break
-            raw = None
+            again = True
     else:
         print("  ***Not converged, please start again from these values***")
 
     # the result, as sim.refine_together leaves it
     if not rc.fit_log:
         rc.fit_log, rc.param_log = [fom], [np.copy(best)]
-    rc.refined_variable = np.copy(best)
-    sim.update_variables(xtal, basis, rc)
-    matrix, vector = compare.equations(now, np.concatenate((raw, easy))
-                                       if raw is not None else derivatives)
-    rc.covariance = covariance = uncertainty(matrix, vector, group)
+    matrix, vector = all_equations(parts, size)
+    covariance = uncertainty(matrix, vector, group)
     sigma = np.sqrt(np.diag(covariance))
-    rc.refined_variable_sigma, rc.thickness_sigma = sigma[:n_v], sigma[n_v]
-    rc.refined_thickness, rc.thickness_spread = t, spread
-    rc.spread_sigma = sigma[n_v+1] if n_s else 0.0
-    rc.beam_spread, data.blur = width, tuple(blur)
-    if data.by_frame:
-        data.blur_sigma = covariance[-len(blur):, -len(blur):]
-    rc.beam_sigma = sigma[n_v+n_s+1] if n_b else 0.0
-    rc.best_var, rc.best_fit = np.copy(best), fom
-    rc.pattern_fom = compare.misfit(now)
-    rc.correlation = (covariance / (np.outer(sigma, sigma) + 1e-30))[:n_v, :n_v]
     inverse = np.linalg.pinv(matrix, hermitian=True)
-    rc.specific = 1 / np.sqrt(np.maximum(
-        np.diag(matrix) * np.diag(inverse), 1))[:n_v]
-    data.simulated = integrated(data, now * compare.scale(now))
+    count()
+    for h, p in [(here, parts[0])] + [(p.here, p) for p in parts] * (n_t > 1):
+        own = h[6]
+        own.refined_variable, own.best_var = np.copy(best), np.copy(best)
+        sim.update_variables(h[0], h[1], own)
+        own.covariance, own.refined_variable_sigma = covariance, sigma[:n_v]
+        own.best_fit, own.correlation = fom, (covariance / (
+            np.outer(sigma, sigma) + 1e-30))[:n_v, :n_v]
+        own.specific = 1 / np.sqrt(np.maximum(
+            np.diag(matrix) * np.diag(inverse), 1))[:n_v]
+        # what each data set has on its own
+        own.refined_thickness, own.thickness_spread, own.beam_spread, blur = p.own
+        mine = sigma[p.place]
+        own.thickness_sigma = mine[0]
+        own.spread_sigma = mine[1] if p.n_s else 0.0
+        own.beam_sigma = mine[1+p.n_s] if p.n_b else 0.0
+        own.pattern_fom = p.misfit()
+        p.data.blur = tuple(blur)
+        if p.data.by_frame:
+            k = p.place[-len(blur):]
+            p.data.blur_sigma = covariance[np.ix_(k, k)]
+        p.data.simulated = integrated(p.data, p.now * p.compare.scale(p.now))
+    rc.pattern_fom = np.concatenate([p.misfit() for p in parts])
     print(rest())
     nothing = [name for name, x in zip(st.variable_names(basis, rc)[0],
                                        np.diag(matrix)) if x < 1e-12]
@@ -1749,7 +1951,7 @@ def check_beams(here, data):
           f"by {100*r:.2f}% (R factor)")
     if r > 0.01:
         rc.warnings.append(
-            f"There are too few beams: with {number} the simulation changes by "
+            set_name(rc) + f"There are too few beams: with {number} the simulation changes by "
             f"{100*r:.1f}% (R factor). Increase min_strong_beams or g_limit")
     return r
 
@@ -1875,13 +2077,9 @@ def crossing_speed(xtal, bloch, data):
     return np.abs(g[:, 1]) / np.linalg.norm(g[:, :2], axis=1)
 
 
-def run(here):
-    """
-    Everything for a cRED data set: orientation, stages of the refinement and
-    results.  Returns the data.
-    """
+def prepare(here):
+    """reads a data set, and finds its orientation, thickness and beams"""
     xtal, basis, cell, _, bloch, _, rc = here
-    start = time.time()
     sim.prepare_crystal(xtal, basis, cell, bloch, rc)
     data = load(xtal, bloch, rc)
     n = len(data.hkl)
@@ -1901,36 +2099,77 @@ def run(here):
     print(f"  {len(data.hkl)} reflections, {bloch.n_beams} beams on average, "
           f"{len(data.blocks)} parts of the rotation")
     check_beams(here, data)
+    return data
+
+
+def compare_only(here, data):
+    """refine_mode S: no refinement"""
+    rc = here[6]
+    now, _ = simulate_at(here, data, [], rc.thickness[rc.best_t],
+                         rc.thickness_spread, rc.beam_spread)
+    compare = comparison(data, rc)
+    data.simulated = integrated(data, now * compare.scale(now))
+    rc.refined_thickness = rc.thickness[rc.best_t]
+    r, wr = compare.r_factors(now)
+    print(f"Simulation: R = {100*r:.2f}%, wR = {100*wr:.2f}%" + (
+        f", R of the curves = {100*compare.r_curves(now):.2f}%"
+        if data.by_frame else ""))
+
+
+def finish(here, data, scan):
+    """everything that is written for each data set; scan: thicknesses"""
+    rc = here[6]
+    if scan is not None:
+        if len(scan) < 4:
+            scan = rc.refined_thickness * np.linspace(0.6, 1.4, 17)
+        rc.thickness_final = (scan, scan_thickness(
+            here, data, scan, rc.thickness_spread, rc.beam_spread))
+    data.width = fit_curves(here, data)
+    save(here, data, data.width[2])
+    if rc.plot_curves:
+        report.write_curves(here, data)
+
+
+def run(here):
+    """
+    Everything for cRED data: orientation, stages of the refinement and
+    results.  Returns the data, a list if there are several data sets.
+    """
+    xtal, basis, rc = here[0], here[1], here[6]
+    start, sets = time.time(), []
+    for h in separate(here):
+        if rc.data_sets:
+            print("-------------------------------")
+            print(f"Data set {h[6].data_number} of {len(rc.data_sets)}: "
+                  f"{h[6].cred_file}")
+        sets.append((h, prepare(h)))
+    result = [data for _, data in sets] if rc.data_sets else sets[0][1]
     if rc.refine_mode == 'S':
-        now, _ = simulate_at(here, data, [], rc.thickness[rc.best_t],
-                             rc.thickness_spread, rc.beam_spread)
-        compare = comparison(data, rc)
-        data.simulated = integrated(data, now * compare.scale(now))
-        rc.refined_thickness = rc.thickness[rc.best_t]
-        r, wr = compare.r_factors(now)
-        print(f"Simulation: R = {100*r:.2f}%, wR = {100*wr:.2f}%" + (
-            f", R of the curves = {100*compare.r_curves(now):.2f}%"
-            if data.by_frame else ""))
-        data.width = fit_curves(here, data)
-        save(here, data, data.width[2])
-        if rc.plot_curves:
-            report.write_curves(here, data)
-        return data
-    scan = np.copy(rc.thickness)
-    st.run_stages(here, lambda h: start_refinement(h, data),
-                  lambda h: refine(h, data))
+        for h, data in sets:
+            compare_only(h, data)
+            finish(h, data, None)
+        return result
+    scans = [np.copy(h[6].thickness) for h, _ in sets]
+    if rc.data_sets:
+        st.run_stages(here, lambda h: start_together(h, sets),
+                      lambda h: refine(h, sets))
+    else:
+        st.run_stages(here, lambda h: start_refinement(h, result),
+                      lambda h: refine(h, result))
     st.keep_result(rc)
     sim.save_structure(xtal, basis, rc)
     if xtal.structure_factors:
         pot.save_maps(here)
-    if len(scan) < 4:
-        scan = rc.refined_thickness * np.linspace(0.6, 1.4, 17)
-    rc.thickness_final = (scan, scan_thickness(here, data, scan,
-                                               rc.thickness_spread,
-                                               rc.beam_spread))
-    data.width = fit_curves(here, data)
-    save(here, data, data.width[2])
-    report.write_cred_report(here, data, time.time() - start)
-    if rc.plot_curves:
-        report.write_curves(here, data)
-    return data
+    for (h, data), scan in zip(sets, scans):
+        if rc.data_sets:
+            print("-------------------------------")
+            print(f"Data set {h[6].data_number}")
+            h[6].stages, h[6].charge_sigma = rc.stages, rc.charge_sigma
+            st.keep_result(h[6])
+            h[6].misfit_final = h[6].pattern_fom.mean()
+            name, folder = sim.output_names(h[0], h[6])
+            px.write_cif(os.path.join(folder, name + "_refined.cif"), h[0], h[1],
+                         h[6])
+        finish(h, data, scan)
+    report.write_cred_report(here, sets, time.time() - start)
+    return result

@@ -278,6 +278,11 @@ reflection profiles. Then, in a copy of [examples/cRED](../examples/cRED) outsid
 8. **Charge** (`'J'`) and structure factors (`'A'`) work as for D-LACBED patterns, with scatter_factor_method 4 or 5
    for charge. They need a very good match before, since the effect is on a few reflections with small |g|.
 
+9. **Several data sets.** More crystals in other orientations give more independent reflections, and show if a result can be
+   repeated. Refine each one first, and compare the coordinates. Then make `cred_file` a list to refine them together, see the
+   [reference](reference.md#continuous-rotation-data-cred). *R* of each data set should be nearly as good as on its own. If it is
+   much worse, the structures are not the same, or the model is wrong for one of them.
+
 The uncertainties come from the scatter between groups of equivalent reflections. Systematic errors, for example
 of the intensities from PETS or diffuse scattering, are not included.
 

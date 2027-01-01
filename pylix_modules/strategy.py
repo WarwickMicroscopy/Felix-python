@@ -78,6 +78,8 @@ def set_up_variables(xtal, basis, rc):
                                 the number in xtal.structure_factors, or the
                                 atoms with this kappa, or the share of each
                                 atom in the charge of a group
+    rc.variable_data            the number of the data set, 0 = all of them, see
+                                cred.data_settings
     """
     modes = {'A': "Structure Factors", 'B': "Atomic Coordinates", 'C': "Occupancies",
              'D': "Isotropic atomic displacement parameters",
@@ -253,6 +255,12 @@ def set_up_variables(xtal, basis, rc):
 
     rc.structure_factor_names = [" ".join(map(str, g.hkl)) for g in
                                  xtal.structure_factors]
+    # every data set can have its own displacement parameters
+    n_data = len(rc.data_sets or [0]) if rc.separate_b else 1
+    own = [v for v in variables if 22 <= v[1] <= 28] if n_data > 1 else []
+    rc.variable_data = [int(n_data > 1 and 22 <= v[1] <= 28) for v in variables] \
+        + [n for n in range(2, n_data + 1) for _ in own]
+    variables += own * (n_data - 1)
     rc.n_variables = len(variables)
     if rc.n_variables == 0 and 'O' not in mode:
         raise ValueError("No refinement variables! Check refine_mode in felix.inp")
@@ -585,6 +593,8 @@ def variable_names(basis, rc):
         label = basis.atom_label[atom] if atom >= 0 else ""
         if typ == 50 and len(rc.atom_refine_vec[i]) > 1:
             label = basis.atom_name[atom]
+        if rc.variable_data is not None and rc.variable_data[i]:
+            name += f", data {rc.variable_data[i]}"
         names.append(f"{label} {name}".strip())
     return names, keys
 

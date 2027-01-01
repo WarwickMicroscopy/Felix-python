@@ -1177,3 +1177,163 @@ def test_cred_needs_no_hkl(make, tmp_path):
     here = make()
     assert not (tmp_path / "felix.hkl").exists()
     assert st.variable_names(here[1], here[6])[0] == []
+
+
+# ---------------------------------------------------------------------------
+# several data sets
+# ---------------------------------------------------------------------------
+def test_settings_of_several_data_sets(make):
+    rc = make(cred_file=['a', 'b'], cred_profiles='c', pixel_size=[0.01, 0.02],
+              initial_thickness=[100.0, 300.0], final_thickness=[201.0, 301.0],
+              delta_thickness=50.0, beam_centre=[(1.0, 2.0), (3.0, 4.0)],
+              beam_spread=0.01)[6]
+    a, b = rc.data_sets
+    assert (a["cred_file"], b["cred_file"], rc.cred_file) == ('a', 'b', 'a')
+    assert a["cred_profiles"] == b["cred_profiles"] == 'c'
+    assert b["pixel_size"] == 0.02 and b["beam_centre"] == (3.0, 4.0)
+    assert np.allclose(rc.thickness, (100, 150, 200))
+    here = make(cred_file=['a', 'b'], initial_thickness=[100.0, 300.0],
+                beam_centre=(1.0, 2.0))
+    sets = cred.separate(here)
+    assert [h[6].data_number for h in sets] == [1, 2]
+    assert sets[1][6].thickness[0] == 300 and sets[1][6].beam_centre == (1.0, 2.0)
+    assert sets[1][1] is not here[1] and sets[1][6].warnings is here[6].warnings
+    with pytest.raises(ValueError, match="2 data sets"):
+        make(cred_file=['a', 'b'], pixel_size=[1.0, 2.0, 3.0])
+    here = make(cred_file=['a'])
+    assert here[6].data_sets is None and here[6].cred_file == 'a'
+    assert cred.separate(here)[0] is here
+
+
+def two_data_sets(make, tmp_path, **settings):
+    """
+    data of two crystals with the same structure, but a different thickness and
+    B of atom 2 (0.4 and 0.9), and another wobble of the stage
+    """
+    def warmer(here):
+        here[1].u_aniso[2] = px.isotropic_u(here[0], 0.9 / (8 * np.pi**2))
+    simulated_data(make, tmp_path, None, 0.1, 430.0, warmer, **settings)
+    shutil.copy(tmp_path / "curves.dat", tmp_path / "second.dat")
+    simulated_data(make, tmp_path, wobble(), 0.1, 300.0, **settings)
+
+
+TOGETHER = dict(cred_file=['data.cif_pets'] * 2,
+                cred_profiles=['curves.dat', 'second.dat'], atomic_sites=[2],
+                initial_thickness=[250.0, 350.0], final_thickness=[351.0, 501.0],
+                delta_thickness=50.0, orientation_window=15)
+
+
+def test_joint_refinement(make, tmp_path, capsys):
+    """known answer: one coordinate, two thicknesses and two B"""
+    two_data_sets(make, tmp_path)
+    cif = CIF.replace("0.5 0.5 0.52 1 0.4", "0.5 0.5 0.51 1 0.6")
+    here = make(cif=cif, refine_stages=['D', 'BD'], refine_mode='D',
+                plot_curves='misfit', **TOGETHER)
+    data = cred.run(here)
+    basis, rc = here[1], here[6]
+    assert list(rc.variable_data) == [0, 1, 2] and len(data) == 2
+    names, keys = st.variable_names(basis, rc)
+    assert names[1].endswith("B, data 1") and names[2].endswith("B, data 2")
+    assert len(set(keys)) == 3
+    for value, sigma, true in zip(rc.best_var, rc.refined_variable_sigma,
+                                  (0.52, 0.4, 0.9)):
+        assert abs(value - true) < max(5 * sigma, 0.02 * true)
+    assert len(rc.pattern_fom) == sum(len(d.hkl) for d in data)
+    assert np.isclose(rc.pattern_fom.mean(), rc.best_fit)
+    assert len(rc.stages) == 2
+    # each data set fits as well as on its own
+    for n, share in enumerate((slice(0, len(data[0].hkl)),
+                               slice(len(data[0].hkl), None))):
+        alone = make(cif=cif, refine_mode='BD', **{
+            k: v[n] if isinstance(v, list) and k != "atomic_sites" else v
+            for k, v in TOGETHER.items()})
+        cred.run(alone)
+        assert rc.pattern_fom[share].mean() < 1.05 * alone[6].best_fit + 1e-4
+    # the structure for all has the B of the first data set
+    b = px.equivalent_b(here[0], basis.u_aniso)
+    assert np.isclose(b[2], rc.best_var[1])
+    name, folder = sim.output_names(here[0], rc)
+    for n, true in ((1, 0.4), (2, 0.9)):
+        for end in ("reflections.txt", "orientation.txt", "curves.txt",
+                    "rocking_curves.pdf", "refined.cif"):
+            assert os.path.exists(os.path.join(folder, f"{name}_{n}_{end}")), end
+        with open(os.path.join(folder, f"{name}_{n}_refined.cif"),
+                  encoding="utf-8") as file:
+            atom = [x.split() for x in file if x.startswith(basis.atom_label[2]
+                                                            + " ")][0]
+        assert any(abs(float(re.sub(r"\(.*", "", x)) - true) < 0.05
+                   for x in atom[7:] if re.match(r"[\d.]+", x)), atom
+    for end in ("report.pdf", "refined.cif", "result.json"):
+        assert os.path.exists(os.path.join(folder, f"{name}_{end}"))
+    text = capsys.readouterr().out
+    assert "Data set 2 of 2" in text and "B_iso, data 2" in text
+    # thicknesses of both, from the last lines of the refinement
+    found = re.findall(r"Data set \d\n  Thickness ([\d.]+)", text)[-2:]
+    assert np.allclose(np.array(found, dtype=float), (30, 43), atol=1)
+
+
+def test_joint_refinement_of_the_same_data(make, tmp_path):
+    """
+    Two copies of a data set give the result of one.  They are equivalent
+    reflections, so the uncertainties are not smaller.
+    """
+    simulated_data(make, tmp_path, noise=0.2)
+    shutil.copy(tmp_path / "curves.dat", tmp_path / "second.dat")
+    results = []
+    for settings in (dict(), dict(cred_file=['data.cif_pets'] * 2, separate_b=0,
+                                  cred_profiles=['curves.dat', 'second.dat'])):
+        here = make(refine_mode='BD', atomic_sites=[2, 3],
+                    initial_thickness=380.0, **settings)
+        cred.run(here)
+        results.append(here[6])
+    one, two = results
+    assert np.all(two.variable_data == np.zeros(4)) and two.n_variables == 4
+    assert np.allclose(one.best_var, two.best_var,
+                       atol=0.1 * one.refined_variable_sigma.min())
+    assert np.isclose(one.best_fit, two.best_fit, rtol=1e-3)
+    assert np.allclose(one.refined_variable_sigma, two.refined_variable_sigma,
+                       rtol=0.1)
+
+
+def test_joint_equations(make, tmp_path):
+    """
+    The matrix and vector of all data sets agree with finite differences of the
+    figure of merit, also for single frames and a range of beam directions
+    """
+    two_data_sets(make, tmp_path)
+    here = make(refine_mode='BD', fit_frames=1, beam_spread=[0.02, 0.0],
+                **{**TOGETHER, "initial_thickness": [310.0, 420.0],
+                   "final_thickness": [310.0, 420.0]})
+    sets = []
+    for h in cred.separate(here):
+        prepared(h)
+        data = cred.load(h[0], h[4], h[6])
+        data.select(cred.usable(data))
+        sets.append((h, data))
+    here[6].stages = []
+    cred.start_together(here, sets)
+    values = here[6].refined_variable
+    for _, data in sets:  # the simulated curves have no bent part
+        data.blur = (0.02, 0.1, 0.3)
+    parts = [cred.Part(h, d, share, values) for (h, d), share in
+             zip(sets, (0.3, 0.7))]
+    parts[0].place = np.array([3, 5, 6, 7, 8])
+    parts[1].place = np.array([4, 9, 10, 11])
+    for p in parts:
+        p.find_derivatives(values)
+    assert np.all(parts[0].raw[2] == 0) and np.all(parts[1].raw[1] == 0)
+    matrix, vector = cred.all_equations(parts, 12)
+    assert np.allclose(matrix, matrix.T) and np.all(np.diag(matrix) > 0)
+    assert matrix[1, 2] == 0 and matrix[3, 4] == 0  # only one data set each
+    slope = -2 * vector.sum(axis=0)
+
+    def fom(step):
+        return sum(p.share * p.misfit(p.simulate(values + step[:3], p.moved(
+            step))[0]).mean() for p in parts)
+    # variables, both thicknesses and the width of the beam in the first
+    for i, d in ((0, 2e-4), (1, 0.01), (2, 0.01), (3, 1.0), (4, 1.0), (5, 1e-3)):
+        step = np.zeros(12)
+        step[i] = d
+        difference = (fom(step) - fom(-step)) / (2 * d)
+        assert np.isclose(slope[i], difference, rtol=0.15,
+                          atol=0.02 * np.sqrt(matrix[i, i])), i

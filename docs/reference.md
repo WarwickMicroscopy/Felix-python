@@ -67,7 +67,7 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 
 | Setting | Meaning |
 |---|---|
-| `cred_file` | Name of the `.cif_pets` file. This is what switches cRED on |
+| `cred_file` | Name of the `.cif_pets` file. This is what switches cRED on. A list of names = several data sets, refined together, see below |
 | `cred_profiles` | Name of the file with rocking curves |
 | `cred_frames` | Name of the detector frames, e.g. `'frames/*.tif'`. Felix then measures the rocking curves itself, see below. Default `''`, use those of PETS |
 | `pixel_size` | With `cred_frames`: size of a pixel in 1/Å, `aperpixel` in the `.pts` file of PETS. It is refined, but has to be right within a few % |
@@ -85,6 +85,7 @@ modes (A, B, C, D, E, F, G, I, J, K) and stages as for D-LACBED patterns. Put th
 | `frame_error` | With `fit_frames`: error of each frame, relative to the maximum of its curve, default 0.03 |
 | `position_error` | With `fit_frames`: error of the position of a curve, in degrees of rotation, default 0.01 |
 | `anisotropic_mosaic` | With `fit_frames`: 1 = the mosaic spread depends on the direction in the crystal, 6 numbers instead of 1. Default 0 |
+| `separate_b` | With several data sets: 1 = each has its own displacement parameters (default), 0 = the same for all |
 | `plate` | 1 = the crystal is a plate with the surface normal `normal`, so its thickness along the beam changes. Default 0 |
 | `plot_curves` | Writes `*_rocking_curves.pdf`, with simulated and observed rocking curves of every reflection, in this order: `'frame'`, `'hkl'`, `'intensity'` or `'misfit'` (worst first). Default `''`, no plot. Also for `refine_mode = 'S'`. Reflections that were not used are at the end |
 
@@ -147,6 +148,32 @@ rotation axis. Beta can have any value, but may not change by more than 5 degree
 **Angles refined by PETS.** If PETS has refined the angles of single frames, their errors can be a large part of the step
 between frames, which spoils the simulation. If they are more than 5% of the step, Felix uses a constant speed and a
 constant beta instead, and says so. Slow changes are found again from the Bragg positions (`orientation_window`).
+
+**Several data sets.** If `cred_file` is a list, one structure is refined against all data sets, e.g. from several
+crystals, or several runs with the same one:
+
+```
+cred_file = ['first.cif_pets', 'second.cif_pets']
+cred_profiles = ['first.dat', 'second.dat']
+initial_thickness = [500.0, 1000.0]
+final_thickness = [1000.0, 2000.0]
+```
+
+These settings can have a list with one value for each data set, or one value for all: `cred_profiles`, `cred_frames`,
+`pixel_size`, `beam_centre`, `spot_radius`, `cred_resolution`, `initial_thickness`, `final_thickness`, `delta_thickness`,
+`thickness_spread` and `beam_spread`. All have to use the cell axes and the handedness of `felix.cif`, and the same voltage.
+
+* **The same for all:** coordinates, occupancies, lattice parameters, kappa, charges and structure factors.
+* **Different for each data set:** orientation, thickness, its spread, `beam_spread`, mosaic spread and bending, scale, and
+  the displacement parameters, which depend on temperature and radiation damage. They are in the list of variables with the
+  number of the data set. `separate_b = 0` uses the same ones for all. The *B* of atoms that are not refined stays as in
+  `felix.cif` for all data sets.
+
+The figure of merit is the mean for all reflections, so a data set counts according to its number of reflections and its
+*wR*², and a bad one can spoil the others. Refine each one on its own first, with the same settings. Equivalent reflections
+of all data sets count as one measurement for the uncertainties. Each data set has its own tables, rocking curves
+and `*_refined.cif`, with its number in the name. The files without a number are for all of them, with the displacement
+parameters of the first. The report has one first page for all, and then the pages for each.
 
 The checks in `checks` and the refine modes H, T, O and X are only for D-LACBED patterns.
 

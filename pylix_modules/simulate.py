@@ -274,6 +274,16 @@ def pattern_symmetry(xtal, bloch, n_pix, wanted=None, symmetric=True):
     return pixels, find, np.array(outputs)[which[wanted]]
 
 
+def set_thickness(rc):
+    """the list of thicknesses to try, from the settings"""
+    if rc.final_thickness > rc.initial_thickness + rc.delta_thickness:
+        rc.thickness = np.arange(rc.initial_thickness, rc.final_thickness,
+                                 rc.delta_thickness, dtype=float)
+    else:
+        rc.thickness = np.array([rc.initial_thickness], dtype=float)
+    rc.n_thickness = len(rc.thickness)
+
+
 def prepare_crystal(xtal, basis, cell, bloch, rc):
     """
     Everything that does not depend on the pattern, for the current values in
@@ -1100,7 +1110,9 @@ def within_limits(basis, rc, variables):
         atom = rc.atom_refine_flag[i]
         size = np.diag(basis.u_aniso[atom]).copy()
         for k in np.flatnonzero(np.isin(rc.refined_variable_type, (23, 24, 25))):
-            if rc.atom_refine_flag[k] == atom:
+            if rc.atom_refine_flag[k] == atom and (
+                    rc.variable_data is None
+                    or rc.variable_data[k] == rc.variable_data[i]):
                 n = rc.refined_variable_type[k] - 23
                 size += (values[k] - basis.u_aniso[atom, n, n]) \
                     * np.diag(rc.atom_refine_vec[k])
@@ -1142,6 +1154,8 @@ def update_variables(xtal, basis, rc):
     the others change to keep the total the same.
     """
     for i in range(rc.n_variables):
+        if not rc.applies(i):  # of another data set
+            continue
         value = float(rc.refined_variable[i])
         typ = rc.refined_variable_type[i]
         j = rc.atom_refine_flag[i]
@@ -1445,7 +1459,7 @@ def pattern_parts(cbed, n_variables):
 
 
 def limited_step(basis, rc, start, matrix, total, damping, held=(),
-                 stretch=1.0):
+                 stretch=1.0, n_t=1):
     """
     Least-squares step from the values in start.  A variable at its limit that
     wants to go further is fixed and the others are calculated again without
@@ -1458,10 +1472,10 @@ def limited_step(basis, rc, start, matrix, total, damping, held=(),
     not help since it is relative to the derivative.  So a variable does not
     change by more than LARGEST_STEP times its scale, and less with more
     damping, and the others are calculated again with it.
-    Returns the new values, and the whole step (variables, thickness, shape).
+    Returns the new values, and the whole step (variables, n_t thicknesses, shape).
     """
     n_v, typ = len(start), rc.refined_variable_type
-    n_p = n_v + 1
+    n_p = n_v + n_t
     scale = np.sqrt(np.diag(matrix)) + 1e-30
     largest = np.full(len(scale), np.inf)
     largest[:n_v] = LARGEST_STEP * np.abs(rc.refined_variable_scale) \
@@ -1488,7 +1502,7 @@ def limited_step(basis, rc, start, matrix, total, damping, held=(),
         free[far] = False
     # not more than one pixel and 50 Angstroms at a time
     step[n_p:] *= min(1, 1 / (np.linalg.norm(step[n_p:]) + 1e-30))
-    step[n_v] = np.clip(step[n_v], -50, 50)
+    step[n_v:n_p] = np.clip(step[n_v:n_p], -50, 50)
     trial = within_limits(basis, rc, start + step[:n_v])
     step[:n_v] = trial - start
     return trial, step
@@ -1807,9 +1821,13 @@ def optimise_pool(xtal, basis, cell, hkl, bloch, cbed, rc):
 # output
 # ---------------------------------------------------------------------------
 def output_names(xtal, rc):
-    """name of the material for files, and the folder for the results"""
+    """
+    name of the material for files, with the number of the data set if there are
+    several, and the folder for the results
+    """
     name = re.sub(r'[<>:"/\\|?*]', '_', xtal.chemical_formula)
-    return name, os.path.join(rc.path, rc.output_folder, name)
+    return name + (f"_{rc.data_number}" if rc.data_number else ""), \
+        os.path.join(rc.path, rc.output_folder, name)
 
 
 def save_LACBED(xtal, bloch, cbed, rc):
@@ -1933,6 +1951,8 @@ def variable_label(basis, rc, i):
     """name of variable i for graphs and text"""
     atom = rc.atom_refine_flag[i]
     label = variable_message(rc.refined_variable_type[i])
+    if rc.variable_data is not None and rc.variable_data[i]:
+        label += f", data {rc.variable_data[i]}"
     if rc.refined_variable_type[i] == 50 and len(rc.atom_refine_vec[i]) > 1:
         return f"{basis.atom_name[atom]}, all atoms: {label}"
     if rc.refined_variable_type[i] == 52:
