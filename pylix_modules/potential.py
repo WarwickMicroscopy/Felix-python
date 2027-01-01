@@ -25,6 +25,8 @@ from pylix_modules import pylix_class as pc
 # from the sum of scattering factors (Angstroms) to volts, divide by the
 # volume of the unit cell
 VOLTS = h**2 / (2 * np.pi * m_e * e * angstrom**2)
+# a structure factor below this, in volts, is zero with a rounding error
+ABSENT = 1e-6
 
 
 @dataclass
@@ -37,6 +39,7 @@ class Group:
     fixed_phase: bool  # the symmetry only allows a change of sign
     amplitude: float = 0.0  # V
     phase: float = 0.0  # degrees
+    allowed_phase: float = 0.0  # degrees, this or + 180 if fixed_phase
 
 
 def find_group(xtal, g):
@@ -49,7 +52,7 @@ def find_group(xtal, g):
     g = np.array(g, dtype=int)
     turned = np.round(g @ xtal.symmetry_matrix).astype(int)
     factor = np.exp(2j * np.pi * (xtal.symmetry_vector @ g))
-    found, fixed = {}, False
+    found, fixed, allowed = {}, False, 0.0
     for new, f in zip(turned, factor):
         if tuple(new) in found and abs(found[tuple(new)][0] - f) > 1e-6:
             return None
@@ -58,11 +61,14 @@ def find_group(xtal, g):
         opposite = tuple(-x for x in new)
         if opposite in found:
             fixed = True
+            if new == tuple(g):  # V[-g] = f V[g], and also its conjugate
+                allowed = -float(np.degrees(np.angle(found[opposite][0]))) / 2
         else:
             found[opposite] = (np.conj(f), True)
     return Group(tuple(int(x) for x in g), np.array(list(found)),
                  np.array([f for f, _ in found.values()]),
-                 np.array([m for _, m in found.values()]), fixed)
+                 np.array([m for _, m in found.values()]), fixed,
+                 allowed_phase=allowed)
 
 
 def coefficients(xtal, basis, rc, hkl):
@@ -115,7 +121,10 @@ def choose_groups(xtal, basis, rc):
     """
     The structure factors to refine: rc.ug_list, or the first rc.no_of_ugs in
     order of |g| of those at right angles to the beam (all of them for cRED
-    data).  The ones with small |g| depend most on the bonding.  Values start at those of the structure.
+    data).  The ones with small |g| depend most on the bonding.
+    Values start at those of the structure.  If that is zero, as for 222 in
+    diamond, the phase is the one that the symmetry allows, and the amplitude
+    can become negative.
     """
     px.reference_frames(xtal, pc.Cell(), rc)
     if len(rc.ug_list):
@@ -134,6 +143,8 @@ def choose_groups(xtal, basis, rc):
     for group, value in zip(groups, v):
         group.amplitude = float(abs(value))
         group.phase = float(np.degrees(np.angle(value)))
+        if abs(value) < ABSENT:
+            group.amplitude, group.phase = 0.0, group.allowed_phase
     return groups
 
 
@@ -205,7 +216,11 @@ def compare(here):
     # a reflection with a very small amplitude can change sign, + 180 degrees
     refined = np.array([g.amplitude * np.exp(1j * np.radians(g.phase))
                         for g in groups])
-    change = np.degrees(np.angle(refined * np.conj(model)))
+    # one that is zero in the model is compared with the phase it can have
+    start = np.array([v if abs(v) >= ABSENT else
+                      np.exp(1j * np.radians(g.allowed_phase))
+                      for v, g in zip(model, groups)])
+    change = np.degrees(np.angle(refined * np.conj(start)))
     types, vec = rc.refined_variable_type, rc.atom_refine_vec
     numbers = [[next((i for i in range(rc.n_variables) if types[i] == typ
                       and vec[i] == k), None) for k in range(n)]
@@ -231,11 +246,11 @@ def compare(here):
                 [xtal.ar_vec_m, xtal.br_vec_m, xtal.cr_vec_m])) / (2 * np.pi)),
             amplitude=abs(refined[k]), sigma=rc.refined_variable_sigma[i],
             model=abs(model[k]), neutral=abs(neutral[k]),
-            phase=float(np.degrees(np.angle(model[k])) + change[k]),
+            phase=float(np.degrees(np.angle(start[k])) + change[k]),
             phase_change=float(change[k]),
             phase_sigma=float(np.sqrt(max(cov[k, k], 0))),
             fixed_phase=g.fixed_phase,
-            value=abs(refined[k]) * model[k] / (abs(model[k]) + 1e-30)
+            value=abs(refined[k]) * start[k] / abs(start[k])
             * np.exp(1j * np.radians(change[k]))))
     return result
 

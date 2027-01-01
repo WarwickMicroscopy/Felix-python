@@ -19,6 +19,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 from scipy.constants import c, h, e, m_e, angstrom
+from scipy.linalg import null_space
 from scipy.ndimage import binary_dilation, convolve1d, map_coordinates
 from scipy.optimize import minimize_scalar
 from scipy.special import ive, jv
@@ -637,27 +638,43 @@ def set_distortion_terms(cbed, rc):
     simply the sum of the squares of the coefficients.  In addition there can
     be a displacement proportional to g (cbed.g_xy).
 
-    A change of lattice parameter, voltage or convergence angle looks just
-    like a magnification, so when one of these is refined the terms linear
-    in x, y and g are left out.
+    A change of convergence angle or voltage looks just like a magnification,
+    the same along x and y, so when one of these is refined the magnification
+    is left out.  Rotation, unequal stretch and the displacement proportional
+    to g stay.  Lattice parameters can imitate most terms linear in x, y and
+    g, and when they are refined all of these are left out.
+
+    cbed.allowed [all terms, n_coefficients] has the combinations that are
+    left, orthonormal, or None = all of them.
     """
     n = cbed.lacbed_expt.shape[0]
     x = (np.arange(n) + 0.5) * 2 / n - 1
     y, x = np.meshgrid(x, x, indexing='ij')
-    scale_refined = np.any(np.isin(rc.refined_variable_type, (30, 31, 32, 33, 34, 35,
-                                                             40, 41)))
+    lattice_refined = np.any(np.isin(rc.refined_variable_type,
+                                     (30, 31, 32, 33, 34, 35)))
+    scale_refined = np.any(np.isin(rc.refined_variable_type, (40, 41)))
     poly = [x**i * y**(k-i) for k in range(4) for i in range(k+1)]
     q, _ = np.linalg.qr(np.array(poly).reshape(len(poly), -1).T)
     terms = q.T.reshape(-1, n, n) * n
-    cbed.terms = np.delete(terms, (1, 2), axis=0) if scale_refined else terms
-    cbed.use_g_shift = not scale_refined
+    cbed.terms = np.delete(terms, (1, 2), axis=0) if lattice_refined else terms
+    cbed.use_g_shift = not lattice_refined
     n_coefficients = 2 * len(cbed.terms) + 4 * cbed.use_g_shift
+    cbed.allowed = None
+    if scale_refined and not lattice_refined:
+        # the displacement (y, x), written as coefficients of the terms
+        magnification = np.zeros(n_coefficients)
+        magnification[:2*len(terms)] = np.ravel(
+            [np.tensordot(terms, v, 2) for v in (y, x)])
+        cbed.allowed = null_space(magnification[None])
+        n_coefficients -= 1
     if cbed.distortion is None or len(cbed.distortion) != n_coefficients:
         cbed.distortion = np.zeros(n_coefficients)
 
 
 def displacement(cbed, coefficients, j):
     """displacement (rows, columns) of pattern j in unbinned pixels"""
+    if cbed.allowed is not None:
+        coefficients = cbed.allowed @ coefficients
     n = len(cbed.terms)
     u = np.array([np.tensordot(coefficients[:n], cbed.terms, 1),
                   np.tensordot(coefficients[n:2*n], cbed.terms, 1)])
@@ -880,10 +897,13 @@ def normal_equations(cbed, rc, sim, derivatives, tiles=None):
                 / (2 * d * rc.image_binning)
                 for step in (np.array([[[d]], [[0]]]), np.array([[[0]], [[d]]]))]
             terms = cbed.terms[:, ok]
-            columns += list(g_y * terms) + list(g_x * terms)
+            shape = list(g_y * terms) + list(g_x * terms)
             if cbed.use_g_shift:
                 qx, qy = cbed.g_xy[j]
-                columns += [g_y*qx, g_y*qy, g_x*qx, g_x*qy]
+                shape += [g_y*qx, g_y*qy, g_x*qx, g_x*qy]
+            if cbed.allowed is not None:
+                shape = cbed.allowed.T @ np.array(shape)
+            columns += list(shape)
         if rc.common_scale:
             columns = without_background(
                 cbed, np.array(columns) * common / size_ex, j)

@@ -1166,6 +1166,51 @@ def test_derivatives_of_the_figure_of_merit(make):
         assert np.isclose(-total[i], slope, rtol=0.05), i
 
 
+def test_distortion_with_a_convergence_angle(make):
+    """
+    only the magnification is left out when the convergence angle is refined,
+    so a rotated and stretched pattern doesn't change the result
+    """
+    settings = {**SETTINGS, 'refine_mode': 'BH', 'distortion_sigma': 10.}
+    correct = [0, 0.512, 0.6]
+    data = simulated_experiment(make, correct, **settings)
+    y, x = np.meshgrid(*[np.linspace(-1, 1, data.shape[0])] * 2, indexing='ij')
+    u = np.array([0.4*x + 0.3*y, -0.4*y - 0.3*x])
+    data = np.stack([sim.move(data[:, :, j], u)
+                     for j in range(data.shape[2])], axis=2)
+    here = make(initial_thickness=533.0, **settings)
+    cbed, rc = here[5:]
+    sim.simulate(*here)
+    cbed.lacbed_expt_raw = data
+    sim.start_refinement(here)
+    n = len(cbed.distortion)
+    assert n == 2 * len(cbed.terms) + 4 - 1
+    # no combination contains the magnification, and all are independent
+    cbed.g_xy, g_xy = np.zeros_like(cbed.g_xy), cbed.g_xy
+    for k in range(n):
+        v = sim.displacement(cbed, np.eye(n)[k], 0)
+        assert abs(np.sum(v[0] * y + v[1] * x)) < 1e-8 * v[0].size
+    cbed.g_xy = g_xy
+    assert np.allclose(cbed.allowed.T @ cbed.allowed, np.eye(n))
+    sim.refine_together(here)
+    assert np.allclose(rc.best_var, correct, atol=0.003)
+    found = sim.displacement(cbed, rc.best_distortion, 0)
+    assert np.sum(found * u) / np.sum(u * u) > 0.9
+    # and all of it with fixed angles, or with a lattice parameter
+    for types, size in (([20], 24), ([20, 30], 16), ([40, 30], 16), ([41], 23)):
+        rc.refined_variable_type = np.array(types)
+        cbed.distortion = None
+        sim.set_distortion_terms(cbed, rc)
+        assert len(cbed.distortion) == size
+
+
+def test_no_distortion_by_mistake(make):
+    """distortion_sigma = 0 is refused, correlation_type 1 is for that"""
+    with pytest.raises(ValueError, match="correlation_type 1"):
+        make(refine_mode='B', distortion_sigma=0.)
+    make(refine_mode='B', distortion_sigma=0., correlation_type=1)
+
+
 def test_stages_checks_and_report(make, tmp_path, monkeypatch):
     """a whole refinement as in felixrefine.py, with every check"""
     correct = [0, 0.512, 0.6, 0.6]
@@ -1287,6 +1332,31 @@ def test_equivalent_structure_factors(name, cell):
     # inversion, or a 2-fold axis or mirror for some, fixes the phases
     if name in ("P 1", "P n m a", "P 21/c"):
         assert all(g.fixed_phase == (name != "P 1") for g in groups)
+
+
+def test_phase_of_an_absent_reflection():
+    """222 of diamond is zero for spherical atoms, the symmetry sets its phase"""
+    xtal, basis, rc = structure("F d -3 m:1", (3.567,) * 3, [(6, (0, 0, 0), 0.14)])
+    rc.ug_list = [[1, 1, 1], [2, 2, 2], [2, 2, 0]]
+    groups = pot.choose_groups(xtal, basis, rc)
+    assert groups[1].hkl == (2, 2, 2) and groups[1].amplitude == 0
+    assert abs(abs(groups[1].phase) - 90) < 1e-6  # 1/8 1/8 1/8 is a centre
+    for g in (groups[0], groups[2]):  # the others are as the symmetry says
+        turn = (g.phase - g.allowed_phase) / 180
+        assert g.amplitude > 1 and abs(turn - round(turn)) < 1e-6
+    # electrons in the middle of each bond
+    for a in (0.3, -0.3):
+        groups[1].amplitude = a
+        hkl = groups[1].members
+        v = pot.apply_groups(groups, hkl, np.zeros(len(hkl), complex), 1)
+        assert np.allclose(np.conj(v), [v[hkl.tolist().index((-g).tolist())]
+                                        for g in hkl])
+        xtal.structure_factors = groups
+        rc.refined_variable_type = np.array([10, 10, 10])
+        rc.atom_refine_vec, rc.n_variables = [0, 1, 2], 3
+        rc.refined_variable_sigma, rc.covariance = np.full(3, 0.01), np.eye(3)
+        row = pot.compare((xtal, basis, None, None, None, None, rc))[1]
+        assert np.isclose(row["value"], a * np.exp(1j * np.radians(groups[1].phase)))
 
 
 def test_potential_maps(tmp_path):

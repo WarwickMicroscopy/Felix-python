@@ -302,6 +302,8 @@ In `output_folder`, in a folder with the name of the material:
 5. **Comparison.** The figure of merit is the mean over all patterns of (1 − correlation), 0 % is
    perfect. With `common_scale = 1` all patterns have the same intensity scale, so their relative
    intensities count too. One smooth distortion, the same for all patterns, is allowed at a cost.
+   Its magnification is left out when the convergence angle or voltage is refined, since these look the
+   same, and all terms linear in position and **g** when a lattice parameter is refined.
 6. **Refinement** is Levenberg–Marquardt least squares for all variables, the
    thickness and the distortion together. The derivatives need one simulation for each variable,
    and are corrected after each step (Broyden) rather than calculated again.

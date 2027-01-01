@@ -281,6 +281,9 @@ def read_inputs(path):
                     "correlation_type must be 4 (one smooth distortion for all "
                     "patterns) or 1 (none).  Types 0, 2, 3, 5 and 6 no longer "
                     "exist")
+            if rc.correlation_type == 4 and not rc.distortion_sigma > 0:
+                raise ValueError("distortion_sigma must be more than 0.  Use "
+                                 "correlation_type 1 for no distortion")
             print(f"  Using {names[rc.correlation_type]}")
     if not rc.ecp:
         print(f"{rc.n_thickness} thicknesses: "

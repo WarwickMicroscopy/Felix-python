@@ -366,6 +366,7 @@ class Cbed:
     background: list | None = None
     g_xy: NDArray[np.floating] | None = None  # g/rms(g) for each pattern
     use_g_shift: bool = True
+    allowed: NDArray[np.floating] | None = None  # see set_distortion_terms
 
 
 # ----------------------------------------------------------------------------
