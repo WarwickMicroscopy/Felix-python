@@ -443,7 +443,7 @@ def compare_pages(pdf, here):
     per_page, across = 16, 2
     for first in range(0, len(used), per_page):
         fig = Figure(figsize=A4)
-        fig.text(0.06, 0.96, "Experiment, simulation, difference", size=16,
+        fig.text(0.06, 0.96, rc.set_name + "Experiment, simulation, difference", size=16,
                  weight='bold', color=INK)
         fig.text(0.06, 0.945, "The first two on the same scale. Difference: "
                  "+/- one standard deviation of the pattern, red = experiment "
@@ -473,14 +473,15 @@ def specific_pages(pdf, here):
     bloch, cbed, rc = here[4:]
     names, _ = st.variable_names(here[1], rc)
     per_page, across = 9, 6
-    for first in range(0, len(names), per_page):
+    mine = [i for i in range(len(names)) if rc.applies(i)]
+    for first in range(0, len(mine), per_page):
         fig = Figure(figsize=A4)
-        fig.text(0.06, 0.96, "Where the information is", size=16,
+        fig.text(0.06, 0.96, rc.set_name + "Where the information is", size=16,
                  weight='bold', color=INK)
         fig.text(0.06, 0.945, "The change of the patterns that is specific to "
                  "each variable, in the patterns where it is largest", size=8,
                  color=GREY)
-        for row, i in enumerate(range(first, min(first + per_page, len(names)))):
+        for row, i in enumerate(mine[first:first + per_page]):
             weight = np.sqrt(np.sum(cbed.lacbed_sig[i]**2, axis=(0, 1)))
             y = 0.925 - 0.1 * row
             fig.text(0.06, y, f"{names[i]}: {100*rc.specific[i]:.0f} % specific",
@@ -716,6 +717,38 @@ def cred_joint_summary(page, here, sets, seconds):
         if cred_mosaic_rows(data):
             page.table((f"Data set {h[6].data_number}", ""), cred_mosaic_rows(data),
                        (0.45, 0.39))
+    result_tables(page, here)
+
+
+def joint_summary(page, here, parts, seconds):
+    """first page for several sets of LACBED patterns refined together"""
+    xtal, rc = here[0], here[6]
+    page.new(f"{xtal.chemical_formula}: joint refinement report")
+    page.text(f"{time.strftime('%d %B %Y, %H:%M')}.  Felix {px.get_git()[:8]}.  "
+              f"{seconds/60:.1f} minutes, {rc.iter_count} simulations.", 8, GREY)
+    page.text(rc.path, 8, GREY)
+    rows = []
+    for h in parts:
+        own = h[6]
+        page.text(f"{own.data_number}: {own.data_folder}", 8, GREY)
+        rows.append((own.data_number, px_vector(own.incident_beam_direction),
+                     np.count_nonzero(h[5].weight),
+                     f"{100*own.misfit_final:.3f} %", f"{100*own.best_fit:.3f} %",
+                     f"{own.refined_thickness/10:.2f} +/- "
+                     f"{own.thickness_sigma/10:.2f} nm",
+                     f"{own.convergence_angle:.4f}", f"{own.blur_radius:.2f}",
+                     f"{np.linalg.norm(own.best_distortion):.2f}"
+                     if own.best_distortion is not None else "none"))
+    page.table(("data set", "beam", "patterns", "merit", "all pixels", "thickness",
+                "convergence", "blur", "distortion"), rows,
+               (0.08, 0.10, 0.08, 0.09, 0.09, 0.15, 0.10, 0.07, 0.09))
+    page.text(f"Figure of merit for all patterns: {100*rc.misfit_final:.3f} %. Space "
+              f"group {xtal.space_group}, number {xtal.space_group_number}. "
+              "Convergence angle in 1/\u00c5, blur and distortion in pixels."
+              + (" The structure below is for data set 1, the others are in their "
+                 ".cif." if any(rc.variable_data[i] and 22 <= t <= 28 for i, t in
+                                enumerate(rc.refined_variable_type)) else ""),
+              8, GREY)
     result_tables(page, here)
 
 
@@ -979,8 +1012,11 @@ def write_cred_report(here, sets, seconds):
     return path
 
 
-def write_report(here, seconds):
-    """writes *_report.pdf in the folder with the results"""
+def write_report(here, seconds, parts=None):
+    """
+    writes *_report.pdf in the folder with the results.  parts : several data
+    sets, see joint.run
+    """
     xtal, rc = here[0], here[6]
     name, folder = sim.output_names(xtal, rc)
     os.makedirs(folder, exist_ok=True)
@@ -988,24 +1024,18 @@ def write_report(here, seconds):
     try:
         with PdfPages(path) as pdf:
             page = Pages(pdf)
-            summary(page, here, seconds)
+            if parts:
+                joint_summary(page, here, parts, seconds)
+            else:
+                summary(page, here, seconds)
             stages_page(page, here)
-            if rc.thickness_scan or rc.thickness_final:
-                thickness_page(page, here)
-            patterns_page(page, here)
-            if rc.correlation is not None and rc.n_variables > 1:
+            if parts and rc.correlation is not None and rc.n_variables > 1:
                 correlation_page(page, here)
-            if xtal.structure_factors:
-                structure_factor_page(page, here)
+            for h in parts or [here]:
                 page.close()
-                potential_pages(pdf, here)
-                page.new("Distortion of the patterns")
-            distortion_graph(page, here)
-            if rc.check_results:
-                checks_page(page, here)
-            page.close()
-            compare_pages(pdf, here)
-            specific_pages(pdf, here)
+                page.prefix = h[6].set_name
+                pattern_report(pdf, page, h)
+            page.prefix = ""
             settings_page(page, rc)
             page.close()
     except PermissionError:
@@ -1013,3 +1043,24 @@ def write_report(here, seconds):
         return None
     print(f"Report saved in {path}")
     return path
+
+
+def pattern_report(pdf, page, here):
+    """the pages about one set of LACBED patterns"""
+    xtal, rc = here[0], here[6]
+    if rc.thickness_scan or rc.thickness_final:
+        thickness_page(page, here)
+    patterns_page(page, here)
+    if rc.correlation is not None and rc.n_variables > 1 and not rc.data_number:
+        correlation_page(page, here)
+    if xtal.structure_factors:
+        structure_factor_page(page, here)
+        page.close()
+        potential_pages(pdf, here)
+        page.new("Distortion of the patterns")
+    distortion_graph(page, here)
+    if rc.check_results:
+        checks_page(page, here)
+    page.close()
+    compare_pages(pdf, here)
+    specific_pages(pdf, here)

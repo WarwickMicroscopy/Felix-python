@@ -21,7 +21,6 @@ Coordinates: x is the rotation axis and the beam travels along -z, as in PETS.
 A reflection g satisfies the Bragg condition when g_z = g^2/2K.  Vectors
 include 2 pi, as everywhere in Felix.  Frames are counted from 0.
 """
-import copy
 import os
 import re
 import time
@@ -32,6 +31,7 @@ from scipy import sparse
 from scipy.optimize import minimize
 from scipy.signal import lfilter
 from scipy.special import jv
+from pylix_modules import joint
 from pylix_modules import pylix as px
 from pylix_modules import potential as pot
 from pylix_modules import report
@@ -47,10 +47,6 @@ SLOWEST = 0.15  # see crossing_speed, slower reflections are not refined
 TILTS = (0.0, 0.6, 1.5, 3.5, 9.0)
 UNSTEADY = 0.05  # scatter of the angular steps, more is noise, see steady_angles
 WIDEST = 0.5  # degrees, limit for the mosaic and bending in blur_matrix
-# settings that can be a list with one value for each data set, see data_settings
-FOR_EACH = ("cred_file", "cred_profiles", "cred_frames", "pixel_size",
-            "beam_centre", "spot_radius", "cred_resolution", "initial_thickness",
-            "final_thickness", "delta_thickness", "thickness_spread", "beam_spread")
 WORKERS = max((os.cpu_count() or 2) // 2, 1)
 
 
@@ -118,58 +114,6 @@ class Rotation:
 # ---------------------------------------------------------------------------
 # input
 # ---------------------------------------------------------------------------
-def data_settings(rc):
-    """
-    Several data sets of the same material, to refine together: rc.cred_file is
-    a list, and the other settings in FOR_EACH can be lists too.  Makes
-    rc.data_sets, the settings of each data set, and leaves those of the first in
-    rc.
-    """
-    if not isinstance(rc.cred_file, (list, tuple)):
-        return
-    n = len(rc.cred_file)
-    if n == 0:
-        raise ValueError("cred_file is an empty list")
-    rc.data_sets = [{} for _ in range(n)]
-    for name in FOR_EACH:
-        value = getattr(rc, name)
-        several = isinstance(value, (list, tuple))
-        if name == "beam_centre":  # one of them is already a pair
-            several = isinstance(value[0], (list, tuple))
-        if several and len(value) != n:
-            raise ValueError(f"{name} in felix.inp has {len(value)} values, but there "
-                             f"are {n} data sets in cred_file")
-        for k, settings in enumerate(rc.data_sets):
-            settings[name] = value[k] if several else value
-    rc.update_from_dict(rc.data_sets[0])
-    if n == 1:
-        rc.data_sets = None
-
-
-def separate(here):
-    """
-    For each data set its own copy of everything, with its own settings.  The
-    results of a refinement are the same, except what each data set has on its
-    own.  With only one there is no copy.
-    """
-    rc = here[6]
-    if rc.data_sets is None:
-        return [here]
-    result = []
-    for k, settings in enumerate(rc.data_sets):
-        mine = copy.copy(rc)  # the list of warnings is the same one
-        mine.update_from_dict(settings)
-        mine.data_number = k + 1
-        sim.set_thickness(mine)
-        result.append((*(copy.deepcopy(x) for x in here[:6]), mine))
-    return result
-
-
-def set_name(rc):
-    """to start a message with, if there are several data sets"""
-    return f"Data set {rc.data_number}: " if rc.data_number else ""
-
-
 def read_pets(path):
     """
     Reads a .cif_pets file.  Returns a dictionary with
@@ -1543,7 +1487,7 @@ def start_refinement(here, data):
         print(f"  Best thickness {rc.thickness[rc.best_t]/10:.1f} nm, figure "
               f"of merit {100*foms.mean(axis=1)[rc.best_t]:.2f}%")
         if rc.best_t in (0, len(rc.thickness) - 1):
-            text = set_name(rc) + "The best thickness, " \
+            text = rc.set_name + "The best thickness, " \
                 f"{rc.thickness[rc.best_t]/10:g} nm, is at " \
                 "the end of the range. Change initial_thickness or final_thickness"
             print(f"  ***{text}***")
@@ -1646,34 +1590,11 @@ def start_together(here, sets):
     variables are those in here, and displacement parameters can have a
     different value for each data set.
     """
-    xtal, basis, _, _, _, cbed, rc = here
-    values = np.array(rc.refined_variable, dtype=float)
-    for h, _ in sets:
-        mine = h[6]
-        for name in ("refine_mode", "scatter_factor_method", "n_variables",
-                     "refined_variable_type", "refined_variable_scale",
-                     "atom_refine_flag", "atom_refine_vec", "variable_data",
-                     "structure_factor_names", "neutral_atom", "neutral_group",
-                     "exchange"):
-            setattr(mine, name, getattr(rc, name))
-        h[0].structure_factors = copy.deepcopy(xtal.structure_factors)
-        h[1].multiplicity = basis.multiplicity
-        if rc.stages:  # continue from the stage before
-            mine.thickness, mine.n_thickness = np.array([mine.refined_thickness]), 1
-            h[4].strong_beam_indices = None
-        for i, typ in enumerate(rc.refined_variable_type):
-            if rc.variable_data[i] == mine.data_number:
-                j = rc.atom_refine_flag[i]
-                values[i] = px.equivalent_b(h[0], h[1].u_aniso)[j] if typ == 22 \
-                    else h[1].u_aniso[j][((0, 0), (1, 1), (2, 2), (0, 1), (0, 2),
-                                          (1, 2))[typ - 23]]
+    cbed, rc = here[5:]
+    joint.share_variables(here, [h for h, _ in sets])
     for h, data in sets:
         print(f"Data set {h[6].data_number}")
-        h[6].refined_variable = np.copy(values)
-        sim.update_variables(h[0], h[1], h[6])
         start_refinement(h, data)
-    rc.refined_variable = values
-    sim.update_variables(xtal, basis, rc)
     rc.fit_log, rc.param_log, rc.best_fit, rc.best_t = [], [], np.inf, 0
     n = sum(len(data.hkl) for _, data in sets)
     cbed.weight = np.full(n, 1 / n)
@@ -1951,7 +1872,7 @@ def check_beams(here, data):
           f"by {100*r:.2f}% (R factor)")
     if r > 0.01:
         rc.warnings.append(
-            set_name(rc) + f"There are too few beams: with {number} the simulation changes by "
+            rc.set_name + f"There are too few beams: with {number} the simulation changes by "
             f"{100*r:.1f}% (R factor). Increase min_strong_beams or g_limit")
     return r
 
@@ -2137,7 +2058,7 @@ def run(here):
     """
     xtal, basis, rc = here[0], here[1], here[6]
     start, sets = time.time(), []
-    for h in separate(here):
+    for h in joint.separate(here):
         if rc.data_sets:
             print("-------------------------------")
             print(f"Data set {h[6].data_number} of {len(rc.data_sets)}: "
@@ -2162,14 +2083,7 @@ def run(here):
         pot.save_maps(here)
     for (h, data), scan in zip(sets, scans):
         if rc.data_sets:
-            print("-------------------------------")
-            print(f"Data set {h[6].data_number}")
-            h[6].stages, h[6].charge_sigma = rc.stages, rc.charge_sigma
-            st.keep_result(h[6])
-            h[6].misfit_final = h[6].pattern_fom.mean()
-            name, folder = sim.output_names(h[0], h[6])
-            px.write_cif(os.path.join(folder, name + "_refined.cif"), h[0], h[1],
-                         h[6])
+            joint.keep_structure(here, h)
         finish(h, data, scan)
     report.write_cred_report(here, sets, time.time() - start)
     return result

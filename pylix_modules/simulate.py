@@ -478,12 +478,13 @@ def find_experiment(rc):
     """
     size = 2 * rc.image_radius
     folder = None
-    for path, folders, _ in os.walk(rc.path):
+    for path, folders, _ in os.walk(os.path.join(rc.path, rc.data_folder)):
         for name in folders:
             if re.fullmatch(rf"dm3_{size}x{size}", name.lower()):
                 folder = folder or os.path.join(path, name)
     if folder is None:
-        raise ValueError(f"Experimental images DM3_{size}x{size} not found")
+        raise ValueError(f"{rc.set_name}Experimental images DM3_{size}x{size} "
+                         "not found")
     files = sorted(f for f in os.listdir(folder) if f.lower().endswith('.dm3'))
     materials = {re.split(r"_[+-]\d", f)[0] for f in files}
     if len(materials) > 1:
@@ -1018,6 +1019,18 @@ def figure_of_merit(bloch, cbed, rc):
 # ---------------------------------------------------------------------------
 # refinement
 # ---------------------------------------------------------------------------
+def own_types(rc):
+    """
+    types of the variables that are different for each data set, if there are
+    several.  The voltage is, if felix.inp has one for each.
+    """
+    if rc.data_sets is None:
+        return ()
+    voltages = {s["accelerating_voltage_kv"] for s in rc.data_sets}
+    return (*(range(22, 29) if rc.separate_b else ()), 40, 42, 43, 44,
+            *((41,) if len(voltages) > 1 else ()))
+
+
 def variable_message(vtype):
     """Map variable type -> message string."""
     return variable_format[vtype][0]
@@ -1340,7 +1353,8 @@ def final_simulation(here, scan):
               f"pixels (rms), {100*distortion_cost(cbed, rc):.3f}% of the "
               "figure of merit")
     for i in range(rc.n_variables):
-        print_current_var(xtal, basis, rc, i)
+        if rc.applies(i):
+            print_current_var(xtal, basis, rc, i)
 
 
 THICKNESS_STEP = 5.0  # Angstroms, for the derivative
@@ -1368,7 +1382,7 @@ def find_derivatives(here, values, t, start, show=False):
     basis, rc = here[1], here[6]
     raw = np.zeros((len(values) + 1, *start.shape))
     for i in range(len(values)):
-        if rc.refined_variable_type[i] in (42, 43, 44):
+        if rc.refined_variable_type[i] in (42, 43, 44) or not rc.applies(i):
             continue
         if show:
             print(f"  Finding derivative, variable {i+1} of {len(values)}: "
@@ -1392,10 +1406,11 @@ def easy_derivatives(rc, raw, sims):
     that for the blur
     """
     raw[-1] = (sims[2] - sims[0]) / (2 * THICKNESS_STEP)
-    for i in np.flatnonzero(np.isin(rc.refined_variable_type, (42, 43))):
+    mine = np.array([rc.applies(i) for i in range(len(raw) - 1)], dtype=bool)
+    for i in np.flatnonzero(mine & np.isin(rc.refined_variable_type, (42, 43))):
         where = pixel_positions(raw.shape[1])[rc.refined_variable_type[i] - 42]
         raw[i] = raw[-1] * where[:, :, None]
-    for i in np.flatnonzero(rc.refined_variable_type == 44):
+    for i in np.flatnonzero(mine & (rc.refined_variable_type == 44)):
         raw[i] = blur_derivative(rc, sims[1])
 
 
@@ -1442,7 +1457,7 @@ def equations(cbed, rc, moved, raw, shape, tiles=None):
     return matrix, total, vector
 
 
-def pattern_parts(cbed, n_variables):
+def pattern_parts(cbed, n_variables, n_patterns=None):
     """
     Numbers of the parts of a pattern that count as separate measurements for
     the uncertainties, None = whole patterns.
@@ -1450,8 +1465,9 @@ def pattern_parts(cbed, n_variables):
     Whole patterns are the safest, since errors of the model extend over a
     pattern.  But with n of them no more than n-1 combinations of variables
     have a scatter, so for many variables each is cut into 4 x 4 parts.
+    n_patterns : if it is not the number in cbed, for several data sets
     """
-    if n_variables < np.count_nonzero(cbed.weight) / 3:
+    if n_variables < (n_patterns or np.count_nonzero(cbed.weight)) / 3:
         return None
     n = cbed.lacbed_expt.shape[0]
     k = np.arange(n) * 4 // n
@@ -1521,7 +1537,116 @@ def better_stretch(stretch, gain, step, matrix, total):
     return float(np.clip(best, 1.0, min(2 * stretch, 8.0)))
 
 
-def refine_together(here, max_cycles=30):
+class PatternSet:
+    """
+    One set of LACBED patterns in refine_together, with its own thickness t,
+    distortion shape and simulations.  share is its fraction of all patterns,
+    and place the position of its own derivatives (variables, thickness) and
+    distortion in the list of all parameters.
+    """
+
+    def __init__(self, here, share):
+        bloch, cbed, rc = here[4:]
+        self.here, self.share, self.place = here, share, None
+        if rc.correlation_type != 4:
+            cbed.distortion = np.zeros(0)
+        self.mine = np.array([rc.applies(i) for i in range(rc.n_variables)])
+        sim_fom(*here, rc.refined_variable)
+        self.two_sets = rc.accurate_beams > rc.min_strong_beams
+        self.few, n_few = bloch.strong_beam_indices, bloch.n_beams
+        if self.two_sets:
+            choose_beams(bloch, rc, rc.accurate_beams)
+            print(f"  {n_few} beams for derivatives and {bloch.n_beams} for "
+                  "comparison with experiment")
+        self.many = bloch.strong_beam_indices
+        self.raw = None  # derivatives, before they are moved
+
+    def start(self, values):
+        """the first simulation, at the best thickness"""
+        cbed, rc = self.here[5:]
+        self.t = float(rc.thickness[rc.best_t])
+        self.shape = np.copy(cbed.distortion)
+        self.sims = self.evaluate(values, self.t, self.many)
+        self.result = misfit(cbed, rc, self.sims[1], self.shape)
+
+    def evaluate(self, values, t, beams):
+        """simulations for three thicknesses"""
+        self.here[4].strong_beam_indices = beams
+        return simulate_at(self.here, values, t)
+
+    def find_derivatives(self, values):
+        """of the patterns, for all variables of this data set"""
+        start = self.evaluate(values, self.t, self.few)[1] if self.two_sets \
+            else self.sims[1]
+        self.here[4].strong_beam_indices = self.few
+        self.raw = find_derivatives(self.here, values, self.t, start, show=True)
+
+    def equations(self, values, tiles):
+        """see equations; also finds the derivatives that are easy"""
+        xtal, basis, cbed, rc = self.here[0], self.here[1], *self.here[5:]
+        rc.refined_variable = np.copy(values)
+        update_variables(xtal, basis, rc)  # a step may have been rejected
+        easy_derivatives(rc, self.raw, self.sims)
+        return equations(cbed, rc, self.result[1], self.raw, self.shape, tiles)
+
+    def measurements(self, tiles):
+        """
+        For each row of the vectors: what it measures.  The same pattern of
+        two data sets with the same beam direction has the same name, since
+        most errors of the model are the same in both.
+        """
+        bloch, rc = self.here[4], self.here[6]
+        zone = [tuple(np.round(np.asarray(x, dtype=float), 6))
+                for x in (rc.incident_beam_direction, rc.x_direction)]
+        n = 1 if tiles is None else tiles.max() + 1
+        return [(*zone, tuple(g), k)
+                for g in bloch.hkl_indices[bloch.hkl_output] for k in range(n)]
+
+    def trial(self, values, step):
+        """thickness, distortion, simulations and misfit after a step"""
+        cbed, rc = self.here[5:]
+        own = step[self.place]
+        n_p = len(self.raw)
+        t = max(self.t + own[n_p-1], 2 * THICKNESS_STEP)
+        shape = self.shape + own[n_p:]
+        sims = self.evaluate(values, t, self.many)
+        return t, shape, sims, misfit(cbed, rc, sims[1], shape)
+
+    def accept(self, new, step, sigma):
+        """uses a trial, and corrects the derivatives with it"""
+        k = self.place[:len(self.raw)]
+        # those for variables of other data sets stay zero
+        correct_derivatives(sigma[k], self.raw, np.where(
+            np.append(self.mine, True), step[k], 0), new[2][1] - self.sims[1])
+        self.t, self.shape, self.sims, self.result = new
+
+
+def all_equations(sets, values, size):
+    """
+    Least-squares equations of several data sets together, see equations.  With
+    more than one, patterns that measure the same are added up in the vectors.
+    """
+    n_all = sum(np.count_nonzero(p.here[5].weight) for p in sets)
+    matrix, total = np.zeros((size, size)), np.zeros(size)
+    vectors, names = [], []
+    for p in sets:
+        tiles = pattern_parts(p.here[5], len(values), n_all)
+        one, sum_one, vector = p.equations(values, tiles)
+        matrix[np.ix_(p.place, p.place)] += p.share * one
+        total[p.place] += p.share * sum_one
+        vectors.append(np.zeros((len(vector), size)))
+        vectors[-1][:, p.place] = p.share * vector
+        names += p.measurements(tiles)
+    vector = np.concatenate(vectors)
+    if len(sets) > 1:
+        number = {name: k for k, name in enumerate(dict.fromkeys(names))}
+        added = np.zeros((len(number), size))
+        np.add.at(added, [number[name] for name in names], vector)
+        vector = added
+    return matrix, total, vector[np.any(vector, axis=1)]
+
+
+def refine_together(here, parts=None, max_cycles=30):
     """
     Refines all variables, the thickness and the distortion together by least
     squares (Levenberg-Marquardt) on the difference between simulation and
@@ -1542,51 +1667,66 @@ def refine_together(here, max_cycles=30):
     Uncertainties are found from the scatter between patterns: each pattern
     is one independent measurement, not each pixel, since the errors of
     neighbouring pixels are related.
+
+    parts : for several data sets, here for each of them, see joint.separate.
+    The figure of merit is the mean of all patterns.
     """
-    xtal, basis, cell, hkl, bloch, cbed, rc = here
+    xtal, basis, rc = here[0], here[1], here[6]
     print("All parameters together")
-    if rc.correlation_type != 4:
-        cbed.distortion = np.zeros(0)
+    several = parts is not None
     n_v = rc.n_variables
-    fom = sim_fom(*here, rc.refined_variable)
-    print_values(basis, rc, rc.refined_variable)
-
-    two_sets = rc.accurate_beams > rc.min_strong_beams
-    few, n_few = bloch.strong_beam_indices, bloch.n_beams
-    if two_sets:
-        choose_beams(bloch, rc, rc.accurate_beams)
-        print(f"  {n_few} beams for derivatives and {bloch.n_beams} for "
-              "comparison with experiment")
-    many = bloch.strong_beam_indices
-
-    def evaluate(variables, t, beams=many):
-        bloch.strong_beam_indices = beams
-        return simulate_at(here, variables, t)
-
+    number = [np.count_nonzero(h[5].weight) for h in parts or [here]]
+    sets = [PatternSet(h, n / sum(number)) for h, n in zip(parts or [here],
+                                                           number)]
+    n_t = len(sets)
+    n_p = n_v + n_t  # all thicknesses are in front of the distortions
+    if several:  # the blur may have been found
+        for p in sets:
+            for i in np.flatnonzero(p.mine):
+                if rc.variable_data[i]:
+                    rc.refined_variable[i] = p.here[6].refined_variable[i]
     best = np.copy(rc.refined_variable)
-    t = float(rc.thickness[rc.best_t])
-    shape = np.copy(cbed.distortion)
-    sims = evaluate(best, t)
-    fom, moved, foms = misfit(cbed, rc, sims[1], shape)
-    damping, converged, d_t = 1e-3, False, THICKNESS_STEP
-    stretch = 1.0
-    raw = None  # derivatives, before they are moved
+    print_values(basis, rc, best)
+    size = n_p
+    for k, p in enumerate(sets):
+        p.start(best)
+        p.place = np.concatenate((np.arange(n_v), [n_v + k],
+                                  size + np.arange(len(p.shape))))
+        size += len(p.shape)
+    two_sets = any(p.two_sets for p in sets)
+
+    def figure_of_merit_of(results):
+        return sum(p.share * result[0] for p, result in zip(sets, results))
+
+    def count():
+        """simulations, of all data sets"""
+        if several:
+            rc.iter_count = sum(p.here[6].iter_count for p in sets)
+        return rc.iter_count
+
+    def print_sets():
+        """thickness, and what each data set contributes"""
+        for k, p in enumerate(sets):
+            print((f"  Data set {k+1}: figure of merit {100*p.result[0]:.3f}%,"
+                   " thickness " if several else "  Thickness ")
+                  + f"{p.t/10:.2f} +/- {sigma[n_v+k]/10:.2f} nm")
+
+    fom = figure_of_merit_of([p.result for p in sets])
+    if several:
+        print(f"  Figure of merit of all data sets {100*fom:.3f}%")
+    damping, converged, stretch = 1e-3, False, 1.0
     for cycle in range(max_cycles):
-        fresh = raw is None
+        fresh = sets[0].raw is None
         if fresh:
             fom_fresh, best_fresh = fom, np.copy(best)
             damping = min(damping, 1e-3)
-            start = evaluate(best, t, few)[1] if two_sets else sims[1]
-            bloch.strong_beam_indices = few
-            raw = find_derivatives(here, best, t, start, show=True)
+            for p in sets:
+                if several:
+                    print(f"  Data set {p.here[6].data_number}")
+                p.find_derivatives(best)
         rc.refined_variable = np.copy(best)
-        update_variables(xtal, basis, rc)  # a step may have been rejected
-        easy_derivatives(rc, raw, sims)
-        latest = raw
-        n_p = n_v + 1
-        matrix, total, vector = equations(cbed, rc, moved, raw, shape,
-                                          pattern_parts(cbed, n_v))
-        vector = vector[np.any(vector, axis=1)]
+        update_variables(xtal, basis, rc)
+        matrix, total, vector = all_equations(sets, best, size)
         # uncertainty from the scatter between patterns
         spread = vector - vector.mean(axis=0)
         inverse = np.linalg.pinv(matrix, hermitian=True)
@@ -1597,9 +1737,7 @@ def refine_together(here, max_cycles=30):
         accepted, held = False, []
         for _ in range(6):
             trial, step = limited_step(basis, rc, best, matrix, total, damping,
-                                       held, stretch)
-            t_new = max(t + step[n_v], 2*d_t)
-            shape_new = shape + step[n_p:]
+                                       held, stretch, n_t)
             # Nothing more to gain.  The figure of merit is not enough: when
             # variables are correlated (occupancies of a shared site) it
             # hardly changes, although they are still far from the best values
@@ -1609,18 +1747,18 @@ def refine_together(here, max_cycles=30):
             if small and step @ total - step @ matrix @ step / 2 \
                     < 0.02 * abs(rc.precision):
                 break
-            sims_new = evaluate(trial, t_new)
-            result = misfit(cbed, rc, sims_new[1], shape_new)
-            if result[0] <= fom:
+            new = [p.trial(trial, step) for p in sets]
+            result = figure_of_merit_of([x[3] for x in new])
+            if result <= fom:
                 accepted = True
                 break
-            print(f"  {rc.iter_count:3d}: figure of merit "
-                  f"{100*result[0]:.3f}%, not better")
+            print(f"  {count():3d}: figure of merit "
+                  f"{100*result:.3f}%, not better")
             held = undetermined(rc, sigma)
             if stretch > 1:  # too far
                 stretch = 1.0
                 continue
-            if result[0] - fom < 1e-7:
+            if result - fom < 1e-7:
                 break
             damping = max(damping * 10, 1e-3)
             if not fresh:  # better derivatives rather than a smaller step
@@ -1629,56 +1767,73 @@ def refine_together(here, max_cycles=30):
         fresh = fresh or (fom_fresh - fom < 0.1 * abs(rc.precision) and np.all(
             np.abs(best - best_fresh) < sigma[:n_v]))
         if not accepted and not fresh:
-            raw = None
+            sets[0].raw = None
             continue
+        latest = [p.raw for p in sets]
         if not accepted:
             converged = True
         else:
-            gain, last = fom - result[0], best
+            gain, last = fom - result, best
             stretch = better_stretch(stretch, gain, step, matrix, total)
-            correct_derivatives(sigma[:n_p], raw, step, sims_new[1] - sims[1])
-            best, t, shape, sims = trial, t_new, shape_new, sims_new
-            fom, moved, foms = result
+            for p, x in zip(sets, new):
+                p.accept(x, step, sigma)
+            best, fom = trial, result
             damping = max(damping / 10, 1e-6)
             # finished when the improvement is small and the variables change
             # by less than their uncertainty
             converged = gain < 0.2 * abs(rc.precision) and small
             if converged and not fresh:  # make sure
-                converged, raw = False, None
+                converged, sets[0].raw = False, None
         rc.fit_log.append(fom)
         rc.param_log.append(np.copy(best))
         print("-------------------------------")
-        print(f"Cycle {len(rc.fit_log)-1}, {rc.iter_count} simulations")
+        print(f"Cycle {len(rc.fit_log)-1}, {count()} simulations")
         if accepted:
             print(f"  Figure of merit {100*fom:.3f}%, improvement "
                   f"{100*gain:.4f}%, will stop below "
                   f"{20*abs(rc.precision):.4f}%")
-            print(f"  Thickness {t/10:.2f} +/- {sigma[n_v]/10:.2f} nm")
+            print_sets()
             print_values(basis, rc, best, last, sigma)
         else:
             print(f"  Figure of merit {100*fom:.3f}%, no more improvement")
         if converged and two_sets:  # finish with the accurate derivatives
-            two_sets, few, raw = False, many, None
+            two_sets = False
+            for p in sets:
+                p.two_sets, p.few, p.raw = False, p.many, None
         elif converged:
             break
     else:
         print("  ***Not converged, please start again from these values***")
-    rc.refined_variable_sigma = sigma[:n_v]
-    rc.refined_thickness = t
-    print(f"  Thickness {t/10:.2f} +/- {sigma[n_v]/10:.2f} nm")
+    print_sets()
+    count()
     norm = np.outer(sigma, sigma) + 1e-30
     rc.correlation = (covariance / norm)[:n_v, :n_v]
     if n_v > 1 and (rc.write_flag > 0 or not rc.pdf_report):
         print("  Correlations between the variables:")
         print(np.round(rc.correlation, 2))
-    bloch.strong_beam_indices = many
-    specific_changes(cbed, basis, rc, latest, shape, matrix)
-    rc.best_var, rc.best_fit, rc.pattern_fom = best, fom, foms
-    rc.thickness_sigma = sigma[n_v]
-    cbed.derivatives = latest
-    rc.best_distortion = shape if len(shape) else None
-    rc.refined_variable = np.copy(best)
-    update_variables(xtal, basis, rc)
+    for k, (p, raw) in enumerate(zip(sets, latest)):
+        bloch, cbed, own = p.here[4:]
+        bloch.strong_beam_indices = p.many
+        own.refined_variable_sigma = sigma[:n_v]
+        own.refined_thickness, own.thickness_sigma = p.t, sigma[n_v+k]
+        own.covariance, own.correlation = covariance, rc.correlation
+        specific_changes(cbed, p.here[1], own, raw, p.shape, matrix,
+                         p.place[:len(raw)])
+        own.best_var, own.pattern_fom = np.copy(best), p.result[2]
+        own.best_fit = p.result[0]
+        cbed.derivatives = raw
+        own.best_distortion = p.shape if len(p.shape) else None
+        own.refined_variable = np.copy(best)
+        update_variables(p.here[0], p.here[1], own)
+    if several:  # the structure, and a record for all of them together
+        first = sets[0].here[6]
+        for name in ("refined_variable_sigma", "refined_thickness",
+                     "thickness_sigma", "specific"):
+            setattr(rc, name, getattr(first, name))
+        rc.best_var, rc.best_fit = np.copy(best), fom
+        rc.pattern_fom = np.concatenate([p.result[2] for p in sets])
+        rc.refined_variable = np.copy(best)
+        update_variables(xtal, basis, rc)
     if rc.plot > 0:
         plot_progress(rc)
 
@@ -1744,7 +1899,7 @@ def quick_refit(here, held=(), fresh=False, cycles=8):
     return best, t, fom, foms
 
 
-def specific_changes(cbed, basis, rc, derivatives, shape, matrix):
+def specific_changes(cbed, basis, rc, derivatives, shape, matrix, place=None):
     """
     The part of the change of the patterns, dI/dp, that is specific to each
     variable: what is left when everything that can be imitated by the other
@@ -1755,8 +1910,13 @@ def specific_changes(cbed, basis, rc, derivatives, shape, matrix):
     size of the specific part, compared with the whole change, shows if a
     variable can be found independently of the others.  Images are in
     cbed.lacbed_sig, rc.specific has the fractions.
+
+    With several data sets matrix is the one for all, and place has the position
+    of these derivatives in it.
     """
     n_v, n_p = rc.n_variables, len(derivatives)
+    place = np.arange(n_p) if place is None else place
+    n_p = n_v + len(rc.data_sets or [0])
     inverse = np.linalg.pinv(matrix, hermitian=True)
     size = np.diag(inverse)[:n_v] * np.diag(matrix)[:n_v]
     rc.specific = 1 / np.sqrt(np.maximum(size, 1.0))
@@ -1765,8 +1925,8 @@ def specific_changes(cbed, basis, rc, derivatives, shape, matrix):
     # only the variables and thickness are subtracted from the images
     inverse = np.linalg.pinv(matrix[:n_p, :n_p], hermitian=True)
     cbed.lacbed_sig = np.tensordot(
-        inverse[:n_v] / np.diag(inverse)[:n_v, None], moved, 1)
-    if rc.pdf_report and rc.write_flag == 0:
+        inverse[:n_v, place] / np.diag(inverse)[:n_v, None], moved, 1)
+    if rc.pdf_report and rc.write_flag == 0 or rc.data_number > 1:
         return
     print("  Part of the change that is specific to each variable:")
     for i in range(n_v):

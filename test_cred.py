@@ -13,6 +13,7 @@ import pytest
 from scipy.linalg import expm
 
 import felixrefine as felix
+from pylix_modules import joint
 from pylix_modules import cred
 from pylix_modules import frames as fr
 from pylix_modules import potential as pot
@@ -1194,7 +1195,7 @@ def test_settings_of_several_data_sets(make):
     assert np.allclose(rc.thickness, (100, 150, 200))
     here = make(cred_file=['a', 'b'], initial_thickness=[100.0, 300.0],
                 beam_centre=(1.0, 2.0))
-    sets = cred.separate(here)
+    sets = joint.separate(here)
     assert [h[6].data_number for h in sets] == [1, 2]
     assert sets[1][6].thickness[0] == 300 and sets[1][6].beam_centre == (1.0, 2.0)
     assert sets[1][1] is not here[1] and sets[1][6].warnings is here[6].warnings
@@ -1202,7 +1203,7 @@ def test_settings_of_several_data_sets(make):
         make(cred_file=['a', 'b'], pixel_size=[1.0, 2.0, 3.0])
     here = make(cred_file=['a'])
     assert here[6].data_sets is None and here[6].cred_file == 'a'
-    assert cred.separate(here)[0] is here
+    assert joint.separate(here)[0] is here
 
 
 def two_data_sets(make, tmp_path, **settings):
@@ -1305,7 +1306,7 @@ def test_joint_equations(make, tmp_path):
                 **{**TOGETHER, "initial_thickness": [310.0, 420.0],
                    "final_thickness": [310.0, 420.0]})
     sets = []
-    for h in cred.separate(here):
+    for h in joint.separate(here):
         prepared(h)
         data = cred.load(h[0], h[4], h[6])
         data.select(cred.usable(data))

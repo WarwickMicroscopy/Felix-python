@@ -31,6 +31,7 @@ import traceback
 import numpy as np
 
 # felix modules
+from pylix_modules import joint
 from pylix_modules import pylix as px  # most calculations found here
 from pylix_modules import simulate as sim  # simulation control and output
 from pylix_modules import strategy as st  # variables, stages and checks
@@ -196,7 +197,7 @@ def read_inputs(path):
             "refine_mode X (correlation analysis) no longer exists.  Every "
             "refinement gives the correlations, and the part of the change "
             "of the patterns that is specific to each variable")
-    cred.data_settings(rc)  # several data sets?
+    joint.data_settings(rc)  # several data sets?
     if rc.cred_file:  # the crystal turns, so these can be any directions
         rc.incident_beam_direction, rc.x_direction = [0, 0, 1], [1, 0, 0]
         rc.image_processing = 0
@@ -218,7 +219,7 @@ def read_inputs(path):
         if rc.ecp_accuracy not in (0, 1):
             raise ValueError("ecp_accuracy has to be 0 or 1")
     else:
-        px.read_hkl_file(hkl, os.path.join(path, "felix.hkl"))
+        joint.read_patterns_list(hkl, rc)
     if settings.get('refine_method', 1) != 1:
         print("  refine_method 0 (parabolas) no longer exists, using least squares")
     rc.iter_count = 0  # initialise iteration count
@@ -346,6 +347,9 @@ if __name__ == '__main__':
 
         elif rc.ecp:
             ecp.run(everything)
+
+        elif rc.data_sets:
+            joint.run(everything)
 
         elif 'O' in rc.refine_mode:
             print("*** Beam pool optimisation ***")

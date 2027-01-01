@@ -195,6 +195,9 @@ Each zone axis is blind to something. In a double perovskite with doubled cubic 
 even indices don't depend on the order of the B cations, and hardly on the oxygen coordinate *x* ≈ ¼. Only
 zones with odd reflections, e.g. ⟨110⟩, show them. Sites that a zone can't separate need the same B, `equal_b`.
 
+To refine them together, use `data_folders`, see the [reference](reference.md#several-sets-of-lacbed-patterns). Refine each one
+on its own first: if the structures do not agree within their uncertainties, a joint refinement only hides that.
+
 ### 7. Structure factors: mode `A`
 
 This refines the amplitudes (volts) and phases (degrees) of the structure factors themselves, so

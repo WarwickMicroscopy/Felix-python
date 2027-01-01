@@ -79,7 +79,7 @@ def set_up_variables(xtal, basis, rc):
                                 atoms with this kappa, or the share of each
                                 atom in the charge of a group
     rc.variable_data            the number of the data set, 0 = all of them, see
-                                cred.data_settings
+                                joint.data_settings
     """
     modes = {'A': "Structure Factors", 'B': "Atomic Coordinates", 'C': "Occupancies",
              'D': "Isotropic atomic displacement parameters",
@@ -255,10 +255,10 @@ def set_up_variables(xtal, basis, rc):
 
     rc.structure_factor_names = [" ".join(map(str, g.hkl)) for g in
                                  xtal.structure_factors]
-    # every data set can have its own displacement parameters
-    n_data = len(rc.data_sets or [0]) if rc.separate_b else 1
-    own = [v for v in variables if 22 <= v[1] <= 28] if n_data > 1 else []
-    rc.variable_data = [int(n_data > 1 and 22 <= v[1] <= 28) for v in variables] \
+    # some are different for each data set, the copies are for the others
+    n_data, types = len(rc.data_sets or [0]), sim.own_types(rc)
+    own = [v for v in variables if v[1] in types]
+    rc.variable_data = [int(v[1] in types) for v in variables] \
         + [n for n in range(2, n_data + 1) for _ in own]
     variables += own * (n_data - 1)
     rc.n_variables = len(variables)
@@ -428,6 +428,7 @@ def u_across_beam(xtal, tensors):
 
 def warn(rc, text):
     """prints a warning and keeps it for the report"""
+    text = rc.set_name + text
     print(f"  ***{text}***")
     if text not in rc.warnings:
         rc.warnings.append(text)
@@ -831,8 +832,8 @@ def run_stages(here, start=None, refine=None):
     With several stages, the ones before the first that refines charge (J, K)
     use neutral atoms, to have something to compare the charge with.
 
-    start, refine : for cRED data, what to use instead of sim.start_refinement
-    and sim.refine_together
+    start, refine : for cRED data and for several data sets, what to use instead
+    of sim.start_refinement and sim.refine_together
     """
     patterns = refine is None
     begin, fit = start or sim.start_refinement, refine or sim.refine_together

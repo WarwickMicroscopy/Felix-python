@@ -8,6 +8,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `pylix_modules/pylix.py` | Files, crystallography, scattering factors, structure factors |
 | `pylix_modules/simulate.py` | Simulation, comparison with experiment, refinement, plots |
 | `pylix_modules/strategy.py` | Choice of variables, stages, test of the indices, checks |
+| `pylix_modules/joint.py` | Several data sets, refined together |
 | `pylix_modules/cred.py` | Continuous rotation data: orientation, simulation, refinement |
 | `pylix_modules/frames.py` | Rocking curves from the detector frames of cRED data |
 | `pylix_modules/ecp.py` | Electron channelling patterns |
@@ -24,6 +25,7 @@ Every function is listed. `python -m pytest test_felix.py` checks that this list
 | `docs/code.md` | This file |
 | `combine_results.py` | `python combine_results.py folder1 folder2 ...` compares the structures from several refinements, and tests if they agree, before they are combined |
 | `test_felix.py` | Tests, `python -m pytest test_felix.py`, about 3 minutes |
+| `test_joint.py` | Tests for several sets of LACBED patterns, `python -m pytest test_joint.py`, about 2 minutes |
 | `test_cred.py` | Tests for cRED data, `python -m pytest test_cred.py`, about 3 minutes |
 | `test_ecp.py` | Tests for channelling patterns, `python -m pytest test_ecp.py`, about 1 minute |
 
@@ -214,6 +216,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 
 | Function | What it does |
 |---|---|
+| `own_types` | Types of the variables that are different for each data set |
 | `variable_message` | Text that describes a type of variable |
 | `print_values` | The variables, with their uncertainty and change since the last cycle |
 | `print_current_var` | Prints a variable, with its uncertainty if there is one |
@@ -246,6 +249,8 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `pattern_parts` | Numbers of the parts of a pattern that count as separate measurements for the uncertainties, None = whole patterns |
 | `limited_step` | Least-squares step from the values in start. A variable at its limit that wants to go further is fixed and the others are calculated again without it |
 | `better_stretch` | The factor for the length of the next step. Least squares does not know the second derivatives of the patterns |
+| `PatternSet` | One set of patterns in `refine_together`, with its own thickness, distortion and simulations |
+| `all_equations` | Least-squares equations of several sets of patterns together |
 | `refine_together` | Refines all variables, the thickness and the distortion together by least squares (Levenberg-Marquardt) on the difference between simulation and experiment, see normal\_equations |
 | `undetermined` | Variables that the derivatives say nothing about: the uncertainty is more than the largest step |
 | `quick_refit` | Finds the best values again after something in the model or the data has changed a little, starting from the refined ones and using their derivatives |
@@ -417,6 +422,8 @@ Makes the .pdf. Each page has its own function.
 
 | `cred_mosaic_rows` | Mosaic and bending, for the table on the first page |
 | `cred_summary` | First page for cRED data |
+| `joint_summary` | First page for several sets of LACBED patterns that were refined together |
+| `pattern_report` | The pages about one set of LACBED patterns |
 | `cred_joint_summary` | First page for several data sets that were refined together |
 | `cred_orientation_page` | Corrections of the orientation, and what is left |
 | `cred_match_page` | Observed and calculated amplitudes, and the worst reflections |
@@ -425,6 +432,22 @@ Makes the .pdf. Each page has its own function.
 | `write_curves` | Writes \*\_rocking_curves.pdf, all rocking curves |
 | `cred_thickness_page` | Figure of merit against thickness, for ranges of \|g\| and all reflections |
 | `write_cred_report` | Writes \*\_report.pdf for cRED data |
+
+## `pylix_modules/joint.py`
+
+Several data sets of the same material, LACBED patterns or cRED data, with one structure. The least squares are in
+`sim.refine_together` and `cred.refine`.
+
+| Function | What it does |
+|---|---|
+| `data_settings` | The settings of each data set, from the lists in felix.inp |
+| `read_patterns_list` | Reads felix.hkl, from the folder of the data set if there is one |
+| `separate` | A copy of everything for each data set |
+| `own_value` | The value that a variable has in one data set |
+| `share_variables` | Gives all data sets the variables of a stage |
+| `start_patterns` | `sim.start_refinement` for several sets of LACBED patterns |
+| `keep_structure` | The structure for one data set and its record, after the last stage |
+| `run` | Everything for several sets of LACBED patterns, called by the main program |
 
 ## `pylix_modules/cred.py`
 
@@ -435,9 +458,6 @@ Everything that is different for continuous rotation data. `x` is the rotation a
 | Function | What it does |
 |---|---|
 | `Rotation` | The data: orientation, angle of each frame, reflections and their intensity in each frame |
-| `data_settings` | Several data sets: the settings of each one, from the lists in felix.inp |
-| `separate` | A copy of everything for each data set |
-| `set_name` | The number of the data set, for messages |
 | `steady_angles` | A constant speed, if the angles in the file are noisy |
 | `read_pets` | Reads a .cif\_pets file: unit cell, orientation matrix, wavelength, frames, intensities |
 | `read_profiles` | Reads the rocking curves written by PETS2 |

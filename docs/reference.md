@@ -52,6 +52,34 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `'recover'` | the whole refinement again with simulated data, for which the answer is known | 1 |
 | `'profile'` | keeps one variable at four other values and refines the rest | about 0.5 |
 
+## Several sets of LACBED patterns
+
+One structure can be refined against several sets of patterns, e.g. from different thicknesses or zone axes. Put each in its
+own folder, with its `DM3_{size}x{size}` folder and `felix.hkl` (if this is missing, the one next to `felix.inp` is used):
+
+```
+data_folders = ['thick', 'thin']
+initial_thickness = [800.0, 500.0]
+final_thickness = [1000.0, 700.0]
+```
+
+These settings can have a list with one value for each data set, or one value for all: `initial_thickness`,
+`final_thickness`, `delta_thickness`, `incident_beam_direction`, `x_direction`, `normal`, `convergence_angle`,
+`accelerating_voltage_kv`, `image_radius`, `image_binning`, `blur_radius`, `thickness_gradient`, `background_order`,
+`data_symmetry`, `min_reflection_pool`, `min_strong_beams` and `accurate_beams`. For directions that is a list of lists,
+`incident_beam_direction = [[0, 0, 1], [1, 1, 4]]`.
+
+* **The same for all:** coordinates, occupancies, lattice parameters, kappa and charges, and the voltage unless there is a
+  list of them.
+* **Different for each data set:** thickness and its gradient, distortion, convergence angle, blur, scale and background, and
+  the displacement parameters. Use `separate_b = 0` if all data were taken at the same temperature: then they are the same too.
+
+The figure of merit is the mean for all patterns. For the uncertainties, the same pattern in two data sets with the same beam
+direction counts as one measurement, since most errors of the model are the same in both. So a second thickness makes them
+smaller only if it has different information. Each data set has its own patterns, thickness graph and `*_refined.cif`, with its
+number in the name, and its own pages in the report. The checks in `checks`, mode A (structure factors) and mode O are only for
+one data set. LACBED patterns and cRED data can't be refined together.
+
 ## Continuous rotation data, cRED
 
 For 3D electron diffraction data that were processed with [PETS2](http://pets.fzu.cz/). The structure is refined

@@ -165,6 +165,9 @@ class RunControl:
     background_order = 0  # of the polynomial left free in each pattern, 0-3
     fix_along_beam = 0  # 1: coordinates along the beam are not refined
     thickness_gradient = (0.0, 0.0)  # increase to the top and right edges, A
+    # several data sets together, see joint.py
+    data_folders = []  # LACBED: one folder for each, with patterns and felix.hkl
+    separate_b = 1  # 1: each data set has its own B_iso or U_ij
     # continuous rotation data (cRED), see cred.py
     cred_file = ''  # .cif_pets with the orientation.  '' = LACBED patterns
     cred_profiles = ''  # .dat with rocking curves, '' = use those in cred_file
@@ -184,7 +187,6 @@ class RunControl:
     beam_spread = 0.0  # half width of the range of beam directions, degrees
     thickness_spread = 0.0  # standard deviation / thickness.  0 = one thickness
     plate = 0  # 1: the crystal is a plate with the direction normal
-    separate_b = 1  # 1: with several data sets, each has its own B_iso or U_ij
     plot_curves = ''  # rocking curves of all reflections in this order:
     #                   'frame', 'hkl', 'intensity' or 'misfit'.  '' = no
     # electron channelling patterns, see ecp.py
@@ -204,11 +206,16 @@ class RunControl:
 
     def applies(self, i):
         """
-        With several data sets (cRED), does variable i belong to this one?  The
+        With several data sets, does variable i belong to this one?  The
         structure for all of them together has the B of the first.
         """
         return self.variable_data is None \
             or self.variable_data[i] in (0, self.data_number or 1)
+
+    @property
+    def set_name(self):
+        """to start a message with, if there are several data sets"""
+        return f"Data set {self.data_number}: " if self.data_number else ""
 
 # ----------------------------------------------------------------------------
 # run control variables derived from felix.inp
@@ -250,7 +257,8 @@ class RunControl:
     atom_refine_flag: NDArray[np.integer] | None = None
     atom_refine_vec: NDArray[np.floating] | None = None
     n_variables: int = 0
-    # several cRED data sets, see cred.data_settings
+    # several data sets, see joint.data_settings
+    data_folder: str = ''  # LACBED: with the patterns, '' = the main folder
     data_sets: list | None = None  # the settings of each one
     data_number: int = 0  # from 1, 0 = the only one, or all of them together
     variable_data: list | None = None  # for each variable, 0 = all data sets
