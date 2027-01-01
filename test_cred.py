@@ -1240,7 +1240,9 @@ def test_joint_refinement(make, tmp_path, capsys):
                                   (0.52, 0.4, 0.9)):
         assert abs(value - true) < max(5 * sigma, 0.02 * true)
     assert len(rc.pattern_fom) == sum(len(d.hkl) for d in data)
-    assert np.isclose(rc.pattern_fom.mean(), rc.best_fit)
+    weight = here[5].weight
+    assert np.isclose(weight.sum(), 1)
+    assert np.isclose(weight @ rc.pattern_fom, rc.best_fit)
     assert len(rc.stages) == 2
     # each data set fits as well as on its own
     for n, share in enumerate((slice(0, len(data[0].hkl)),
@@ -1316,7 +1318,7 @@ def test_joint_equations(make, tmp_path):
     values = here[6].refined_variable
     for _, data in sets:  # the simulated curves have no bent part
         data.blur = (0.02, 0.1, 0.3)
-    parts = [cred.Part(h, d, share, values) for (h, d), share in
+    parts = [cred.Part(h, d, values, share) for (h, d), share in
              zip(sets, (0.3, 0.7))]
     parts[0].place = np.array([3, 5, 6, 7, 8])
     parts[1].place = np.array([4, 9, 10, 11])

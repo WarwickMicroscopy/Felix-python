@@ -1537,15 +1537,54 @@ def better_stretch(stretch, gain, step, matrix, total):
     return float(np.clip(best, 1.0, min(2 * stretch, 8.0)))
 
 
+class Shares:
+    """
+    The weights of several data sets in a joint refinement, p.share for each p
+    in sets; their sum is 1.
+
+    A data set counts according to its number of measurements, divided by its
+    misfit (if rc.data_weighting = 1).  This is the usual least-squares weight,
+    1/variance, with the variance found from the fit itself.  With equal weights
+    a bad data set can make the result worse than that of the good one alone.
+
+    The weights have to stay the same while steps are compared, so they only
+    change when the refinement has converged, until they agree with the misfit.
+    """
+    CHANGE, MOST = 0.03, 6  # smallest change, number of times
+
+    def __init__(self, rc, sets, numbers, misfits):
+        self.sets, self.numbers, self.times = sets, np.array(numbers), 0
+        self.fixed = len(sets) == 1 or not rc.data_weighting
+        self.set_to(self.numbers if self.fixed else self.numbers / misfits)
+
+    def set_to(self, weight):
+        for p, share in zip(self.sets, weight / np.sum(weight)):
+            p.share = p.here[6].data_share = float(share)
+        if len(self.sets) > 1:
+            print("  Weights of the data sets: " + ", ".join(
+                f"{100*p.share:.1f}%" for p in self.sets))
+
+    def update(self, misfits):
+        """new weights, returns False if they do not change"""
+        weight = self.numbers / np.maximum(misfits, 1e-12)
+        weight = weight / weight.sum()
+        if self.fixed or self.times == self.MOST or max(
+                abs(w - p.share) for w, p in zip(weight, self.sets)) < self.CHANGE:
+            return False
+        self.times += 1
+        self.set_to(weight)
+        return True
+
+
 class PatternSet:
     """
     One set of LACBED patterns in refine_together, with its own thickness t,
-    distortion shape and simulations.  share is its fraction of all patterns,
+    distortion shape and simulations.  share is its weight, see Shares,
     and place the position of its own derivatives (variables, thickness) and
     distortion in the list of all parameters.
     """
 
-    def __init__(self, here, share):
+    def __init__(self, here, share=1.0):
         bloch, cbed, rc = here[4:]
         self.here, self.share, self.place = here, share, None
         if rc.correlation_type != 4:
@@ -1669,15 +1708,14 @@ def refine_together(here, parts=None, max_cycles=30):
     neighbouring pixels are related.
 
     parts : for several data sets, here for each of them, see joint.separate.
-    The figure of merit is the mean of all patterns.
+    The figure of merit is the mean of all patterns, weighted as in Shares.
     """
     xtal, basis, rc = here[0], here[1], here[6]
     print("All parameters together")
     several = parts is not None
     n_v = rc.n_variables
     number = [np.count_nonzero(h[5].weight) for h in parts or [here]]
-    sets = [PatternSet(h, n / sum(number)) for h, n in zip(parts or [here],
-                                                           number)]
+    sets = [PatternSet(h) for h in parts or [here]]
     n_t = len(sets)
     n_p = n_v + n_t  # all thicknesses are in front of the distortions
     if several:  # the blur may have been found
@@ -1694,6 +1732,7 @@ def refine_together(here, parts=None, max_cycles=30):
                                   size + np.arange(len(p.shape))))
         size += len(p.shape)
     two_sets = any(p.two_sets for p in sets)
+    shares = Shares(rc, sets, number, [p.result[0] for p in sets])
 
     def figure_of_merit_of(results):
         return sum(p.share * result[0] for p, result in zip(sets, results))
@@ -1784,6 +1823,8 @@ def refine_together(here, parts=None, max_cycles=30):
             converged = gain < 0.2 * abs(rc.precision) and small
             if converged and not fresh:  # make sure
                 converged, sets[0].raw = False, None
+                if shares.update([p.result[0] for p in sets]):
+                    fom = figure_of_merit_of([p.result for p in sets])
         rc.fit_log.append(fom)
         rc.param_log.append(np.copy(best))
         print("-------------------------------")
@@ -1800,6 +1841,10 @@ def refine_together(here, parts=None, max_cycles=30):
             two_sets = False
             for p in sets:
                 p.two_sets, p.few, p.raw = False, p.many, None
+        elif converged and shares.update([p.result[0] for p in sets]):
+            # the derivatives are still right
+            fom = fom_fresh = figure_of_merit_of([p.result for p in sets])
+            best_fresh, stretch = np.copy(best), 1.0
         elif converged:
             break
     else:
@@ -1832,6 +1877,7 @@ def refine_together(here, parts=None, max_cycles=30):
             setattr(rc, name, getattr(first, name))
         rc.best_var, rc.best_fit = np.copy(best), fom
         rc.pattern_fom = np.concatenate([p.result[2] for p in sets])
+        here[5].weight = np.concatenate([p.share * p.here[5].weight for p in sets])
         rc.refined_variable = np.copy(best)
         update_variables(xtal, basis, rc)
     if rc.plot > 0:

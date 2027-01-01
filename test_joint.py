@@ -44,7 +44,7 @@ def simulated_sets(make, tmp_path, monkeypatch, b=(0.4, 0.9), z=0.512,
         sim.simulate(*h)
         image = sim.processed_simulation(h[5], rc, 0)
         data.append(np.random.default_rng(k).poisson(
-            np.maximum(image, 0) * noise + 10).astype(float))
+            np.maximum(image, 0) * np.broadcast_to(noise, 2)[k] + 10).astype(float))
 
     def load(bloch, cbed, rc, turn=None, xtal=None):
         cbed.lacbed_expt_raw = np.copy(data[max(rc.data_number - 1, 0)])
@@ -162,6 +162,42 @@ def test_the_same_patterns_twice(make, tmp_path, monkeypatch):
     sigma = one.refined_variable_sigma
     assert np.all(np.abs(one.best_var - two.best_var) < 0.1 * sigma)
     assert np.allclose(sigma, two.refined_variable_sigma, rtol=0.1)
+
+
+@pytest.fixture
+def uneven(make, tmp_path, monkeypatch):
+    """a function that refines good and bad data together"""
+    simulated_sets(make, tmp_path, monkeypatch, noise=(2e4, 100), b=(0.5, 0.5))
+
+    def refine(**settings):
+        here = make(refine_mode='BD', separate_b=0, **{**ZONES, **settings})
+        parts = joint.separate(here)
+        for h in parts:
+            sim.simulate(*h)
+            sim.load_experiment(*h[4:])
+        here[6].stages = []
+        joint.start_patterns(here, parts)
+        sim.refine_together(here, parts)
+        return here, parts
+    return refine
+
+
+def test_weights_of_data_sets(uneven):
+    """noisy patterns count less, and make the result better, not worse"""
+    here, parts = uneven()
+    equal, same = uneven(data_weighting=0)
+    share = np.array([h[6].data_share for h in parts])
+    expected = np.array([np.count_nonzero(h[5].weight) / h[6].best_fit
+                         for h in parts])
+    assert np.allclose(share, expected / expected.sum(), atol=0.031)
+    assert share[0] > 0.8 and np.isclose(share.sum(), 1)
+    assert np.isclose(here[5].weight.sum(), 1)
+    assert np.isclose(same[0][6].data_share, np.count_nonzero(
+        same[0][5].weight) / np.count_nonzero(equal[5].weight))
+    assert np.all(here[6].refined_variable_sigma
+                  < equal[6].refined_variable_sigma)
+    assert np.all(np.abs(here[6].best_var - (0.512, 0.5))
+                  < 5 * here[6].refined_variable_sigma + (2e-4, 0.01))
 
 
 def test_equations(make, tmp_path, monkeypatch):

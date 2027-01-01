@@ -168,6 +168,7 @@ class RunControl:
     # several data sets together, see joint.py
     data_folders = []  # LACBED: one folder for each, with patterns and felix.hkl
     separate_b = 1  # 1: each data set has its own B_iso or U_ij
+    data_weighting = 1  # 1: weight of a data set 1/misfit, 0: all the same
     # continuous rotation data (cRED), see cred.py
     cred_file = ''  # .cif_pets with the orientation.  '' = LACBED patterns
     cred_profiles = ''  # .dat with rocking curves, '' = use those in cred_file
@@ -261,6 +262,7 @@ class RunControl:
     data_folder: str = ''  # LACBED: with the patterns, '' = the main folder
     data_sets: list | None = None  # the settings of each one
     data_number: int = 0  # from 1, 0 = the only one, or all of them together
+    data_share: float = 1.0  # weight of this one, the sum is 1
     variable_data: list | None = None  # for each variable, 0 = all data sets
     structure_factor_names: list | None = None  # mode A
     best_fit: float = 0.0

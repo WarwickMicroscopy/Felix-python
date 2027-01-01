@@ -1604,12 +1604,11 @@ class Part:
     """
     One data set in a refinement: its thickness, spread of thickness, width of
     the beam and blur of the curves, and the simulation for these.  For
-    several data sets each has a number of reflections, and share is the
-    fraction of all of them.  place has the position of its own parameters, in
+    several data sets share is the weight of this one, see sim.Shares.  place has the position of its own parameters, in
     the order of easy, in the list of all.
     """
 
-    def __init__(self, here, data, share, values):
+    def __init__(self, here, data, values, share=1.0):
         rc = here[6]
         self.here, self.data, self.share = here, data, share
         self.compare = comparison(data, rc)
@@ -1707,13 +1706,16 @@ def refine(here, data, max_cycles=30):
     end, and corrected after each step in between.
 
     data : a data set, or a list of (here, data) for several of them, see
-    start_together.  The figure of merit is then the mean for all reflections.
+    start_together.  The figure of merit is then the mean for all reflections,
+    weighted as in sim.Shares.
     """
     xtal, basis, _, _, _, cbed, rc = here
     sets = data if isinstance(data, list) else [(here, data)]
     best = np.array(rc.refined_variable, dtype=float)
     hkl = np.concatenate([d.hkl for _, d in sets])
-    parts = [Part(h, d, len(d.hkl) / len(hkl), best) for h, d in sets]
+    parts = [Part(h, d, best) for h, d in sets]
+    shares = sim.Shares(rc, parts, [len(d.hkl) for _, d in sets],
+                        [p.misfit().mean() for p in parts])
     group = equivalents(xtal, hkl)
     n_v, n_t = rc.n_variables, len(parts)
     size = n_v + n_t  # all thicknesses are in front of the other parameters
@@ -1800,12 +1802,13 @@ def refine(here, data, max_cycles=30):
             print(rest())
             sim.print_values(basis, rc, best, last, sigma)
         done = gain < small and np.all(np.abs(best - last) < 0.2 * sigma[:n_v])
-        if done and fresh:
-            break
         if done or not accepted:
-            if fresh:  # no improvement with new derivatives
+            changed = shares.update([p.misfit().mean() for p in parts])
+            if changed:
+                fom = figure_of_merit()
+            elif fresh:  # no improvement with new derivatives
                 break
-            again = True
+            again = not fresh
     else:
         print("  ***Not converged, please start again from these values***")
 
@@ -1839,6 +1842,9 @@ def refine(here, data, max_cycles=30):
             p.data.blur_sigma = covariance[np.ix_(k, k)]
         p.data.simulated = integrated(p.data, p.now * p.compare.scale(p.now))
     rc.pattern_fom = np.concatenate([p.misfit() for p in parts])
+    if n_t > 1:
+        cbed.weight = np.concatenate([np.full(len(p.data.hkl), p.share
+                                              / len(p.data.hkl)) for p in parts])
     print(rest())
     nothing = [name for name, x in zip(st.variable_names(basis, rc)[0],
                                        np.diag(matrix)) if x < 1e-12]

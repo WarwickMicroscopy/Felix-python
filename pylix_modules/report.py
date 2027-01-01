@@ -704,11 +704,12 @@ def cred_joint_summary(page, here, sets, seconds):
                      f"{own.thickness_sigma/10:.1f} nm",
                      f"{own.beam_spread:.4f} +/- {own.beam_sigma:.4f}"
                      if own.beam_spread else "none",
-                     f"{np.median(np.abs(cred.bragg_error(h[0], h[4], data)[0])):.4f}"))
+                     f"{np.median(np.abs(cred.bragg_error(h[0], h[4], data)[0])):.4f}",
+                     f"{100*own.data_share:.0f} %"))
     page.table(("data set", "reflections", "R", "wR", "thickness",
-                "beam spread, degrees", "Bragg positions, degrees"), rows,
-               (0.08, 0.10, 0.09, 0.09, 0.15, 0.16, 0.17))
-    page.text(f"Figure of merit for all reflections: {100*rc.misfit_final:.3f} %. "
+                "beam spread, degrees", "Bragg positions, degrees", "weight"), rows,
+               (0.07, 0.09, 0.08, 0.08, 0.14, 0.15, 0.17, 0.06))
+    page.text(f"Weighted figure of merit: {100*rc.misfit_final:.3f} %. "
               f"Space group {xtal.space_group}, number {xtal.space_group_number}. "
               + ("Each data set has its own displacement parameters. " if max(
                   rc.variable_data) else "") + "The structure below is for data set 1, "
@@ -738,11 +739,12 @@ def joint_summary(page, here, parts, seconds):
                      f"{own.thickness_sigma/10:.2f} nm",
                      f"{own.convergence_angle:.4f}", f"{own.blur_radius:.2f}",
                      f"{np.linalg.norm(own.best_distortion):.2f}"
-                     if own.best_distortion is not None else "none"))
+                     if own.best_distortion is not None else "none",
+                     f"{100*own.data_share:.0f} %"))
     page.table(("data set", "beam", "patterns", "merit", "all pixels", "thickness",
-                "convergence", "blur", "distortion"), rows,
-               (0.08, 0.10, 0.08, 0.09, 0.09, 0.15, 0.10, 0.07, 0.09))
-    page.text(f"Figure of merit for all patterns: {100*rc.misfit_final:.3f} %. Space "
+                "convergence", "blur", "distortion", "weight"), rows,
+               (0.07, 0.09, 0.07, 0.08, 0.08, 0.15, 0.10, 0.06, 0.08, 0.06))
+    page.text(f"Weighted figure of merit: {100*rc.misfit_final:.3f} %. Space "
               f"group {xtal.space_group}, number {xtal.space_group_number}. "
               "Convergence angle in 1/\u00c5, blur and distortion in pixels."
               + (" The structure below is for data set 1, the others are in their "

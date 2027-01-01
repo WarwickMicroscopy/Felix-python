@@ -74,7 +74,13 @@ These settings can have a list with one value for each data set, or one value fo
 * **Different for each data set:** thickness and its gradient, distortion, convergence angle, blur, scale and background, and
   the displacement parameters. Use `separate_b = 0` if all data were taken at the same temperature: then they are the same too.
 
-The figure of merit is the mean for all patterns. For the uncertainties, the same pattern in two data sets with the same beam
+**Weights.** A data set counts according to its number of patterns divided by its misfit, so that a bad one does not spoil the
+result of a good one. The weights are found again when the refinement has converged, until they no longer change. They are in
+the log and the report, and the figure of merit of a joint refinement is the mean with these weights. `data_weighting = 0` uses
+the same weight for all patterns. Even so a much worse data set adds little: the uncertainties may not be smaller than those of the
+best one alone, please compare them.
+
+For the uncertainties, the same pattern in two data sets with the same beam
 direction counts as one measurement, since most errors of the model are the same in both. So a second thickness makes them
 smaller only if it has different information. Each data set has its own patterns, thickness graph and `*_refined.cif`, with its
 number in the name, and its own pages in the report. The checks in `checks`, mode A (structure factors) and mode O are only for
@@ -197,8 +203,13 @@ These settings can have a list with one value for each data set, or one value fo
   number of the data set. `separate_b = 0` uses the same ones for all. The *B* of atoms that are not refined stays as in
   `felix.cif` for all data sets.
 
-The figure of merit is the mean for all reflections, so a data set counts according to its number of reflections and its
-*wR*², and a bad one can spoil the others. Refine each one on its own first, with the same settings. Equivalent reflections
+**Weights.** A data set counts according to its number of reflections divided by its misfit, so that a bad one does not spoil the
+result of a good one. The weights are found again when the refinement has converged, until they no longer change. They are in
+the log and the report, and the figure of merit of a joint refinement is the mean with these weights. `data_weighting = 0` uses
+the same weight for all reflections. Even so a much worse data set adds little: the uncertainties may not be smaller than those of the
+best one alone, please compare them.
+
+Refine each one on its own first, with the same settings. Equivalent reflections
 of all data sets count as one measurement for the uncertainties. Each data set has its own tables, rocking curves
 and `*_refined.cif`, with its number in the name. The files without a number are for all of them, with the displacement
 parameters of the first. The report has one first page for all, and then the pages for each.

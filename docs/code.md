@@ -249,6 +249,7 @@ The simulation, everything needed to compare it with experiment, and the least s
 | `pattern_parts` | Numbers of the parts of a pattern that count as separate measurements for the uncertainties, None = whole patterns |
 | `limited_step` | Least-squares step from the values in start. A variable at its limit that wants to go further is fixed and the others are calculated again without it |
 | `better_stretch` | The factor for the length of the next step. Least squares does not know the second derivatives of the patterns |
+| `Shares` | The weights of several data sets, from their misfit |
 | `PatternSet` | One set of patterns in `refine_together`, with its own thickness, distortion and simulations |
 | `all_equations` | Least-squares equations of several sets of patterns together |
 | `refine_together` | Refines all variables, the thickness and the distortion together by least squares (Levenberg-Marquardt) on the difference between simulation and experiment, see normal\_equations |
