@@ -385,6 +385,7 @@ if __name__ == '__main__':
             print("-------------------------------")
             sim.compare_thickness(everything, scan)
             sim.final_simulation(everything, scan)
+            st.two_fold_test(everything)
             sim.print_LACBED(bloch, cbed, rc, 0)  # simulation
             sim.print_LACBED(bloch, cbed, rc, 2)  # difference expt-sim
             sim.save_LACBED(xtal, bloch, cbed, rc)

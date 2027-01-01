@@ -634,6 +634,82 @@ def enough_beams(here):
     return difference
 
 
+def two_fold_test(here, number=100, limit=0.02):
+    """
+    Checks that there are enough beams, pattern by pattern, after the last
+    simulation.
+
+    In a crystal with a mirror perpendicular to the beam, or if only the zero
+    order Laue zone matters, reciprocity gives each pattern a 2-fold axis about
+    its own centre: I_g(k) = I_g(-g-k).  Exchanging beams h and g-h turns one
+    into the other, so this is lost if h is in the calculation and g-h is not.
+
+    The two intensities are calculated at random points, and again with 1.5
+    times as many beams.  If the symmetry improves there were too few beams; if
+    not, the crystal does not have it.  The change between the calculations
+    finds too few beams in any crystal.  Differences are 1 - correlation,
+    without blur.  Returns [n_out, 3]: loss, loss with more beams, change.
+    """
+    bloch, cbed, rc = here[4:]
+    with unchanged(here):
+        edge, t = 2 * np.pi * rc.convergence_angle, rc.refined_thickness
+        g = bloch.g_pool[bloch.hkl_output][:, :2]
+        names = [px.hkl_string(h) for h in bloch.hkl_indices[bloch.hkl_output]]
+        random, points, owner = np.random.default_rng(1), [], []
+        for j in range(bloch.n_out):
+            k = random.uniform(-edge, edge, (40 * number, 2))
+            # both must be in the pattern, and the first where there are data
+            k = k[np.all(np.abs(k + g[j]) < edge, axis=1)]
+            if cbed.valid is not None:
+                n = len(cbed.valid)
+                row = ((1 - k[:, 0] / edge) / 2 * n).astype(int).clip(0, n - 1)
+                column = ((1 + k[:, 1] / edge) / 2 * n).astype(int).clip(0, n - 1)
+                k = k[cbed.valid[row, column, j] > 0]
+            points.append(k[:number])
+            owner.append(np.full(len(points[-1]), j))
+        owner = np.concatenate(owner)
+        points = np.concatenate(points)
+        both, values, beams = np.concatenate((points, -g[owner] - points)), [], []
+        for more in (False, True):
+            if more:
+                more_beams(here, 1.5)
+                sim.prepare_beams(here)
+            beams.append(bloch.n_beams)
+            found = sim.intensities_at(here, both, t)[
+                np.arange(len(both)), np.tile(owner, 2)]
+            values.append(found.reshape(2, -1))
+    (a, b), (c, d) = values
+
+    def differ(x, y, j):
+        mine = owner == j
+        if mine.sum() < 30:
+            return np.nan
+        return 1 - np.corrcoef(x[mine], y[mine])[0, 1]
+    table = np.array([[differ(a, b, j), differ(c, d, j), differ(a, c, j)]
+                      for j in range(len(g))])
+    lost, still, change = table.T
+    print(f"2-fold symmetry of the simulated patterns about their centres, "
+          f"with {beams[0]} and {beams[1]} strong beams")
+    print("  (1 - correlation of equivalent points, without blur), worst patterns:")
+    shown = [j for j in np.argsort(-np.nan_to_num(np.maximum(lost, change)))
+             if np.isfinite(lost[j])][:6]
+    for j in shown:
+        print(f"    {names[j]:>12}  lost {100*lost[j]:6.2f}%, with more beams "
+              f"{100*still[j]:6.2f}%; change {100*change[j]:6.2f}%")
+    few = np.flatnonzero((change > limit) | ((lost > limit) & (still < 0.5 * lost)))
+    real = np.flatnonzero((lost > limit) & (change < limit) & (still > 0.8 * lost))
+    if len(few):
+        warn(rc, f"There are too few beams for {len(few)} of {len(g)} patterns (worst "
+             f"{names[few[np.argmax(change[few])]]}): increase min_strong_beams "
+             "and min_reflection_pool and refine again")
+    if len(real):
+        print(f"  {len(real)} patterns have no 2-fold axis with more beams either: "
+              "this crystal has no mirror perpendicular to the beam")
+    if not len(few) and not len(real):
+        print("  There are enough beams")
+    return table
+
+
 def measured_groups(here):
     """
     Mode A: a warning for structure factors without a pattern of their own.

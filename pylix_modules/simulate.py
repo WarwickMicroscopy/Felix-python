@@ -305,6 +305,67 @@ def prepare_crystal(xtal, basis, cell, bloch, rc):
     return f_0
 
 
+def prepare_beams(here):
+    """the pool, structure factors and strong beams, without a simulation"""
+    xtal, basis, cell, hkl, bloch, _, rc = here
+    prepare_crystal(xtal, basis, cell, bloch, rc)
+    px.hkl_make(xtal, hkl, bloch, rc)
+    px.Fg_matrix(xtal, basis, cell, bloch, rc)
+    px.deviation_parameter(bloch, rc, 2 * rc.image_radius // rc.image_binning)
+    if bloch.strong_beam_indices is None:
+        choose_beams(bloch, rc, rc.min_strong_beams)
+
+
+def effective_potential(bloch, full, beams, s_tile):
+    """
+    The potential between the strong beams of one part of the pattern.  All
+    other beams in the pool are weak, and included as a perturbation (Bethe
+    potentials), using the mean Sg of this part.
+    """
+    others = np.ones(bloch.n_hkl, dtype=bool)
+    others[beams] = False
+    others &= np.abs(s_tile).min(axis=0) > 0.01
+    weak = np.flatnonzero(others)
+    potential = full[np.ix_(beams, beams)] - (
+        full[np.ix_(beams, weak)] / s_tile[:, weak].mean(axis=0)) \
+        @ full[np.ix_(weak, beams)]
+    # U_0 is already in K, but its absorption is not
+    np.fill_diagonal(potential, 1j * np.diag(potential).imag)
+    return potential
+
+
+def intensities_at(here, k_xy, thickness):
+    """
+    Intensities at any beam directions k_xy [n, 2] (1/Angstrom, with 2 pi; x is
+    up and y to the right in the images), each with the beams that simulate()
+    uses in that part of the pattern.  Returns [n, n_out].
+    """
+    xtal, bloch, rc = here[0], here[4], here[6]
+    edge = 2 * np.pi * rc.convergence_angle
+    k = np.column_stack((k_xy, np.sqrt(
+        bloch.big_k_mag**2 - np.sum(k_xy**2, axis=1))))
+    s_all = -(k @ bloch.g_pool.T + bloch.g_pool_mag**2 / 2) / bloch.big_k_mag
+    s_all[:, 0] = 0.0
+    s_g, tiles = bloch.s_g.reshape(-1, bloch.n_hkl), tile_numbers(len(bloch.s_g))
+    full = 2 * np.pi**2 * bloch.ug_matrix / bloch.big_k_mag
+    part = np.clip(((k_xy / edge + 1) / 2 * TILES).astype(int), 0, TILES - 1)
+    part = part[:, 1] * TILES + part[:, 0]
+    result = np.empty((len(k), bloch.n_out))
+
+    def calculate(tile):
+        mine, beams = part == tile, bloch.strong_beam_indices[tile]
+        m = 1.0 / np.sqrt(1.0 + bloch.g_dot_norm[beams]
+                          / (k[mine] @ xtal.norm_dir_m)[:, None])
+        potential = effective_potential(bloch, full, beams, s_g[tiles == tile])
+        result[mine] = propagate(potential, s_all[mine][:, beams], m,
+                                 [thickness], np.arange(bloch.n_out), workers=1)[0]
+
+    workers = max((os.cpu_count() or 2) // 2, 1)
+    with threadpool_limits(1, "blas"), ThreadPoolExecutor(workers) as pool:
+        list(pool.map(calculate, np.unique(part)))
+    return result
+
+
 def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
     """
     Calculates cbed.lacbed_sim [n_thickness, n_pix, n_pix, n_out] for the
@@ -363,18 +424,7 @@ def simulate(xtal, basis, cell, hkl, bloch, cbed, rc):
         mine = np.flatnonzero(tiles[pixels] == tile)
         beams = bloch.strong_beam_indices[tile]
         m = 1.0 / np.sqrt(1.0 + bloch.g_dot_norm[beams] / k_dot_n[pixels[mine]])
-        # all other beams in the pool are weak, and included as a perturbation
-        # (Bethe potentials), using the mean Sg of this part
-        s_tile = s_g[tiles == tile]
-        others = np.ones(bloch.n_hkl, dtype=bool)
-        others[beams] = False
-        others &= np.abs(s_tile).min(axis=0) > 0.01
-        weak = np.flatnonzero(others)
-        potential = full[np.ix_(beams, beams)] - (
-            full[np.ix_(beams, weak)] / s_tile[:, weak].mean(axis=0)) \
-            @ full[np.ix_(weak, beams)]
-        # U_0 is already in K, but its absorption is not
-        np.fill_diagonal(potential, 1j * np.diag(potential).imag)
+        potential = effective_potential(bloch, full, beams, s_g[tiles == tile])
         s = s_g[pixels[mine]][:, beams]
         if not wedge:
             intensity[:, mine] = propagate(potential, s, m, rc.thickness,
