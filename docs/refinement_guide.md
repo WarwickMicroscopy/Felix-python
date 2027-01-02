@@ -382,6 +382,7 @@ indexing_test           = 1
 checks                  = ['patterns', 'model', 'beams', 'start', 'recover', 'profile']
 
 output_folder           = ''
+save_corrected          = 0       # 1 = also save the experiment without the distortion, for figures
 write_flag              = 0
 plot                    = 0
 debug                   = 0

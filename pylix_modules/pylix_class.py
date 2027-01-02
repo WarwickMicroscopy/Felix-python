@@ -159,6 +159,7 @@ class RunControl:
     data_symmetry = 0  # number of symmetry operations of the data, 0 = unknown
     absorption_scale = 1.0  # multiplies the Bird & King absorption
     pdf_report = 1  # 0 = no report, print the details instead
+    save_corrected = 0  # 1 = save the experiment without the distortion
     # these have default values, so felix.inp does not need them
     image_binning = 1  # n x n pixels are averaged during refinement
     accurate_beams = 0  # see simulate.refine_together

@@ -42,6 +42,7 @@ These settings in `felix.inp` are all optional. Without them Felix does one refi
 | `thickness_gradient` | Increase of the thickness from the centre to the top and right edges of the patterns, Å. Refined by mode `T` |
 | `fix_along_beam` | 1 = don't refine coordinates and *U*<sub>ij</sub> along the beam, which often have no effect in one zone axis |
 | `pdf_report` | 1 = write the report (default), 0 = print the details on the screen |
+| `save_corrected` | 1 = also save the measured patterns with the distortion taken out (default 0), see [below](#patterns-corrected-for-distortion) |
 
 | Check | What it does | Time, compared with one refinement |
 |---|---|---|
@@ -290,6 +291,28 @@ In `output_folder`, in a folder with the name of the material:
 * a folder of simulated patterns, `.bin` (float64) and `.png`
 
 `plot = 1` also shows graphs on the screen, `plot = 2` more of them. `write_flag = 1` prints more details.
+
+### Patterns corrected for distortion
+
+With `correlation_type = 4` Felix finds one smooth distortion that all patterns share, and moves the simulation to match
+the experiment. With `save_corrected = 1` it also moves the experiment the other way, after the refinement, and saves in
+the folder `corrected`:
+
+* `*_corrected.tif`: the measured patterns without the distortion, 32 bit, one page for each pattern. 0 = no data
+* `*_measured.tif`: the same patterns as they were measured, in the same order
+* `*_corrected.txt`: the indices of each page, the size of the distortion and the figure of merit before and after
+* the two figures for publication and their captions, with the corrected patterns
+
+The refinement itself does not change. Some things to know:
+
+* All patterns get the same correction (apart from a part proportional to **g**, as in the refinement), so it can't hide
+  that one pattern doesn't fit. It can't remove a difference between +**g** and −**g** in intensity either.
+* The distortion is found again from each half of the patterns. If the two don't agree there is a warning: don't use the
+  corrected patterns then.
+* When the convergence angle, the voltage or a lattice parameter is refined, the part of the distortion that looks the
+  same is not in the correction (see 5 below).
+* Say in a publication that the patterns were corrected, and keep the measured ones.
+* Don't refine with the corrected patterns. They have been matched to one structure already.
 
 ## How it works
 

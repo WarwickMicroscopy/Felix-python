@@ -455,6 +455,18 @@ Figures for publication, from the last simulation.
 | `comparison` | Figure of experiment, simulation and difference |
 | `write_figures` | Writes both, and their captions, in the folder with the results |
 
+## `pylix_modules/corrected.py`
+
+Measured patterns with the distortion taken out (`save_corrected = 1`).
+
+| Function | What it does |
+|---|---|
+| `undistort` | The opposite of `sim.move`, for one image. 0 = no data, before and after |
+| `two_halves` | The distortion from each half of the patterns, to see how well it is known |
+| `corrected_experiment` | All measured patterns without the distortion |
+| `save_stack` | Saves images as a .tif with one page for each |
+| `write_corrected` | Writes the patterns, a description and the figures in the folder `corrected` |
+
 ## `pylix_modules/joint.py`
 
 Several data sets of the same material, LACBED patterns or cRED data, with one structure. The least squares are in

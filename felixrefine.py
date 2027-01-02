@@ -38,6 +38,7 @@ from pylix_modules import strategy as st  # variables, stages and checks
 from pylix_modules import potential as pot  # structure factors and maps
 from pylix_modules import report  # the report, a .pdf
 from pylix_modules import figures  # for publication
+from pylix_modules import corrected  # experiment without distortion
 from pylix_modules import cred  # continuous rotation data
 from pylix_modules import ecp  # electron channelling patterns
 from pylix_modules import pylix_dicts as fu  # dictionaries
@@ -395,6 +396,8 @@ if __name__ == '__main__':
             sim.save_LACBED(xtal, bloch, cbed, rc)
             sim.print_LACBED(bloch, cbed, rc, 3)  # specific changes
             figures.write_figures(everything)
+            if rc.save_corrected:
+                corrected.write_corrected(everything)
             if rc.pdf_report:
                 report.write_report(everything, time.time() - start)
             if rc.plot > 0:

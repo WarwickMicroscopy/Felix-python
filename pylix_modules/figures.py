@@ -255,10 +255,14 @@ CAPTIONS = {
         "experiment is brighter.{smooth}")}
 
 
-def write_figures(here):
-    """the figures of one set of patterns; returns the names of the files"""
+def write_figures(here, folder=None, note=""):
+    """
+    The figures of one set of patterns, in the folder with the results or
+    another one.  note is added to the captions.  Returns the names of the files
+    """
     xtal, rc = here[0], here[6]
-    name, folder = sim.output_names(xtal, rc)
+    name, results = sim.output_names(xtal, rc)
+    folder = folder or results
     os.makedirs(folder, exist_ok=True)
     values = dict(
         name=xtal.chemical_formula, beam=px.vector_text(rc.incident_beam_direction),
@@ -285,7 +289,8 @@ def write_figures(here):
                 print(f"***{path} is open in another program, not written***")
                 continue
             done += [path + ".pdf", path + ".png"]
-            captions.append(f"{name}_{kind}\n" + CAPTIONS[kind].format(**values))
+            captions.append(f"{name}_{kind}\n" + CAPTIONS[kind].format(**values)
+                            + note)
     with open(os.path.join(folder, f"{name}_captions.txt"), "w",
               encoding="utf-8") as file:
         file.write("\n\n".join(captions) + "\n")

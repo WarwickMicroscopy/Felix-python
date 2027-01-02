@@ -11,11 +11,13 @@ import re
 import sys
 import numpy as np
 import pytest
+from PIL import Image
 from scipy.linalg import eig, expm, solve
 
 import combine_results
 import felixrefine as felix
 from pylix_modules import cred
+from pylix_modules import corrected
 from pylix_modules import figures
 from pylix_modules import pylix as px
 from pylix_modules import pylix_class as pc
@@ -1241,6 +1243,81 @@ def test_distortion_with_a_convergence_angle(make):
         cbed.distortion = None
         sim.set_distortion_terms(cbed, rc)
         assert len(cbed.distortion) == size
+
+
+def test_undistort():
+    """is the opposite of move, and keeps the pixels without data"""
+    y, x = np.meshgrid(*[np.linspace(-1, 1, 80)] * 2, indexing='ij')
+    image = 5 + np.sin(7*x + 3*y) * np.cos(5*y)
+    u = np.array([1.5*x*y + 0.8, 2*y**2 - 1.2*x])
+    moved = sim.move(image, u)
+    back = corrected.undistort(moved, u)
+    assert np.abs(back - image)[6:-6, 6:-6].max() < 0.01
+    assert np.abs(moved - image)[6:-6, 6:-6].max() > 0.3
+    moved[30:40, :20] = 0
+    gap = corrected.undistort(moved, u)
+    # also empty at the edges, where nothing was measured
+    lost = np.count_nonzero(gap == 0) - np.count_nonzero(back == 0)
+    assert 150 < lost < 300
+    use = gap != 0
+    use[:6] = use[-6:] = use[:, :6] = use[:, -6:] = False
+    assert np.abs(gap - image)[use].max() < 0.2
+    assert np.all(corrected.undistort(np.zeros((9, 9)), u[:, :9, :9]) == 0)
+
+
+def test_corrected_patterns(make, tmp_path):
+    """a known distortion is taken out of the measured patterns"""
+    settings = {**SETTINGS, 'refine_mode': 'B', 'distortion_sigma': 10.,
+                'save_corrected': 1}
+    data = simulated_experiment(make, [0, 0.512], noise=1e6, **settings)
+    y, x = np.meshgrid(*[np.linspace(-1, 1, data.shape[0])] * 2, indexing='ij')
+    u = np.array([0.8*x + 0.5*y*x, -0.6*y + 0.5*x**2])
+    measured = np.stack([sim.move(data[:, :, j], u)
+                         for j in range(data.shape[2])], axis=2)
+    measured[:12, :12, 1] = 0
+    here = make(initial_thickness=533.0, **settings)
+    bloch, cbed, rc = here[4:]
+    sim.simulate(*here)
+    cbed.lacbed_expt_raw = np.copy(measured)
+    refine(here)
+    before = (np.copy(rc.best_var), np.copy(cbed.distortion), cbed.lacbed_expt,
+              cbed.valid, np.copy(cbed.weight), np.copy(rc.fom_array))
+    folder = corrected.write_corrected(here)
+    # nothing else changes
+    after = (rc.best_var, cbed.distortion, cbed.lacbed_expt, cbed.valid,
+             cbed.weight, rc.fom_array)
+    assert all(np.array_equal(a, b) for a, b in zip(before, after))
+    assert np.array_equal(cbed.lacbed_expt_raw, measured)
+    name = sim.output_names(here[0], rc)[0]
+    for kind, expected in (("corrected", None), ("measured", measured)):
+        with Image.open(os.path.join(folder, f"{name}_{kind}.tif")) as f:
+            assert f.n_frames == bloch.n_out
+            pages = []
+            for j in range(f.n_frames):
+                f.seek(j)
+                pages.append(np.array(f))
+        pages = np.stack(pages, axis=2)
+        if expected is not None:
+            assert np.allclose(pages, expected)
+    assert np.all(pages[:10, :10, 1] == 0)
+    with Image.open(os.path.join(folder, f"{name}_corrected.tif")) as f:
+        for j in range(bloch.n_out):
+            f.seek(j)
+            page, inside = np.array(f), np.s_[4:-4, 4:-4]
+            ok = page[inside] != 0
+            size = data[:, :, j].std()
+            error = (page - data[:, :, j])[inside][ok].std() / size
+            old = (measured[:, :, j] - data[:, :, j])[inside][ok].std() / size
+            assert error < 0.35 * old, j
+    with open(os.path.join(folder, f"{name}_corrected.txt"), encoding="utf-8") as f:
+        text = f.read()
+    first, second = map(float, re.search(
+        r"([\d.]+)% before the correction, ([\d.]+)% after", text).groups())
+    assert second < 0.2 * first and "***" not in text
+    assert os.path.exists(os.path.join(folder, f"{name}_fit.pdf"))
+    # without a distortion in the refinement there is nothing to correct
+    rc.correlation_type = 1
+    assert corrected.write_corrected(here) is None
 
 
 def test_no_distortion_by_mistake(make):

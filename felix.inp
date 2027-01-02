@@ -114,6 +114,8 @@ absorption_scale: multiplies the Bird & King absorption (default 1)
 An empty list [] for atomic_sites means all atoms.  Mode C then only uses shared sites
 pdf_report: 1 = *_report.pdf with all details of the refinement (default), 0 = on the screen
     See docs/refinement_guide.md for the way to use all this
+save_corrected: 1 = also save the measured patterns without the distortion, for figures and
+    tests of symmetry, in a folder 'corrected' (default 0).  Needs correlation_type 4
 
 output_folder: where results are saved, e.g. 'D:/results'.  '' = the folder with felix.inp
     After a refinement this includes the refined structure, *_refined.cif

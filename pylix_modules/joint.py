@@ -19,6 +19,7 @@ import copy
 import os
 import time
 import numpy as np
+from pylix_modules import corrected
 from pylix_modules import figures
 from pylix_modules import pylix as px
 from pylix_modules import report
@@ -245,6 +246,8 @@ def run(here):
         sim.print_LACBED(*h[4:], 2)
         sim.save_LACBED(h[0], *h[4:])
         figures.write_figures(h)
+        if h[6].save_corrected:
+            corrected.write_corrected(h)
     if rc.pdf_report:
         report.write_report(here, time.time() - start, parts)
     return parts
